@@ -1085,7 +1085,7 @@ export function createMain(E: MainEnv) {
         for (const r of riders) J().write('wake', r.id, 'wake', { reason: `${r.reason}: rides the offer of ${it.id} (gen ${g.id})` })
       })
       try { E.woke?.(J().get('msg', it.id)!, { gen: g.id, probe }) } catch (e) { E.log('warn', `lanes: woke hook: ${e}`) }
-      delivered(ids)
+      recordDelivery(()=>delivered(ids))
       return
     }
     // A final Call has been closed by checked(). A disconnected stream or an unverified Call is still owed.
@@ -1109,10 +1109,15 @@ export function createMain(E: MainEnv) {
   }
   /** 002w (E, gaps 4, 11): an item reached the main (offered, or bound at a boundary): an episode of owed items nobody could take is over */
   function delivered(ids: string[]): void {
-    if (E.peerDelivery) for (const id of ids) {
-      const row = J().get('msg', id)
-      if (row?.state === 'bound') E.peerDelivery('main', row.notif?.params?.meta, row.onsen_items, Date.parse(row.bound_at))
-    }
+    if (E.peerDelivery) J().afterCommit(()=>{
+      for (const id of ids) {
+        const row = J().get('msg', id)
+        if (row?.state === 'bound') {
+          try { E.peerDelivery?.('main', row.notif?.params?.meta, row.onsen_items, Date.parse(row.bound_at)) }
+          catch (e) { E.log('warn','lanes: peer delivery hook: '+e) }
+        }
+      }
+    })
     const pending = pendingUndelivered()
     if (!pending && !stuck?.undelivered) return
     const arrivals = new Set(ids)
@@ -1131,10 +1136,10 @@ export function createMain(E: MainEnv) {
       ...(clear ? { undelivered_since: null } : {}),
       ...(reached && pending ? { undelivered_notice: { ...pending, items: pending.items.map(it => arrivals.has(it.id) ? { ...it, delivered: true } : it) } } : {}),
     })
-    if (clear) {
+    if (clear) J().afterCommit(()=>{
       stuck = null
       if (!pending) tellJoey('主線接到訊息了：等著的訊息現在交給它。', 'main-delivered')
-    }
+    })
   }
   function pendingUndelivered(): UndeliveredNotice | undefined { return latestMain()?.undelivered_notice }
   function recordUndelivered(fields: { undelivered_since?: number | null; undelivered_notice?: UndeliveredNotice | null }): void {
@@ -1201,12 +1206,16 @@ export function createMain(E: MainEnv) {
     const bindings = all.map(r => ({ id:r.id, fields:{ gen:g.id, prompt_id:prompt, via_pull:true, bound_at:at,
       ...(r.carried_resume ? { resume_told:prompt } : {}) } }))
     let received = false
-    const bind = () => { received = bindClaims(got,prompt,g.session_id) }
-    recordDelivery(()=>J().writePull(bindings, bind, got.map(r=>r.id), prompt), ()=>received)
+    const ids = got.map(r=>r.id)
+    const bind = () => {
+      finishFirst(g.session_id)
+      if (closing) setTurn(g, 'in_turn', { stop_held: true })
+      delivered(ids)
+      received = bindClaims(got,prompt,g.session_id)
+    }
+    recordDelivery(()=>J().writePull(bindings, bind, ids, prompt), ()=>received)
     try { E.bound?.(got.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }
     mentionsReached(dg)                                                                       // WO-181: bound into its turn: the mentions it carried are read
-    finishFirst(g.session_id)
-    delivered(got.map(r => r.id))
     return all.map(r => J().get('msg', r.id)!)
   }
   const SRC: Record<string, string> = { tg: 'telegram', inbox: 'agent-inbox' }
@@ -1657,7 +1666,7 @@ export function createMain(E: MainEnv) {
         ...(r.carried_resume ? { resume_told: ids && identifies(ids, r) ? prompt : null } : {}) })
     })
     for (const r of accepted) if (isResume(r)) resumes.resolveInput(r.onsen_items[0].onsen_item_id, true)
-    if (accepted.length) { try { E.bound?.(accepted.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }; delivered(accepted.map(r => r.id)) }
+    if (accepted.length) { try { E.bound?.(accepted.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }; recordDelivery(()=>delivered(accepted.map(r => r.id))) }
   }
   /** the prompt the gen last stopped is running again: a Stop hook other than ours blocked that Stop. The turn was not over: it re-opens, and
    *  what that Stop closed is bound to it again. An item offered in the gap is not this turn's: it opens its own prompt (beginTurn). */
@@ -1849,7 +1858,6 @@ export function createMain(E: MainEnv) {
             const got = await pull(J().get('main', g.id)!, p, mp ? await mp : null, undefined, true)
             if (currentGen() !== g || g.state !== 'in_turn' || g.prompt_id !== p) return {}
             if (got.length) {
-              setTurn(g, 'in_turn', { stop_held: true })
               return { block: '這一輪先不要結束。' + renderPulled(got) }
             }
           }
