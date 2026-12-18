@@ -24,6 +24,9 @@
   狀態寫入連線確認 journal_mode=WAL，設定 synchronous=FULL。LaneHistory 的可重建索引連線設 NORMAL。只有本次獨占建立的新檔才能用 BEGIN IMMEDIATE 初始化 schema。
   PRAGMA user_version 必須是 1。遇到無法開啟、損毀或未知版本，回報錯誤並停止，禁止移走或清空主檔再建。
   macOS 用 Bun 所連結的系統 SQLite。所有主檔都保持具名，直到連線關閉。
+- 即使只有讀者報 `SQLITE_IOERR_VNODE`（6922），同一程序中管理該庫的 tg 也會停止車道寫入、降級並告警。
+  不會重試半途失敗的查詢或自動接上替換後的庫。先保留現場，停止所有讀寫者，核對整套資料再重啟。
+  [第六輪驗證](state-store-round6.md)列出各檔案操作的範圍、獨立讀者的行為和 Linux 的 inode 測試。
 - 備份時停寫、完成 checkpoint 並關庫後一起備份 state.db、state.db.migrated 和整個 archive 目錄。運行中單獨複製主檔可能遺失 WAL 裡的提交。
   另保存 LANES_DIR 原有的檔案。先還原同一批資料再啟動。
 
@@ -110,6 +113,7 @@ bun lanes-store.ts catch-up "$src" "$db"
 |---|---|
 | 預搬尚未建好 pending，或還有 `state.db.pending.publishing` | 重跑 `import`，再停寫執行 `catch-up`。已提交來源游標時先驗證原快照，再接續未完成的整理與連結。 |
 | 預搬完成，只有 pending，或補尾交易中斷、checkpoint 遇到 busy | 停寫並關閉讀者，重跑 `catch-up`。開機不會略過 pending。 |
+| 出現 `state snapshot in use or directory locking unavailable` | 保留所有檔案，確認暫存庫的讀者與搬家程序已退出，並確認本機檔案系統支援目錄上的 `flock`，再重跑原命令。 |
 | 自動建庫在寫入 migration 前中斷 | 沒有其他搬家證據時可重新開機。 |
 | 自動建庫已記錄 migration，還沒建立發布硬連結，包含只有子程序被殺的情況 | 保持來源停寫，依序執行 `import`、`catch-up`。開機會保留快照並提示操作。 |
 | 自動匯入建立 `state.db.publishing` 後中斷 | 重新開機完成同一份快照的發布。主檔還沒連結時，也可保持停寫，依序執行 `import`、`catch-up`。 |
@@ -129,7 +133,7 @@ bun lanes-store.ts export "$db" "$src"
 
 export 用同一個讀交易依 seq 合併熱庫和月檔，逐行寫入所有 change，包含 wake。
 逐筆驗證連號與 sqlite_sequence 總數，先同步暫存檔才發布，目的檔已存在就拒絕。
-確認成功後啟動舊版。舊版寫過的 JSONL 是下一次預搬的來源。再升級前把舊庫、附檔、
+確認成功後啟動舊版。舊版寫過的 JSONL 是下一次預搬的來源。再升級前先關閉全部讀寫連線，才把舊庫、附檔、
 .migrated、.imported、archive 和 pending 整套另存，讓新庫及月檔有乾淨目的地，再執行 import 和 catch-up。
 不要把新 JSONL 疊加到舊庫。若已發生分叉，保留兩邊並先核對缺少的紀錄。
 `tools/lanes-unarchive.ts` 只處理獨立的 LANES_DIR 舊格式。
@@ -354,8 +358,11 @@ done
 
 要量預搬後大小與熱路徑，使用隔離環境。只在空工作區初始化車道，關閉計時器和網路，再載入工作複本。
 batchTick 傳入 0 以免真的到期觸發喚醒。Journal.write 寫合成事件。各量 101 次，輸出首筆、中位數和 p95（毫秒）。
+省略日期時用目前時間。傳入無效日期或執行失敗時以非零結束，標出階段和錯誤，省略解析失敗的輸入內容。
 
 ```sh
+env -i PATH="$PATH" HOME="$SCRATCH" TMPDIR="$SCRATCH" CRAB_LABS_PLUGINS_ENV=/dev/null \
+  bun --no-env-file test-fixtures/state-store-bench.ts "$SOURCE_COPY" "$SCRATCH"
 env -i PATH="$PATH" HOME="$SCRATCH" TMPDIR="$SCRATCH" CRAB_LABS_PLUGINS_ENV=/dev/null \
   bun --no-env-file test-fixtures/state-store-bench.ts "$SOURCE_COPY" "$SCRATCH" 2027-06-01
 ```
