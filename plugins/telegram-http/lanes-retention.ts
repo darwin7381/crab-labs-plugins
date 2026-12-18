@@ -3,6 +3,7 @@ import { closeSync, existsSync, fsyncSync, fstatSync, ftruncateSync, mkdirSync, 
 import { dirname } from 'node:path'
 import { headers, messageRefs, openState, databasePath, type Change } from './lanes-store.ts'
 
+import { archiveEvidence } from './lanes-call-evidence.ts'
 import { decode } from './lanes-queries.ts'
 import { archivePath, corrupt, encodeBlock, readBlock, verifiedBlock, verifyFirstAppend, type Block, type Entry } from './lanes-gzip.ts'
 type Transition = { seq: number; ts: string; rec: string; id: string; state: string; fields: string }
@@ -68,6 +69,7 @@ function append(db: Database, month: string, entries: Entry[]) {
       db.query(`INSERT INTO archived SELECT ${headers},? FROM rows WHERE n=?`).run(block,entry.ordinal ?? entry.row.n)
       db.query('DELETE FROM rows WHERE n=?').run(entry.ordinal ?? entry.row.n)
     } else {
+      archiveEvidence(db,entry.seq,entry.change)
       for (const [kind,key] of keys(entry.change)) db.query('INSERT OR IGNORE INTO block_keys VALUES(?,?,?)').run(kind,key,block)
       db.query('DELETE FROM message_refs WHERE seq=?').run(entry.seq)
       db.query('DELETE FROM transitions WHERE seq=?').run(entry.seq)
@@ -120,7 +122,7 @@ export function expire(db: Database, now = Date.now(), days = Number(process.env
 
 // Merge gzip members and live changes by commit sequence. A time filter
 // alone cannot determine the order, even within one registration.
-export function* history(db: Database, f: Filter = {}, cache?:Map<number,Entry[]>): Generator<{seq:number; change:Change}> {
+export function* history(db: Database, f: Filter = {}): Generator<{seq:number; change:Change}> {
   const desc = f.reverse ? ' DESC' : '', compare = (a:number,b:number) => f.reverse ? b-a : a-b
   const args: string[] = [], conditions: string[] = []
   let key: [string,string] | undefined
@@ -159,9 +161,7 @@ export function* history(db: Database, f: Filter = {}, cache?:Map<number,Entry[]
         }
       }
       if (!b) break
-      let entries = cache?.get(b.block)
-      if (!entries) { entries = readBlock(db,b); cache?.set(b.block,entries) }
-      for (const entry of entries) if ('seq' in entry && matches(entry.change,f)) pending.push(entry)
+      for (const entry of readBlock(db,b)) if ('seq' in entry && matches(entry.change,f)) pending.push(entry)
       pending.sort((a,b) => compare(b.seq,a.seq))
     }
   } finally { stmt.finalize() }

@@ -1,16 +1,19 @@
 // A retry must see ownership at submission, in commit order even after a clock
 // correction. All seeks share a read transaction, including during archival.
 import { existsSync } from 'node:fs'
-import { databasePath, openState } from './lanes-store.ts'
-import { history } from './lanes-retention.ts'
-import type { Entry } from './lanes-gzip.ts'
+import { databasePath, openState, projectionVersion } from './lanes-store.ts'
+import { callFields as fields, callValue } from './lanes-call-evidence.ts'
 import type { Row } from './lanes-state.ts'
 
-const fields = {
-  main: ['state', 'prompt_id', 'peer_claims'],
-  msg: ['gen', 'prompt_id', 'event', 'onsen_items'],
-  event: ['from', 'btcc_msg_id', 'no_reply', 'onsen_items'],
+// Both sides have the same record, registration and prompt indexes.
+// SQLite merges by seq and streams matches. No decoded block survives a
+// lookup, even when a field was never set or the clock ran backwards.
+function select(columns:string,where:string,distinct=false) {
+  const query = (table:string) => 'SELECT '+columns+' FROM '+table+' WHERE '+where+' AND ts<=?1'
+  return query('transitions')+(distinct?' UNION ':' UNION ALL ')+query('archive_evidence')+
+    (distinct?'':' ORDER BY seq DESC')
 }
+type Hit = {seq:number;id:string;state:string;fields:string}
 export function peerHistory(file: string, at: string, ref: string, apply: (r: Row) => void) {
   const path = databasePath(file)
   if (path.endsWith('.db') && existsSync(path.slice(0,-3)+'.jsonl'))
@@ -19,27 +22,31 @@ export function peerHistory(file: string, at: string, ref: string, apply: (r: Ro
   const db = openState(path,true)
   try {
     db.exec('BEGIN')
-    // This cache belongs only to this committed SQLite snapshot.
-    const blocks = new Map<number,Entry[]>()
-    const changes = (filter:Parameters<typeof history>[1]) => history(db,{...filter,at},blocks)
+    const meta = db.query<{projection_version:number},[]>('SELECT projection_version FROM meta').get()
+    if (meta?.projection_version !== projectionVersion) throw Error('incomplete peer claim evidence: projections not ready')
+    const recordSQL = select('seq,id,state,fields','rec=?2 AND id=?3')
     const mainSeq = new Map<string,number>()
     let n = 0
     function row(rec: keyof typeof fields, id: string) {
       const result: Row = { rec, id, state: '', ts: at, created: at, n: ++n, version: 1 }
       const missing = new Set(fields[rec])
-      for (const {seq,change} of changes({record:[rec,id],reverse:true})) {
+      using changes = db.prepare<Hit,[string,string,string]>(recordSQL)
+      for (const {seq,state,fields:delta} of changes.iterate(at,rec,id)) {
+        const change = JSON.parse(delta)
+        change.state = state
         for (const k of missing) if (Object.hasOwn(change,k)) {
           missing.delete(k)
           if (rec === 'main') mainSeq.set(k,seq)
           const v = change[k]
-          if (v != null) result[k] = k === 'onsen_items' && Array.isArray(v)
-            ? v.filter(r => r?.kind === 'call').map(({kind,onsen_item_id}) => ({kind,onsen_item_id})) : v
+          if (v != null) result[k] = callValue(k,v)
         }
         if (!missing.size) break
       }
       return result
     }
-    for (const {seq,change:gen} of changes({registration:true,reverse:true})) {
+    const gen = db.query<Hit,[string]>(select('seq,id,state,fields','registration=1')+' LIMIT 1').get(at)
+    if (gen) {
+      const {seq} = gen
       const main = row('main',gen.id)
       // A later registration/turn with fresh evidence is independent. A
       // carried claim from before a gap must never escape via a newer prompt.
@@ -53,24 +60,22 @@ export function peerHistory(file: string, at: string, ref: string, apply: (r: Ro
           (ts<=? OR (ts IS NULL AND (gen IS NULL OR (gen=? AND prompt IS ?) OR after_seq<?))) LIMIT 1`)
           .get(start,at,gen.id,main.prompt_id ?? null,boundary))
         throw Error('incomplete peer claim evidence for the submitting turn')
-      apply({...main, pid:gen.pid})
+      apply({...main, pid:JSON.parse(gen.fields).pid})
       if (main.state === 'in_turn') {
         if (!main.peer_claims) {
-          const checked = new Set<string>()
-          // Seek historical assignments, not the latest folded rows. The
-          // generation, prompt and Item can be set on separate transitions.
-          const filter = typeof main.prompt_id === 'string' ? {prompt:main.prompt_id} : {gen:gen.id}
-          for (const {change} of changes(filter)) {
-            if (checked.has(change.id)) continue
-            checked.add(change.id)
-            const m = row('msg', change.id)
+          // A message may have been rebound since this prompt. Read its
+          // actual as-of fields before treating it as missing evidence.
+          const prompt = typeof main.prompt_id === 'string'
+          const where = prompt ? "rec='msg' AND json_extract(fields,'$.prompt_id')=?2" : 'gen=?2'
+          const ids = db.query<{id:string},[string,string]>(select('id',where,true))
+          for (const {id} of ids.iterate(at,prompt ? main.prompt_id : gen.id)) {
+            const m = row('msg',id)
             if (m.gen === gen.id && m.prompt_id === main.prompt_id && m.onsen_items?.length)
               throw Error('missing peer claim evidence for the submitting turn ' + main.prompt_id)
           }
         }
         for (const c of main.peer_claims ?? []) apply(row('event',c.event))
       }
-      break
     }
     if (ref) {
       const msg = row('msg',ref)

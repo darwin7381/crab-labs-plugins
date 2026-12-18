@@ -8,6 +8,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { observeState, openObserved } from './lanes-sqlite.ts'
 import { snapshotLease } from './lanes-snapshot.ts'
 import { archiveDir, archivePath, checkRow, databaseId, readBlock, verifiedBlock, verifyFirstAppend, type Block } from './lanes-gzip.ts'
+import { archiveEvidence, evidenceSchema } from './lanes-call-evidence.ts'
 import { expire, history } from './lanes-retention.ts'
 import { journalLines } from './journal-files.ts'
 import { RowQueries, decode, type Saved } from './lanes-queries.ts'
@@ -16,7 +17,7 @@ import type { Row, Table } from './lanes-state.ts'
 import schema from './lanes-schema.sql' with { type: 'text' }
 
 // Bump together with the seed in lanes-schema.sql whenever projection rules change.
-export const projectionVersion = 2
+export const projectionVersion = 3
 export const terminal = { event: 'closed', run: 'exited', msg: 'done', main: 'gone' }
 export type Change = { ts: string; rec: string; id: string; state: string; [key: string]: any }
 export const statePath = (dir: string) => join(dir, 'lanes', 'state.db')
@@ -161,6 +162,13 @@ function connectState(path: string, readonly: boolean) {
           CREATE TABLE IF NOT EXISTS waiting_events(n INTEGER PRIMARY KEY, body TEXT NOT NULL)`)
       }).immediate()
     }
+    if (!readonly && !db.query("SELECT 1 FROM sqlite_master WHERE name='archive_evidence'").get()) {
+      db.transaction(() => {
+        db.exec(evidenceSchema)
+        if (db.query('SELECT 1 FROM blocks WHERE first_seq IS NOT NULL LIMIT 1').get())
+          db.exec('UPDATE meta SET projection_version=0,projection_cursor=0')
+      }).immediate()
+    }
     if (!readonly) db.exec('CREATE TABLE IF NOT EXISTS pending_items(serial INTEGER PRIMARY KEY, event TEXT NOT NULL, payload TEXT NOT NULL)')
     return db
   } catch (e) { db.close(); throw e }
@@ -214,7 +222,7 @@ export class LaneStore extends RowQueries {
             const n = entry.ordinal ?? entry.row.n
             const hit = current.get(n,block.block)
             if (hit) { checkRow(this.db,hit,entry); this.project(entry.row,true,n) }
-          }
+          } else archiveEvidence(this.db,entry.seq,entry.change)
         }
         cursor = -block.block-1
       }

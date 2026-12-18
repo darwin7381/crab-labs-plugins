@@ -477,3 +477,25 @@ test('review3 11 v1 tags rebuild and a waiting claim remains findable by Item', 
     expect([...boot.scan('msg','resume')].map(r=>r.id)).toEqual(['ready','waiting'])
   } finally { boot.close() }
 })
+
+test('review3 12 rebuild historical evidence on upgrade, merge hot deltas and nulls by seq', async () => {
+  const {file,src} = fixture()
+  writeFileSync(src,line(event)+line(turn))
+  importState(src,file,quiet)
+  { using db = openState(file)
+    db.exec('DROP TABLE archive_evidence; UPDATE meta SET projection_version=1') }
+  const j = new Journal(file,()=>3000)
+  try {
+    j.load()
+    expect(()=>Journal.peerTurn(file,at(4),'')).toThrow(/not ready/)
+    await j.projectionsReady
+    const read = (t:number)=>Journal.peerTurn(file,at(t),'')
+    expect(read(4).get('event','e')?.from).toBe('peer')
+    j.write('event','e','open',{btcc_msg_id:null})
+    expect(read(4).get('event','e')?.btcc_msg_id).toBeUndefined()
+    expect(read(2).get('event','e')?.btcc_msg_id).toBe('8888')
+    j.write('main','g','in_turn',{peer_claims:null})
+    expect(read(4).lastMain?.peer_claims).toBeUndefined()
+    expect(read(2).lastMain?.peer_claims).toEqual([claim])
+  } finally { j.close() }
+})
