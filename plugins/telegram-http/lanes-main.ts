@@ -1184,10 +1184,7 @@ export function createMain(E: MainEnv) {
       return {id:r.id,state:'bound',fields:{gen:g.id,prompt_id:prompt,bound_at:at,...extra(r),
         ...(r.onsen_items && {bound_session:g.session_id,bound_claims:receipts ?? null})}}
     }))
-    if (receiver) {
-      for (const r of rows) if (r.onsen_items) pendingBinds.add(r.id)
-      retryBindings(receiver)
-    }
+    if (receiver) for (const r of rows) if (r.onsen_items) pendingBinds.add(r.id)
   }
 
   async function pull(g: Row, prompt: string, mb: DeliveryInfo | null = null, only?: Set<string>, closing = false): Promise<Row[]> {
@@ -1214,6 +1211,16 @@ export function createMain(E: MainEnv) {
     const dg = only || wallDelivery(g).active ? null : attachInfo(mb)
     const all = dg ? [...got, dg] : got
     bindGroup(all,g,prompt,r=>({via_pull:true,...(r.carried_resume ? {resume_told:prompt} : {})}))
+    // A failed spool append cannot revoke an already committed pull. Keep
+    // its claim queued for retry and return the context to this hook once.
+    const receiver = E.itemReceiver?.()
+    if (receiver && pendingBinds.size) {
+      try { retryBindings(receiver) }
+      catch (e) {
+        if (J().failed) throw e
+        E.log('warn','lanes: pending pull claim binding failed: '+e)
+      }
+    }
     for (const r of got) J().write('wake', r.id, 'wake', { reason: `pulled into the running turn ${prompt}` })
     try { E.bound?.(got.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }
     mentionsReached(dg)                                                                       // WO-181: bound into its turn: the mentions it carried are read
@@ -1664,6 +1671,7 @@ export function createMain(E: MainEnv) {
       ...(countdown() && { interrupted_countdown: alarm!.id }),
       ...(isResume(r) && !receiver?.claims.owns(r.onsen_items[0].onsen_item_id) ? { resume_claim: { session: g.session_id, prompt } } : {}),
       ...(r.carried_resume ? { resume_told: ids && identifies(ids, r) ? prompt : null } : {}) }))
+    if (receiver && pendingBinds.size) retryBindings(receiver)
     for (const r of accepted) if (isResume(r)) resumes.resolveInput(r.onsen_items[0].onsen_item_id, true)
     if (accepted.length) { try { E.bound?.(accepted.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }; delivered(accepted.map(r => r.id)) }
   }

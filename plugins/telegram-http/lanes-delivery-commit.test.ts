@@ -182,3 +182,19 @@ test('review3 6 a refused reservation sends nothing, a crash after sending retri
     expect(boot.handoffWakes(0)).toHaveLength(1)
   } finally { await restarted.stop(); boot.close() }
 })
+
+test('review3 5 a pull still returns its committed context once while the receipt waits for the spool', async () => {
+  const {main,env,journal,notif,submit} = fixture()
+  await submit()
+  let blocked=true, reports=0
+  env.itemReceiver=()=>({mode:{active:false},claims:{receipt:()=>'a',owns:()=>true,
+    handbackInTurn:()=>false, checkMainCall:()=> 'open', contextPrefix:()=>''},
+    receive:async()=>({given:new Set(['i'])}),
+    bind:()=>{ if (blocked) throw Error('spool'); reports++ }} as any)
+  journal.write('msg','one','queued',{kind:'peer',via:'tg',notif,onsen_items:[{kind:'control',onsen_item_id:'i'}]})
+  const hook=()=>main.mainEvent({event:'PostToolUse',pid:123,session_id:sid,prompt_id:'p',tool_name:'Read'})
+  expect((await hook()).additionalContext).toContain('one')
+  blocked=false
+  expect((await hook()).additionalContext).toBeUndefined()
+  expect(reports).toBe(1)
+})
