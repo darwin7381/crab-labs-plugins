@@ -469,12 +469,8 @@ function startLanes(deps: LanesDeps, failed: (e: unknown) => void): void | Promi
     journal.observe(noteCardDigest)
     main = createMain(mainEnv())
     events = createEvents(journal, writeOpenHandoffs, {
-      prepare(id,obs,refs,previous) {
-        const writer = itemWriter
-        if (!takingItems() || !writer) return
-        const writes = planPromises(id,obs,refs,previous)
-        return () => { for (const write of writes) writer(write) }
-      }
+      prepare: planPromises,
+      writer: () => takingItems() ? itemWriter : undefined,
     })
     journal.observe((_row, line) => {
       if ((line.rec === 'main' && !('peer_claims' in line)) || (line.rec === 'msg' && line.state === 'bound' && !line.handled_by)) journalMainPeerClaims()
@@ -4638,8 +4634,14 @@ function settleCorrection(key: string, ref?: ItemRef): boolean {
   return true
 }
 
+function retryPromiseWrites(): void {
+  if (!journal || journal.failed || !itemWriter || !takingItems()) return
+  try { journal.flushItems(itemWriter) }
+  catch (e) { D.log('warn', 'lanes: pending reminder write failed: '+e) }
+}
 function restoreRejectedReminders(): void {
   if (!S || !events || !itemClient) return
+  retryPromiseWrites()
   // Recover either side of a crash between the journal, spool and receipt.
   for (const row of journal.pending('msg', r => r.state === 'queued' && r.pending_correction)) {
     const id = itemClient.writtenItemId(row.event)
@@ -7982,6 +7984,7 @@ export const __mainDown = (): { since: number | null; spans: Array<[number, numb
 export function dueTick(now = Date.now()): void {
   if (now >= nextHandoffRefresh) writeOpenHandoffs(now)
   if (!events || !S || itemReceiver?.mode.checking) return
+  retryPromiseWrites()
   // Onsen owns Item deadlines. In take mode the connector only covers the
   // can_wait limit and unpaid local reminders, never a second timer for now.
   const take = takingItems()

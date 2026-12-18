@@ -443,3 +443,18 @@ for (const source of ['cache','pending']) test('review3 10 '+source+' call canno
   expect(await tool.call({id:'mail-17'})).toEndWith('mail-body')
   expect(await tool.call({id:17})).toContain('請指定 mesh 17 或 mail-17')
 })
+
+test('review3 7 a failed observer still signals changes and retries without a new version', () => {
+  const j = new Journal(fixture().file)
+  let changed = 0, writes = 0
+  const e = createEvents(j,()=>changed++,()=>{ if (!writes++) throw Error('offline') })
+  const open = () => e.open('c',{class:'peer',owner:'main',obligations:[]})
+  try {
+    expect(open).toThrow('offline')
+    expect(changed).toBe(1)
+    expect(open().version).toBe(1)
+    expect(open().version).toBe(1)
+    expect(writes).toBe(2)
+    expect(changed).toBe(1)
+  } finally { j.close() }
+})

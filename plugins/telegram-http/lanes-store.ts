@@ -11,6 +11,7 @@ import { archiveDir, archivePath, checkRow, databaseId, readBlock, verifiedBlock
 import { expire, history } from './lanes-retention.ts'
 import { journalLines } from './journal-files.ts'
 import { RowQueries, decode, type Saved } from './lanes-queries.ts'
+import type { ItemWrite } from './onsen-item-writes.ts'
 import type { Row, Table } from './lanes-state.ts'
 import schema from './lanes-schema.sql' with { type: 'text' }
 
@@ -160,6 +161,7 @@ function connectState(path: string, readonly: boolean) {
           CREATE TABLE IF NOT EXISTS waiting_events(n INTEGER PRIMARY KEY, body TEXT NOT NULL)`)
       }).immediate()
     }
+    if (!readonly) db.exec('CREATE TABLE IF NOT EXISTS pending_items(serial INTEGER PRIMARY KEY, event TEXT NOT NULL, payload TEXT NOT NULL)')
     return db
   } catch (e) { db.close(); throw e }
 }
@@ -289,7 +291,14 @@ export class LaneStore extends RowQueries {
     if (finished || prev?.state === terminal[rec as Table]) this.project(row, finished,n)
     return { row, oldLane: prev?.lane, ordinal:n }
   }
-  write(line: Change) { return this.db.transaction(() => this.apply(line)).immediate() }
+  write(line: Change, pending?:ItemWrite[]) {
+    return this.db.transaction(() => {
+      const result = this.apply(line)
+      if (pending) for (const write of pending)
+        this.db.query('INSERT INTO pending_items(event,payload) VALUES(?,?)').run(line.id,JSON.stringify(write))
+      return result
+    }).immediate()
+  }
 
   import(path: string, live = false) {
     if (this.count()) throw Error('cannot import into a populated store')

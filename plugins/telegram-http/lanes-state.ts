@@ -1,4 +1,5 @@
 // Public lanes API. The store commits before publishing changes to live callers.
+import type { ItemWrite, ItemWriter } from './onsen-item-writes.ts'
 import { existsSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { checkState, onStateFailure } from './lanes-sqlite.ts'
@@ -122,12 +123,29 @@ export class Journal {
     return past
   }
 
-  write(rec: RecKind, id: string, state: string, fields: Record<string, unknown> = {}): Row | null {
+  // The spool is outside SQLite. Retain the exact request, including the
+  // original idempotency key, until the durable writer accepts it.
+  private flushing = false
+  flushItems(writer:ItemWriter,event?:string) {
+    if (this.flushing || !this.store || this.reader) return
+    const db = this.open().db
+    this.flushing = true
+    try {
+      const first = db.query<{serial:number;payload:string},[string|null]>(
+        'SELECT * FROM pending_items WHERE ?1 IS NULL OR event=?1 ORDER BY serial LIMIT 1')
+      for (let next; (next=first.get(event ?? null));) {
+        writer(JSON.parse(next.payload))
+        db.query('DELETE FROM pending_items WHERE serial=?').run(next.serial)
+      }
+    } finally { this.flushing = false }
+  }
+
+  write(rec: RecKind, id: string, state: string, fields: Record<string, unknown> = {}, pending?:ItemWrite[]): Row | null {
     if (this.reader) throw Error('read-only journal')
     const line: Change = { ts: new Date(this.clock()).toISOString(), rec, id, state }
     for (const [k,v] of Object.entries(fields)) if (v !== undefined && !(k in line)) line[k] = v
     const store = this.open()
-    let { row, oldLane, ordinal } = store.write(line)
+    let { row, oldLane, ordinal } = store.write(line,pending)
     if (row && rec !== 'wake') {
       const tab = this.active[rec]
       const before = tab.get(id) ?? (rec === 'main' && this.lastMain?.id === id ? this.lastMain : undefined)
