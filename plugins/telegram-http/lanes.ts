@@ -526,6 +526,7 @@ function startLanes(deps: LanesDeps, failed: (e: unknown) => void): void | Promi
     if (onsenTap?.journal) journal.observe(onsenTap.journal)          // Onsen step 3 (WO-143): read-only
     journal.observeLines(l => { if (wakeTap && l.rec === 'wake') tapWake(l) })   // WO-147: the hand-over decisions' wake lines (read only; nothing without a tap)
     // Only digests carrying a still-untold card can affect the next binding.
+    dueRetry.clear()
     toldDigests.clear()
     changedDigests.clear()
     for (const event of journal.scan('event', 'waiting')) for (const w of waitsOf(event)) {
@@ -8136,10 +8137,21 @@ function mainDownMs(from: number, now: number): number {
   return ms
 }
 export const __mainDown = (): { since: number | null; spans: Array<[number, number]> } => mainDown          // tests only
-// Receipt state is durable. This set only coalesces overlapping sweeps while
-// Telegram or the durable spool has yet to accept the notification.
+// The receipt is durable. The in-flight and retry limits are local to the
+// sender. Restarting may retry an unpaid notification immediately.
 const sendingDue = new Set<string>()
-const dueKey = (event:string,o:Ob) => JSON.stringify([event,o.id])
+const dueRetry = new Map<string,number>()
+const DUE_RETRY_MS = 30_000
+function dueGroup(e: Row, o: Ob) {
+  // WO-128: one decision card can owe both a decision and a peer answer.
+  // Either can be due first. Commitments on that event are independent.
+  const answer = (x: Ob) => x.kind === 'peer' && x.level === 'answer'
+  const obs = e.obligations as Ob[]
+  const card = answer(o) ? obs.findLast(x => x.kind === 'main' && x.defer)
+    : o.kind === 'main' && o.defer ? o : undefined
+  if (card) return { key: JSON.stringify([e.id,'card',card.id]), members: [card,...obs.filter(answer)] }
+  return { key: JSON.stringify([e.id,'ob',o.id,o.due_at,o.reminder_revision]), members: [o] }
+}
 export function dueTick(now = Date.now()): void {
   if (stopping || journal?.failed) return
   const owner = journal
@@ -8155,6 +8167,7 @@ export function dueTick(now = Date.now()): void {
   // Recheck the absolute limit for older journals with a 20-minute due_at
   // or a restored correction with no due_at. It applies in every main state.
   const expired = (o: Ob) => o.kind === 'main' && now >= waitLimit(o.attention)
+  const staleRetries = new Set(dueRetry.keys())
   for (const { e, o } of events.due(now, expired)) {
     if (o.into || o.self || take && !o.local_reminder && !expired(o)) continue
     if (o.kind === 'main') {                                             // 1.38.2: the main is on it (mainOnIt): no push now
@@ -8198,17 +8211,17 @@ export function dueTick(now = Date.now()): void {
       background(pushJoey(lane, text, false).then(mid => logos('lane.notify', { lane: lane?.id ?? null, event: e.id, escalated: false, tier: 'push', tier_rule: 'critical-due', message_id: mid })))
       continue
     }
-    const key = dueKey(e.id,o)
+    const {key,members} = dueGroup(e,o)
+    staleRetries.delete(key)
     if (sendingDue.has(key)) continue
-    // WO-128 (item 8): a card that can wait gets at most one push: once its due wake was told, a peer's answer due on the same matter is a ledger line
-    const deferred = o.kind === 'peer' ? (e.obligations as Ob[]).filter(x=>x.kind==='main' && x.defer) : []
-    if (deferred.some(x=>sendingDue.has(dueKey(e.id,x)))) continue
-    if (deferred.some(x=>x.told)) {
-      events.set(e.id, o.id, { told: true }, { tool: 'router' })
-      ledger({ lane: 'router', thread: e.thread ?? null, event: e.id, kind: 'notify', text: `[ledger] ${o.to} 在等主線回覆：「${String(o.what ?? '').slice(0, 200)}」；這件事快到期時已經告訴過 Joey 一次，不再推。`,
-        refs: { tier: 'ledger', tier_rule: 'answer-due+card-told', escalated: false, obligation: o.id } })
+    if (members.some(x=>x.told)) {
+      // A receipt persisted by an older daemon may cover just one side.
+      events.set(e.id,o.id,{told:true},{tool:'router'})
+      dueRetry.delete(key)
       continue
     }
+    const retryAt = dueRetry.get(key)
+    if (retryAt != null && now < retryAt) continue
     const pend = o.kind === 'main' && o.woke === 'due' ? waitsOf(e).filter(pendingWait) : []
     const text = o.kind === 'main' && o.woke === 'due'                   // WO-128 (item 3): a card that could wait, pushed 300 s after its due wake
       ? `這件事放在主線的信箱等決定（${o.handoff ?? o.id}${pend.length ? `；信箱 ${pend.map(w => `#${w.mail_id}${w.deadline ? `，期限 ${stamp(w.deadline)}` : ''}`).join('；')}` : ''}），快到期叫醒主線 ${Math.max(1, Math.round((now - (o.due_at! - HANDOFF_DUE_MS())) / 60_000))} 分鐘了還沒處理${main.mainPhase() === 'walled' ? '（主線現在不能用模型）' : main.mainPhase() === 'gone' ? '（主線現在不在線）' : ''}，先直接讓你知道：\n${handoffWhat(o, e.text, 600)}`
@@ -8219,19 +8232,30 @@ export function dueTick(now = Date.now()): void {
       : o.level === 'commitment' ? `主線答應的事過了時限，還沒有標完成：答應 ${o.to}：${o.what}（時限 ${simTime(o.due_at!)}；${e.id}）。做完了主線會用 commitment_done 標掉。`
       : `${o.to} 在等主線回覆：「${o.what ?? ''}」。這件事交給主線了，到 ${simTime(o.due_at!)} 主線還沒有回 ${o.to}。`      // 002w (B, gap 9): an answer handed to the main
     const rule = o.kind === 'main' ? 'handoff-due' : o.level === 'commitment' ? 'commitment-due' : 'answer-due'
-    ledger({ lane: 'router', thread: e.thread ?? null, event: e.id, kind: 'notify', text: `[push] ${text.slice(0, 600)}`, refs: { tier: 'push', tier_rule: rule, escalated: true, obligation: o.id } })
+    const note = (accepted:boolean) => ledger({ lane:'router', thread:e.thread ?? null, event:e.id, kind:'notify',
+      text:`[${accepted ? 'push' : '未送達，稍後重試'}] ${text.slice(0,600)}`,
+      refs:{tier:'push',tier_rule:rule,escalated:true,obligation:o.id,accepted} })
     const held: PendingSend = {}
     sendingDue.add(key)
     background(pushJoey(o.kind === 'main' ? lane : undefined,text,false,undefined,undefined,held).then(id=>{
       if (!liveOwner(owner)) return
       const ref = id ?? pendingRef(held)
-      if (ref == null) return
-      // A reschedule or completion during the send supersedes this deadline.
-      events.set(e.id,x=>x.id===o.id && x.due_at===o.due_at && !x.told && (x.state==='open' || x.state==='handed'),
+      if (ref == null) {
+        dueRetry.set(key,now+DUE_RETRY_MS)
+        if (retryAt == null) note(false)
+        return
+      }
+      dueRetry.delete(key)
+      // One write covers both sides of the card, including a later deadline.
+      // An intervening reschedule or completion must not spend this receipt.
+      events.set(e.id,x=>!x.told && (x.state==='open' || x.state==='handed') &&
+        members.some(m=>m.id===x.id && m.due_at===x.due_at && m.reminder_revision===x.reminder_revision),
         {told:true},{tool:'router'})
+      note(true)
       logos('lane.notify', { escalated:true, tier:'push', tier_rule:rule, message_id:ref, obligation:o.id })
     }).finally(()=>sendingDue.delete(key)))
   }
+  for (const key of staleRetries) dueRetry.delete(key)
 }
 
 // ================================================================== lane tools (MCP for lanes)

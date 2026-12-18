@@ -1091,3 +1091,71 @@ test('review7 3 inbox retries only a refused local outbound report', async()=>{
     for (const [key,value] of Object.entries(prior)) if (value==null) delete process.env[key]; else process.env[key]=value
   }
 })
+
+async function deferredCard(root:string,send:()=>Promise<number>) {
+  const {dueEvent} = await import('./mail-events.ts')
+  process.env.LANES_DIR = root
+  writeFileSync(join(root,'router.json'),await Bun.file(join(import.meta.dir,'lanes-router.fleet.json')).text())
+  const {L,j} = await dueRouter(root,send)
+  L.__setMainConnected('card')
+  L.__main().holdOffers(60_000)
+  const E = L.__events(), deadline = new Date(Date.now()+900_000).toISOString()
+  const card = {mail_id:42,item:'card',urgency:'defer',title:'question',decide:'when',deadline,lane:'test',thread:'t'}
+  E.open('card',{class:'peer',owner:'test',text:'when',obligations:[{kind:'peer',level:'answer',to:'eve'}],fields:{waits:[card]}})
+  E.handOver('card',{handoff:'h',by:'lane',defer:true,card:true,answer_due:Date.parse(deadline)})
+  const route = await L.routeEvent(dueEvent({...card,id:42}) as any)
+  expect(route.rule).toBe('mail-due-wake')
+  const obs = ()=>E.obsOf(E.get('card')).filter(o=>o.kind==='main' || o.kind==='peer')
+  expect(obs().map(o=>o.kind)).toEqual(['peer','main'])
+  return {L,E,obs,first:obs()[1]!.due_at!,notices:()=>j['store']!.db.query("SELECT count(*) n FROM ledger WHERE kind='notify'").get() as {n:number}}
+}
+
+test('review7 4 ten minutes of refusal then peer first on a deferred mail_due card',async()=>{
+  const {root} = fixture()
+  let attempts = 0, ready = false, accepted = 0
+  const {L,obs,first,notices} = await deferredCard(root,async()=>{
+    attempts++
+    if (!ready) throw Error('no spool')
+    return ++accepted
+  })
+  try {
+    const tick = async(ms:number)=>{ L.dueTick(first+ms); await new Promise<void>(r=>setImmediate(r)) }
+    for (let i=0;i<600;i++) await tick(i*1000)
+    const refused = {attempts,ledger:notices().n,accepted}
+    expect(obs().every(o=>!o.told)).toBe(true)
+    ready = true
+    await tick(600_000)
+    await tick(600_001)
+    await tick(900_000)
+    expect({refused,accepted,ledger:notices().n,told:obs().map(o=>o.told)}).toEqual({
+      refused:{attempts:20,ledger:1,accepted:0},accepted:1,ledger:2,told:[true,true]
+    })
+  } finally { await L.stopLanes() }
+})
+
+test('review7 4 peer receipt precedes a paused main and survives restart without silencing a commitment',async()=>{
+  const {root} = fixture()
+  let pushes = 0
+  const send = async()=>++pushes
+  const {L,first,E} = await deferredCard(root,send)
+  try {
+    E.set('card','h',{due_at:first+1_200_000})
+    L.dueTick(first+601_000)
+    await Bun.sleep(0)
+    expect(pushes).toBe(1)
+    expect(E.obsOf(E.get('card'))[0].told).toBe(true)
+  } finally { await L.stopLanes() }
+  const {L:next} = await dueRouter(root,send)
+  try {
+    next.__setMainConnected('card')
+    next.__main().holdOffers(60_000)
+    const events = next.__events()
+    events.add('card',{kind:'peer',level:'commitment',owner:'main',to:'eve',what:'other work',due_at:first+2_000_000})
+    next.dueTick(first+1_200_001)
+    await Bun.sleep(0)
+    const afterCard = pushes
+    next.dueTick(first+2_000_001)
+    await Bun.sleep(0)
+    expect({afterCard,pushes}).toEqual({afterCard:1,pushes:2})
+  } finally { await next.stopLanes() }
+})
