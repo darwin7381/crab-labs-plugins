@@ -507,3 +507,66 @@ test('review6 4 optional peer delivery observer errors are logged after commit',
   expect(journal.failed).toBe(false)
   expect(errors.join(' ')).toContain('optional delivery')
 })
+
+test('review7 1 a disconnected submission after a boot cut cannot acquire the historical Call',async()=>{
+  const {root,pull,stop,boot} = await peerPull()
+  expect((await pull()).block).toContain('secret-body')
+  await stop()
+  // Kill the restarting daemon just after Claims saved cut, before initMain
+  // selected the generation or could reconcile peer_claims in the Journal.
+  const child = Bun.spawnSync([process.execPath,'--no-env-file','-e',`
+    import * as L from './lanes.ts'
+    import { Claims } from './onsen-claims.ts'
+    import { ItemReceiver } from './onsen-receive.ts'
+    const root = process.argv[1], quiet=()=>{}
+    let cut=false
+    const spool = {cfg:{agent:'me'},unreceiptedMainCalls:()=>[],hasItemReports:()=>false,
+      recordItemReport(line){cut=line.body.outcome==='cut'; return true}}
+    const claims = new Claims(root+'/claims.json',spool,quiet,quiet)
+    claims.onPeerClaimsChanged = ()=>{
+      L.journalMainPeerClaims()
+      if (cut && !claims.owns('i')) process.kill(process.pid,'SIGKILL')
+    }
+    L.useItemReceiver(new ItemReceiver({active:true,canReceive:true},claims,quiet))
+    L.lanesInit({role:'tg',agent:'me',workspaceDir:root,stateDir:root,transcriptDir:root,log:quiet})
+    process.exit(2)
+  `,root],{cwd:import.meta.dir,env:{...process.env,GENESIS_LANES:'1'}})
+  expect(child.signalCode,child.stderr.toString()).toBe('SIGKILL')
+  const server = Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response(null,{status:503})})
+  const prev = {LANES_TG_PORT:process.env.LANES_TG_PORT,MCP_TOKEN_DIR:process.env.MCP_TOKEN_DIR}
+  const submitted = await (async()=>{
+    try {
+      process.env.LANES_TG_PORT = String(server.port)
+      process.env.MCP_TOKEN_DIR = root
+      const inbox = await import('./lanes.ts?cut-inbox') as typeof import('./lanes.ts')
+      return await inbox.resolveMainCall('peer','424')
+    } finally {
+      server.stop(true)
+      for (const [key,value] of Object.entries(prev)) if (value==null) delete process.env[key]; else process.env[key]=value
+    }
+  })()
+  const at = submitted!.result!.at
+  await Bun.sleep(5)
+  const next = await boot()
+  expect(next.claims.owns('i')).toBe(false)
+  expect(next.main.currentGen()?.peer_claims).toEqual([])
+  expect(Journal.peerTurn(next.j.path,at,'424').lastMain?.peer_claims).toMatchObject([{call:'424'}])
+  const retry = next.L.savedMainCall('peer','424',at,root)
+  expect(retry).toEqual({reply_to:'8888'})
+})
+
+test('review7 1 a cut Claim cannot spend its free result key before acknowledgement',async()=>{
+  const {claims,pull} = await peerPull()
+  await pull()
+  expect(claims.report('i','cut')).toBe(true)
+  expect(claims.owns('i')).toBe(false)
+  expect(claims.reservePeerResultKey('i','c')).toBeUndefined()
+})
+
+test('review7 1 the same live claim still grants one key and allows a follow-up',async()=>{
+  const {L,root,pull} = await peerPull()
+  await pull()
+  const at = new Date().toISOString()
+  expect(L.savedMainCall('peer','424',at,root)).toMatchObject({call:'424',reply_to:'8888',result:{reserved:true}})
+  expect(L.savedMainCall('peer','424',at,root)).toEqual({call:'424',reply_to:'8888'})
+})

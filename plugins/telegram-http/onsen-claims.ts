@@ -350,7 +350,9 @@ export class Claims implements ClaimStore {
   // freshly taken claims have a free slot. Commit its consumption before giving the key to an inbox.
   reservePeerResultKey(id: string, claim: string): string | undefined {
     const row = this.rows[id]
-    if (!row?.peerResultKeyFree || row.claim_id !== claim) return
+    // A terminal report stays on disk until acknowledged. Its unused key
+    // stops being available as soon as this process releases ownership.
+    if (!row?.peerResultKeyFree || row.claim_id !== claim || !this.owns(id)) return
     delete row.peerResultKeyFree
     this.save(this.connector, this.pollOffset, true)
     return peerResultKey(id, claim)

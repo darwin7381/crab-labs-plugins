@@ -7335,7 +7335,13 @@ export function savedMainCall(to: string, ref: string, at: string, stateDir: str
   const match = held.find(c => reply?.call && c.call === reply.call)
   if (match && reply) {
     if (!match.claim) throw new Error('missing claim ID for Item ' + match.item)
-    const idem = itemReceiver?.claims.reservePeerResultKey?.(match.item, match.claim)
+    // A cut can be durable before the boot-time Journal reconciliation.
+    // History still identifies the quoted message. Only the current claim
+    // can authorize a new named result. Saved send decisions bypass lookup.
+    const claims = itemReceiver?.claims
+    if (claims && (!claims.owns(match.item) || claims.receipt?.(match.item) !== match.claim))
+      return { reply_to: reply.reply_to }
+    const idem = claims?.reservePeerResultKey?.(match.item, match.claim)
     if (idem) reply.result = { at, idem, reserved: true }
   }
   return reply
