@@ -49,28 +49,13 @@ function compare(a: Journal, b: Journal) {
 try {
   const { Journal: Legacy } = await import(resolve(checkout,'lanes-state.ts'))
   copyFileSync(source,input)
-  importState(input,db)
+  importState(input,db,console.warn,asOf ? Date.parse(asOf) : Date.now())
   const exported = join(root,'rollback.jsonl')
   console.log('exported',exportState(db,exported))
   const a: Journal = new Legacy(exported), b = new Journal(db)
   try {
     console.log('loaded',a.load(),b.load())
     compare(a,b)
-    if (asOf) {
-      const start = performance.now()
-      let rows = 0, transitions = 0, batches = 0
-      while (true) {
-        const batch = b.expire(Date.parse(asOf),30)
-        if (!batch.rows && !batch.transitions) break
-        batches++
-        rows += batch.rows
-        transitions += batch.transitions
-      }
-      console.log({rows,transitions,batches,ms:performance.now()-start})
-      b.close()
-      b.load()
-      compare(a,b)
-    }
   } finally { a.close(); b.close() }
   if (differences) process.exitCode = 1
 } catch {
