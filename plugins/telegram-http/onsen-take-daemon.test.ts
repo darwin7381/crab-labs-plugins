@@ -1188,7 +1188,13 @@ test('C5 routes self text only from payload.text', async () => {
 
 test('C5 active connector schedules its own keepwarm with the legacy local switch off, including across restart', async () => {
   const at = Date.now() - 120_000, sid = randomUUID(), ts = (ms: number) => new Date(at + ms).toISOString()
-  const d = await daemon({}, 200, root => {
+  const d = await daemon({}, 200, (root, f) => {
+    // Unrelated result retries can keep pending_bytes positive throughout a successful Item write.
+    const dir = join(root, 'tg', 'onsen')
+    mkdirSync(dir, { recursive: true })
+    const receipt = { event: 'lane', call_id: '91', run_id: '92', idem: 'call:91:result', body: { result: { outcome: 'ok' } } }
+    writeFileSync(join(dir, 'scheduled-results.json'), JSON.stringify({ 'fifo:call:91:result': { receipt } }))
+    f.resultStatuses.set('91', Array(20).fill(503))
     writeFileSync(join(root, '.lanes', 'main-expected'), sid)
     writeFileSync(join(root, sid + '.jsonl'), [
       { type: 'user', timestamp: ts(0), message: { content: '做這件事' } },
