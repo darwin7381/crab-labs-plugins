@@ -11011,7 +11011,10 @@ async function peerCall(port: number | undefined, path: string, method: 'GET' | 
     const r = await fetch(`http://127.0.0.1:${port}${path}`, { method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenFor(port)}` },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(15_000) })
     if (!ownership) {
-      const result = await r.json().catch(() => null) as { retry?: boolean } | null
+      const result = await r.json().catch(() => null) as { ok?: boolean; retry?: boolean } | null
+      // The hop gate treats null as unreachable and lets the send through.
+      if (path === '/lanes/outbound-check')
+        return result && (r.ok || !result.ok) ? result : { error: 'HTTP ' + r.status }
       if (r.ok) return result
       // Only the existing outbound reporter uses an explicit refusal to retry.
       return path === '/lanes/outbound' && r.status === 503 && result?.retry === true

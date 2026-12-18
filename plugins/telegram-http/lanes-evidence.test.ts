@@ -18,7 +18,7 @@ function fixture() {
   return {root,file:statePath(root),src:join(root,'lanes/state.jsonl')}
 }
 const keys = ['GENESIS_LANES','LANES_DIR','TELEGRAM_STATE_DIR','CHANNEL_INBOX_ONLY','LANES_TG_STATE_DIR',
-  'LANES_INBOX_PORT','MCP_TOKEN_DIR','LANES_ROUTER']
+  'LANES_INBOX_PORT','LANES_TG_PORT','MCP_TOKEN_DIR','LANES_ROUTER']
 const before = keys.map(k=>process.env[k])
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root,{recursive:true,force:true})
@@ -1078,6 +1078,48 @@ async function outboundRouter(root:string) {
   const post = async (id:number,extra={})=>(await fetch('http://127.0.0.1:'+http.port+'/lanes/outbound',{method:'POST',body:body(id,extra)})).status
   return {...http,post,body,errors}
 }
+
+test('review9 1 a stopped thread stays refused while tg drains an admitted outbound',async()=>{
+  const {root} = fixture(), release = Promise.withResolvers<void>()
+  const {L,port,close} = await outboundRouter(root)
+  process.env.MCP_TOKEN_DIR = root
+  process.env.LANES_TG_PORT = String(port)
+  const I = await import('./lanes.ts?inbox-drain-check') as typeof import('./lanes.ts')
+  const thread = 'test#t-17'
+  const threads = L.__lanesState().threads
+  threads[thread] = {id:thread,lane:'main',peer:'eve',hops:6,stopped:'budget',tokens:0,created:'',last:''}
+  const req = Object.assign((async function*(){
+    yield Buffer.from('{')
+    await release.promise
+    yield Buffer.from('"msgId":17}')
+  })(),{method:'POST',headers:{}})
+  const pending = L.handleLanesHttp(new URL('http://127.0.0.1/lanes/outbound'),req as any,{writeHead:quiet,end:quiet} as any)
+  try {
+    expect(await I.checkMainSend(thread,7)).toEqual({ok:false,hop:7,why:'thread stopped (budget)'})
+    let stopped = false
+    const drain = L.stopLanes().then(()=>{stopped=true})
+    const result = await I.checkMainSend(thread,7)
+    expect({result,stopped,hops:threads[thread].hops}).toEqual({
+      result:{error:'lanes unavailable',retry:true},stopped:false,hops:6})
+    release.resolve()
+    await drain
+  } finally { release.resolve(); await pending; await close() }
+})
+
+test('review9 1 outbound-check passes only on disconnect, never on an HTTP refusal',async()=>{
+  let status = 403
+  const tg = Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>status===502
+    ? new Response('unavailable',{status}) : Response.json({error:'denied',retry:false},{status})})
+  process.env.MCP_TOKEN_DIR = fixture().root
+  process.env.LANES_TG_PORT = String(tg.port)
+  const I = await import('./lanes.ts?inbox-refusal') as typeof import('./lanes.ts')
+  try {
+    expect(await I.checkMainSend('t',7)).toEqual({error:'denied',retry:false})
+    status = 502
+    expect((await I.checkMainSend('t',7)).ok).toBeFalsy()
+  } finally { await tg.stop(true) }
+  expect(await I.checkMainSend('t',7)).toEqual({ok:true,hop:7})
+})
 
 for (const quoted of [false,true]) test('review8 4 drain both an in-flight check and a split outbound before close, quoted='+quoted, async()=>{
   const {root} = fixture()
