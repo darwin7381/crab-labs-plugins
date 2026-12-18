@@ -8,10 +8,14 @@ import type { Row } from './lanes-state.ts'
 // Both sides have the same record, registration and prompt indexes.
 // SQLite merges by seq and streams matches. No decoded block survives a
 // lookup, even when a field was never set or the clock ran backwards.
-function select(columns:string,where:string,distinct=false) {
+function select(columns:string,where:string,unordered=false) {
   const query = (table:string) => 'SELECT '+columns+' FROM '+table+' WHERE '+where+' AND ts<=?1'
-  return query('transitions')+(distinct?' UNION ':' UNION ALL ')+query('archive_evidence')+
-    (distinct?'':' ORDER BY seq DESC')
+  return query('transitions')+' UNION ALL '+query('archive_evidence')+
+    (unordered?'':' ORDER BY seq DESC')
+}
+export const peerMessageSQL = {
+  prompt: select('id',"rec='msg' AND json_extract(fields,'$.prompt_id')=?2",true),
+  gen: select('id','gen=?2',true),
 }
 type Hit = {seq:number;id:string;state:string;fields:string}
 export function peerHistory(file: string, at: string, ref: string, apply: (r: Row) => void) {
@@ -66,9 +70,15 @@ export function peerHistory(file: string, at: string, ref: string, apply: (r: Ro
           // A message may have been rebound since this prompt. Read its
           // actual as-of fields before treating it as missing evidence.
           const prompt = typeof main.prompt_id === 'string'
-          const where = prompt ? "rec='msg' AND json_extract(fields,'$.prompt_id')=?2" : 'gen=?2'
-          const ids = db.query<{id:string},[string,string]>(select('id',where,true))
+          const ids = db.query<{id:string},[string,string]>(prompt ? peerMessageSQL.prompt : peerMessageSQL.gen)
+          // UNION would materialize every distinct ID. Remember only a
+          // bounded window of already checked messages. Older repeats cost
+          // another indexed seek, never an archive read.
+          const checked = new Set<string>()
           for (const {id} of ids.iterate(at,prompt ? main.prompt_id : gen.id)) {
+            if (checked.has(id)) continue
+            if (checked.size >= 128) checked.clear()
+            checked.add(id)
             const m = row('msg',id)
             if (m.gen === gen.id && m.prompt_id === main.prompt_id && m.onsen_items?.length)
               throw Error('missing peer claim evidence for the submitting turn ' + main.prompt_id)

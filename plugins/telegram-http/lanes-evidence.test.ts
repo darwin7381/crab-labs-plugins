@@ -522,3 +522,15 @@ test('review3 9 stream open commitments and resume from local ledger after a lat
     expect(failed).toBe(true)
   } finally { LaneHistory.prototype.openPromises=original }
 })
+
+test('review3 12 historical prompts and generations stream matching IDs without a temporary set', async () => {
+  const {peerMessageSQL} = await import('./peer-history.ts')
+  using db = openState(fixture().file)
+  for (const [key,sql] of Object.entries(peerMessageSQL)) {
+    const plan = db.query<{detail:string},[string,string]>('EXPLAIN QUERY PLAN '+sql)
+      .all(at(5),'target').map(r=>r.detail).join('\n')
+    expect(plan).toContain('change_'+key)
+    expect(plan).toContain('evidence_'+key)
+    expect(plan).not.toMatch(/TEMP B-TREE|SCAN /)
+  }
+})

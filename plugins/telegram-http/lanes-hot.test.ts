@@ -28,5 +28,5 @@ for (const metric of ['waiting','latest','early']) test('review3 '+(metric==='wa
   expect(p.success,p.stderr.toString()).toBe(true)
   const {blocks,samples} = JSON.parse(p.stdout.toString())
   expect(blocks).toBe(4)
-  for (const sample of samples) expect(sample.reads).toBeLessThanOrEqual(metric==='waiting'?0:2)
+  for (const sample of samples) expect(sample.reads).toBe(0)
 },30000)
