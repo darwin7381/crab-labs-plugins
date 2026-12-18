@@ -1,0 +1,208 @@
+import { afterEach, expect, test } from 'bun:test'
+import { Database } from 'bun:sqlite'
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Journal } from './lanes-state.ts'
+import { catchUpState, exportState, importState, openState, stageImport } from './lanes-store.ts'
+import { stateChanges } from './lanes-retention.ts'
+
+const roots:string[] = []
+const quiet = () => {}
+const ts = '2025-01-01T00:00:00.000Z'
+const one = JSON.stringify({ts,rec:'event',id:'first',state:'open'})+'\n'
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(),'recovery-')), dir = join(root,'lanes')
+  roots.push(root)
+  mkdirSync(dir)
+  return {root,dir,file:join(dir,'state.db'),src:join(dir,'state.jsonl'),gzip:join(dir,'archive/transitions-2025-01.jsonl.gz')}
+}
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root,{recursive:true,force:true}) })
+
+async function disabled(root:string) {
+  const L = await import('./lanes.ts?recovery-'+roots.length)
+  const alerts:string[] = []
+  L.lanesInit({role:'tg',agent:'test',stateDir:root,workspaceDir:root,transcriptDir:root,log:quiet,
+    stateAlert:(m:string)=>alerts.push(m)} as any)
+  try {
+    expect(L.lanesStartup).toBe('failed')
+    expect(alerts).toHaveLength(1)
+    expect(L.LANES_ON).toBe(false)
+  } finally { L.__journal()?.close() }
+}
+
+test('1 truncated input after staging disables lanes without discarding either source', async () => {
+  const {root,file,src} = fixture()
+  writeFileSync(src,one)
+  stageImport(src,file,quiet)
+  truncateSync(src,0)
+  expect(()=>catchUpState(src,file,quiet)).toThrow('truncated')
+  await disabled(root)
+  expect(existsSync(file)).toBe(false)
+  expect(statSync(src).size).toBe(0)
+  using pending = openState(file+'.pending',true)
+  expect(pending.query('SELECT count(*) n FROM rows').get()).toEqual({n:1})
+})
+
+for (const kind of ['vacuum','removed','zero','replacement']) test('3 cannot restart on an empty store after '+kind, async () => {
+  const {root,src,file} = fixture()
+  if (kind === 'vacuum') {
+    writeFileSync(src,one)
+    importState(src,file,quiet)
+  } else {
+    const j = new Journal(file)
+    j.write('event','first','open')
+    j['store']!.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    j.close()
+  }
+  renameSync(file,file+'.backup')
+  if (kind === 'zero') writeFileSync(file,'')
+  if (kind === 'vacuum') {
+    const db = new Database(file,{create:true})
+    db.exec('VACUUM')
+    db.close()
+    expect(statSync(file).size).toBeGreaterThan(0)
+  }
+  if (kind === 'replacement') {
+    const other = fixture(), blank = new Journal(other.file)
+    blank.load()
+    blank.close()
+    copyFileSync(other.file,file)
+  }
+  await disabled(root)
+  if (kind === 'removed') expect(existsSync(file)).toBe(false)
+})
+
+function archived(id:string) {
+  const f = fixture(), j = new Journal(f.file,()=>Date.parse(ts))
+  j.write('event',id,'closed',{from:id,text:id.repeat(8)})
+  j.expire()
+  j.close()
+  return f
+}
+
+test('4 a different database’s valid gzip of the same size disables lanes and prevents export', async () => {
+  const a = archived('A'), b = archived('B')
+  expect(statSync(a.gzip).size).toBe(statSync(b.gzip).size)
+  copyFileSync(b.gzip,a.gzip)
+  await disabled(a.root)
+  expect(()=>exportState(a.file,a.src)).toThrow(/archive/)
+  expect(existsSync(a.src)).toBe(false)
+})
+test('4 swapping a member after a successful read cannot poison a cached row or reopen it', () => {
+  const a = archived('A'), b = archived('B'), j = new Journal(a.file)
+  try {
+    j.load()
+    expect(j.get('event','A')?.from).toBe('A')
+    renameSync(b.gzip,a.gzip)
+    expect(()=>j.get('event','A')).toThrow(/archive/)
+    expect(()=>j.write('event','A','open')).toThrow(/archive/)
+    expect(j['store']!.count()).toBe(1)
+    expect(j.pending('event')).toHaveLength(0)
+  } finally { j.close() }
+})
+test('4 the catalog must match rec, id and n even for a valid member', () => {
+  const a = archived('A'), j = new Journal(a.file)
+  try {
+    j.load()
+    const db = j['store']!.db
+    db.exec("UPDATE archived SET id='B'")
+    expect(()=>j.get('event','B')).toThrow(/archive/)
+    db.exec("UPDATE archived SET rec='msg',id='A'")
+    expect(()=>j.rows('msg')).toThrow(/archive/)
+    db.exec("UPDATE archived SET rec='event',n=2")
+    expect(()=>j.get('event','A')).toThrow(/archive/)
+  } finally { j.close() }
+})
+
+// Intercept only the actual filesystem publication calls in the disposable process.
+function killDuring(mode:string, point:string, src:string, file:string) {
+  const child = Bun.spawnSync([process.execPath,'--no-env-file','-e',`
+    const [mode,point,src,file] = process.argv.slice(1)
+    const fs = require('node:fs'), link = fs.linkSync, rename = fs.renameSync
+    const die = stage => { if (stage === point) process.kill(process.pid,'SIGKILL') }
+    fs.linkSync = (a,b) => {
+      link(a,b)
+      if (b.endsWith('.gz')) die('gzip')
+      if (b === file || b === file+'.pending') die('database')
+    }
+    fs.renameSync = (a,b) => {
+      rename(a,b)
+      if (a === src) die('retired')
+    }
+    const {stageImport,catchUpState} = await import('./lanes-store.ts')
+    if (mode==='stage') stageImport(src,file)
+    else if (mode==='catch-up') catchUpState(src,file)
+    else new (await import('./lanes-state.ts')).Journal(file).load()
+  `,mode,point,src,file],{cwd:import.meta.dir})
+  expect(child.signalCode,child.stderr.toString()).toBe('SIGKILL')
+}
+
+for (const mode of ['stage','auto','catch-up']) for (const point of ['gzip','database','retired']) {
+  if (mode === 'stage' && point === 'retired') continue
+  test('5 retry after SIGKILL at '+mode+' '+point, () => {
+    const {dir,file,src} = fixture()
+    const original = one + one.replace('2025-01','2025-02').replace('first','second')
+    writeFileSync(src,original)
+    if (mode === 'catch-up') stageImport(src,file,quiet)
+    killDuring(mode,point,src,file)
+    if (mode === 'stage') {
+      appendFileSync(src,one)
+      stageImport(src,file,quiet)
+      catchUpState(src,file,quiet)
+    }
+    if (mode === 'catch-up') catchUpState(src,file,quiet)
+    const boot = new Journal(file)
+    try {
+      expect(boot.load(false,dir,quiet)).toBe(mode==='stage'?3:2)
+      expect([...stateChanges(file)].map(r=>r.id)).toEqual(mode==='stage'?['first','second','first']:['first','second'])
+      expect(boot.pending('event')).toHaveLength(2)
+      expect(readFileSync(src+'.imported','utf8')).toBe(original+(mode==='stage'?one:''))
+      expect(readdirSync(dir).filter(n=>/pending|publishing|import-/.test(n))).toEqual([])
+    } finally { boot.close() }
+  })
+}
+
+test('5 an interrupted automatic publication can also complete through the offline CLI', () => {
+  const {file,src} = fixture()
+  writeFileSync(src,one)
+  killDuring('auto','gzip',src,file)
+  stageImport(src,file,quiet)
+  catchUpState(src,file,quiet)
+  expect([...stateChanges(file)]).toHaveLength(1)
+})
+
+test('12 explicit n, created:null and version fold identically through import, archive, export and legacy replay', async () => {
+  const {dir,file,src} = fixture()
+  const original = [
+    {created:'early',x:'was'}, {created:null,n:47,version:321,x:null},
+  ].map(delta=>JSON.stringify({ts,rec:'msg',id:'old',state:'queued',...delta})+'\n').join('')
+  writeFileSync(src,original)
+  const expected = {ts,rec:'msg',id:'old',state:'queued',n:47,version:2}
+  importState(src,file,quiet)
+  const restored = new Journal(file)
+  try {
+    restored.load()
+    const exported = join(dir,'export.jsonl')
+    exportState(file,exported)
+    expect(readFileSync(exported,'utf8')).toBe(original)
+    if (process.env.LANES_15961_DIR) {
+      const {Journal:Legacy} = await import(join(process.env.LANES_15961_DIR,'lanes-state.ts'))
+      for (const path of [src+'.imported',exported]) {
+        const old = new Legacy(path)
+        try { old.load(); expect(old.get('msg','old')).toEqual(expected) }
+        finally { old.close() }
+      }
+    }
+    expect(restored.get('msg','old')).toEqual(expected)
+    for (let n=2;n<=47;n++) restored.write('msg',String(n),'done')
+    restored.write('msg','old','done')
+    restored.expire(Date.now()+40*86400_000)
+    expect(restored.get('msg','old')).toEqual({...expected,ts:expect.any(String),state:'done',version:3})
+    expect(restored.get('msg','47')?.id).toBe('47')
+    const row = restored.write('msg','old','queued',{n:null})!
+    expect(Object.hasOwn(row,'n')).toBe(false)
+    expect(Object.hasOwn(row,'created')).toBe(false)
+    expect(restored.write('msg','next','queued')?.n).toBe(48)
+  } finally { restored.close() }
+})

@@ -1,0 +1,213 @@
+import { afterEach, expect, test } from 'bun:test'
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Journal } from './lanes-state.ts'
+import { createEvents } from './lanes-events.ts'
+import { LaneHistory, readLedger } from './lanes-history.ts'
+import { WatchWork } from './watch-work.ts'
+import { discoverInboxState, readerStatePath, statePath, importState, stageImport, catchUpState, exportState } from './lanes-store.ts'
+import { MessageTool } from './message-tool.ts'
+
+const roots:string[] = []
+const quiet = () => {}
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(),'evidence-'))
+  roots.push(root)
+  mkdirSync(join(root,'lanes'))
+  return {root,file:statePath(root),src:join(root,'lanes/state.jsonl')}
+}
+const keys = ['GENESIS_LANES','LANES_DIR','TELEGRAM_STATE_DIR','CHANNEL_INBOX_ONLY','LANES_TG_STATE_DIR']
+const before = keys.map(k=>process.env[k])
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root,{recursive:true,force:true})
+  keys.forEach((k,i)=>{ if (before[i]==null) delete process.env[k]; else process.env[k]=before[i] })
+})
+
+const at = (i:number) => new Date(1000*i).toISOString()
+const claim = {event:'e',item:'i',call:'424',claim:'c'}
+const event = {ts:at(1),rec:'event',id:'e',state:'open',from:'peer',btcc_msg_id:'8888',onsen_items:[{kind:'call',onsen_item_id:'i'}]}
+const turn = {ts:at(2),rec:'main',id:'g',pid:1,state:'in_turn',prompt_id:'p',peer_claims:[claim]}
+const release = {ts:at(3),rec:'main',id:'g',state:'idle',peer_claims:null}
+const line = (r:unknown) => JSON.stringify(r)+'\n'
+
+test('2 savedMainCall refuses the downgraded DB after lanes failed to boot', async () => {
+  const {root,file,src} = fixture()
+  process.env.LANES_DIR = root
+  const L = await import('./lanes.ts?downgraded')
+  writeFileSync(src,line(event)+line(turn))
+  importState(src,file,quiet)
+  exportState(file,src)
+  appendFileSync(src,line(release))
+  L.lanesInit({role:'tg',workspaceDir:root,stateDir:root,log:quiet} as any)
+  expect(L.lanesStartup).toBe('failed')
+  expect(()=>L.savedMainCall('peer','424',at(4),root)).toThrow()
+})
+
+for (const stage of [false,true]) test('2 a torn release rejects only the affected turn, staged='+stage, async () => {
+  const {root,file,src} = fixture()
+  process.env.GENESIS_LANES = '0'
+  const L = await import('./lanes.ts?incomplete')
+  writeFileSync(src,line(event)+line(turn))
+  if (stage) stageImport(src,file,quiet)
+  appendFileSync(src,JSON.stringify(release).slice(0,-1))
+  if (stage) catchUpState(src,file,quiet)
+  else importState(src,file,quiet)
+  const lookup = (i:number)=>L.savedMainCall('peer','424',at(i),root)
+  expect(lookup(2)).toMatchObject({call:'424',reply_to:'8888'})
+  expect(()=>lookup(3)).toThrow(/incomplete/)
+  expect(()=>lookup(4)).toThrow(/incomplete/)
+  let clock = 5000
+  const j = new Journal(file,()=>clock)
+  try {
+    j.load()
+    j.write('main','g','idle',{peer_claims:null})
+    clock += 1000
+    j.write('main','g','in_turn',{prompt_id:'q',peer_claims:[claim]})
+    j.expire()
+    expect(lookup(6)).toMatchObject({call:'424',reply_to:'8888'})
+    expect(()=>lookup(4)).toThrow(/incomplete/)
+  } finally { j.close() }
+})
+
+test('2 unparseable middle lines do not let old claims cross a damaged turn boundary', () => {
+  const {file,src} = fixture()
+  writeFileSync(src,line(event)+line(turn)+'bad\n'+line({...turn,ts:at(5),prompt_id:'next',peer_claims:[]}))
+  importState(src,file,quiet)
+  expect(()=>Journal.peerTurn(file,at(4),'')).toThrow(/incomplete/)
+  expect(Journal.peerTurn(file,at(6),'').lastMain?.peer_claims).toEqual([])
+})
+
+test('10 historical prompt binding can be split, rebound or cleared across gzip members', () => {
+  const {file} = fixture()
+  let time = 1000
+  const j = new Journal(file,()=>time)
+  try {
+    j.write('main','g','in_turn',{pid:1,prompt_id:'p'})
+    j.write('msg','m','bound',{gen:'g',onsen_items:event.onsen_items})
+    j.expire()
+    time=2000
+    j.write('msg','m','bound',{prompt_id:'p'})
+    j.expire()
+    time=3000
+    j.write('msg','m','done',{prompt_id:'other'})
+    j.expire()
+    expect(()=>Journal.peerTurn(file,at(2),'')).toThrow(/missing peer claim/)
+    expect(Journal.peerTurn(file,at(3),'').lastMain?.id).toBe('g')
+  } finally { j.close() }
+})
+
+test('6 commitment creation and settlement project only after commit with the previous obligations', () => {
+  const j = new Journal(fixture().file)
+  j.load()
+  const db = j['store']!.db, writes:any[] = []
+  const events = createEvents(j,undefined,(id,obs,refs,previous)=>writes.push(
+    [db.inTransaction, j.get('event',id)?.version,obs[0]?.state,previous?.[0]?.state]))
+  const open = () => events.open('e',{class:'peer',owner:'main',obligations:[
+    {kind:'self',level:'commitment',due_at:60000}]} as any)
+  const reject = () => db.exec("CREATE TRIGGER fail BEFORE INSERT ON rows BEGIN SELECT RAISE(ABORT,'reject'); END")
+  try {
+    reject()
+    expect(open).toThrow('reject')
+    expect(j['store']!.count()).toBe(0)
+    expect(writes).toEqual([])
+    db.exec('DROP TRIGGER fail')
+    open()
+    reject()
+    const settle = () => events.set('e',()=>true,{state:'met'})
+    expect(settle).toThrow('reject')
+    expect(j.get('event','e')?.obligations[0].state).toBe('open')
+    expect(writes).toEqual([[false,1,'open',undefined]])
+    db.exec('DROP TRIGGER fail')
+    settle()
+    expect(writes[1]).toEqual([false,2,'met','open'])
+  } finally { j.close() }
+})
+
+test('6 a rejected run never enters the in-memory queue', async () => {
+  const {root} = fixture()
+  process.env.LANES_DIR = root
+  const L = await import('./lanes.ts?reject-run')
+  L.lanesInit({role:'tg',workspaceDir:root,stateDir:root,agent:'test',transcriptDir:root,log:quiet} as any)
+  const j = L.__journal(), db = j['store']!.db
+  try {
+    db.exec("CREATE TRIGGER fail BEFORE INSERT ON rows WHEN NEW.rec='run' BEGIN SELECT RAISE(ABORT,'disk full'); END")
+    const item = {lane:'lane',state:'queued',ev:{id:'e'},priority:1,enqueued:at(1)}
+    expect(()=>L.__putQueue(item)).toThrow('disk full')
+    expect(j.pending('run')).toHaveLength(0)
+    expect(L.laneBusy('lane')).toBe(false)
+    expect(item).not.toHaveProperty('rid')
+    db.exec('DROP TRIGGER fail')
+    L.__putQueue(item)
+    expect(j.pending('run')).toHaveLength(1)
+    expect(L.laneBusy('lane')).toBe(true)
+  } finally { j.close() }
+})
+
+test('7 fresh watch and ledger readers see the source after an index rollback', () => {
+  const {root,file} = fixture(), path = join(root,'ledger.jsonl')
+  process.env.TELEGRAM_STATE_DIR = root
+  process.env.CHANNEL_INBOX_ONLY = '0'
+  const watch = () => new WatchWork(root,root,()=>null,()=>null,()=>undefined,root).read().commitments.map(c=>c.id)
+  const add = (id:string) => line({ts:at(1),lane:'main',kind:'commitment',text:id,refs:{from:'main-tool',id,who:'me',what:id,due:at(2)}})
+  const h = new LaneHistory(root,file)
+  try {
+    writeFileSync(path,add('a'))
+    h.sync('ledger')
+    expect(watch()).toEqual(['a'])
+    h['db'].exec("CREATE TRIGGER fail BEFORE INSERT ON ledger BEGIN SELECT RAISE(ABORT,'reject'); END")
+    appendFileSync(path,line({ts:at(1),lane:'main',kind:'action',refs:{commitment_done:'a'}})+add('b'))
+    expect(()=>h.sync('ledger')).toThrow('reject')
+    expect(watch()).toEqual(['b'])
+    expect([...readLedger(root,file)].map(r=>r.refs.id)).toEqual(['b'])
+    h['db'].exec('DROP TRIGGER fail')
+    h.sync('ledger')
+    expect(watch()).toEqual(['b'])
+  } finally { h.close() }
+})
+
+test('11 a failed probe retains the confirmed path, a different agent invalidates it', async () => {
+  const {root,file} = fixture()
+  delete process.env.LANES_TG_STATE_DIR
+  const api = await import('./lanes-store.ts?probe')
+  let agent = 'myself', dir = root, down = false
+  const errors:string[] = []
+  const server = Bun.serve({port:0,hostname:'127.0.0.1',fetch:()=>down?new Response('',{status:503}):
+    Response.json({ok:true,agent,plugin:'telegram-http',state_dir:dir})})
+  const probe = () => api.discoverInboxState(server.port!,'myself',m=>errors.push(m))
+  const path = () => api.readerStatePath(root,root,true)
+  try {
+    await probe()
+    expect(path()).toBe(file)
+    down=true
+    await probe()
+    expect(errors.at(-1)).toContain('unavailable')
+    expect(path()).toBe(file)
+    down=false
+    dir=fixture().root
+    await probe()
+    expect(path()).toBe(statePath(dir))
+    agent='other'
+    await probe()
+    expect(path).toThrow('unavailable')
+  } finally { server.stop(true) }
+})
+
+for (const kind of ['missing','corrupt']) test('11 local numeric message cache and full text fallback survive '+kind+' state', async () => {
+  const {root,file} = fixture()
+  delete process.env.LANES_TG_STATE_DIR
+  process.env.CHANNEL_INBOX_ONLY = kind==='missing'?'1':'0'
+  if (kind==='missing') await discoverInboxState(0,'myself',quiet)
+  else writeFileSync(file,'bad'.repeat(200))
+  const calls:string[] = []
+  const tool = new MessageTool('me',root,root,root,async path=>{
+    calls.push(path)
+    return {status:200,json:{number:18,from:'peer',to:'me',text:'remote',line:'call'}}
+  })
+  tool.remember('call',17,'peer','me','known')
+  expect(await tool.call({id:'mesh-17'})).toEndWith('known')
+  expect(await tool.call({id:17})).toEndWith('known')
+  expect(calls).toEqual([])
+  expect(await tool.call({id:18})).toEndWith('remote')
+  expect(calls).toEqual(['/v1/messages/18/full'])
+})
