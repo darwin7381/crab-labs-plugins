@@ -6093,6 +6093,13 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
     if (!req.url) { res.writeHead(404).end('not found'); return }
     const u = new URL(req.url, `http://${HTTP_HOST}:${HTTP_PORT}`)
 
+    // stopLanes turns LANES_ON off immediately. Refuse new work before the
+    // lanes-off fallbacks, including reports the inbox can safely retry.
+    if (shuttingDown || (!Lanes.LANES_ON && Lanes.lanesStartup === 'failed' && u.pathname === '/lanes/outbound')) {
+      Lanes.refuseLanesRequest(res)
+      return
+    }
+
     if (!INBOX_ONLY && (u.pathname === '/watch' || u.pathname === '/watch/wait')) {
       await watchHttp(req, res, u, watchTool, mcpToken)
       return

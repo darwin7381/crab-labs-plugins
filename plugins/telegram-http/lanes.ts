@@ -309,16 +309,25 @@ function writeJsonAtomic(p: string, v: unknown, mode = 0o600): void {
   writeFileSync(tmp, JSON.stringify(v, null, 2), { mode })
   renameSync(tmp, p)
 }
-function appendJsonl(name: `${typeof journalNames[number]}.jsonl`, rec: Record<string, unknown>): void {
-  if (stopping) return
+// Only a request admitted before shutdown may finish its mandatory writes.
+// It holds the original Journal open through trackWork, never a replacement.
+function mayPersist(admitted?: Journal): boolean {
+  if (!admitted) return !stopping
+  if (admitted !== journal || admitted.failed) throw Error('outbound writer unavailable')
+  return true
+}
+function appendJsonl(name: `${typeof journalNames[number]}.jsonl`, rec: Record<string, unknown>, admitted?: Journal): void {
+  if (!mayPersist(admitted)) return
   try {
     const text = JSON.stringify({ ts: nowIso(), ...rec }) + '\n', path = join(LANES_DIR, name)
     rotateJournal(path, Buffer.byteLength(text), journalLimit())
     appendFileSync(path, text, { mode: 0o600 })
   } catch (e) {
     D?.log('error', `lanes: append ${name} failed: ${e}`)
+    if (admitted) throw e
     return
   }
+  if (stopping) return // startup will index the appended tail
   try { history().sync(name.slice(0, -'.jsonl'.length) as typeof journalNames[number]) }
   catch (e) { D?.log('warn', `lanes: index sync for ${name} failed: ${e}`) }
 }
@@ -1308,13 +1317,17 @@ function loadState(): void {
   for (const lane of interrupted) { lane.status = 'idle'; S.lanes[lane.id] = lane }
 }
 const stateWarning = (message: string) => D.log('warn', message)
-function writeStateSnapshot(): void {
-  try { writeLaneState(statePath(), S, stateWarning) } catch (e) { D.log('error', `lanes: state save failed: ${e}`) }
+function writeStateSnapshot(required = false): void {
+  try { writeLaneState(statePath(), S, stateWarning) }
+  catch (e) {
+    D.log('error', `lanes: state save failed: ${e}`)
+    if (required) throw e
+  }
 }
-function saveState(): void {
-  if (stopping) return
+function saveState(admitted?: Journal): void {
+  if (!mayPersist(admitted)) return
   if (threadSink) { try { syncThreads() } catch (e) { D.log('warn', `lanes: thread sync: ${e}`) } }     // WO-164: what changed goes to Onsen (the spool)
-  writeStateSnapshot()
+  writeStateSnapshot(!!admitted)
 }
 /** tests only: the live state object */
 export const __lanesState = (): State => S
@@ -2007,9 +2020,9 @@ export const __mainMailThread = (id: string, replyTo: string | null = null, titl
 // ================================================================== ledger / focus
 type LedgerKind = 'action' | 'commitment' | 'escalation' | 'memory_proposal' | 'memory_decision' | 'receipt' | 'notify' | 'fyi' | 'stop' | 'lane_lifecycle'
 /** the audit log (ledger.jsonl + the lane.ledger mirror). Nothing reads it for a view or a state: what the main must know is a field of the event's M3 record. */
-function ledger(e: { lane: string; thread?: string | null; event?: string; kind: LedgerKind; text: string; refs?: unknown; detail?: string }): void {
+function ledger(e: { lane: string; thread?: string | null; event?: string; kind: LedgerKind; text: string; refs?: unknown; detail?: string }, admitted?: Journal): void {
   const rec = { lane: e.lane, thread: e.thread ?? null, event: e.event ?? null, kind: e.kind, text: e.text, refs: e.refs ?? null, detail: e.detail ?? null }
-  appendJsonl('ledger.jsonl', rec)
+  appendJsonl('ledger.jsonl', rec, admitted)
   logos('lane.ledger', { lane: e.lane, thread: e.thread ?? null, event: e.event ?? null, ledger_kind: e.kind, text: e.text.slice(0, 300), refs: e.refs ?? null })
 }
 const NO_FOCUS = '（主線還沒有寫焦點卡。）'
@@ -11008,9 +11021,17 @@ export async function routeRemote(ev: InEvent): Promise<Decision | null> {
 export async function noteMainOutbound(msgId: number | undefined, thread: string | undefined, hop: number | undefined,
   to?: string, text?: string, replyTo?: number | string, delivered = true, o: { line?: Line; ref?: string; replyBody?: string; quoteOnly?: boolean; noReply?: boolean; callId?: string } = {}): Promise<void> {
   if (msgId == null && !o.ref && !delivered) return
-  await peerCall(TG_PORT, '/lanes/outbound', 'POST', { msgId: msgId ?? o.ref ?? null, owner: 'main', thread: thread ?? null, hop: hop ?? null, to: to ?? null, text: (text ?? '').slice(0, 400),
+  const body = { msgId: msgId ?? o.ref ?? null, owner: 'main', thread: thread ?? null, hop: hop ?? null, to: to ?? null, text: (text ?? '').slice(0, 400),
     reply_body: o.replyBody?.slice(0, 400), reply_to: replyTo ?? null, delivered, line: o.line ?? 'call', ...(o.quoteOnly ? { quote_only: true } : {}), ...(o.noReply ? { no_reply: true } : {}),
-    ...(text && asksForNoReply(text) ? { asked_no_reply: true } : {}), ...(o.callId ? { callId: o.callId } : {}) })
+    ...(text && asksForNoReply(text) ? { asked_no_reply: true } : {}), ...(o.callId ? { callId: o.callId } : {}) }
+  // Retry just the local report on explicit refusal before admission. A lost
+  // response or a failed snapshot might already have an action in the ledger.
+  for (const delay of [0, 250, 750, 1500]) {
+    if (delay) await Bun.sleep(delay)
+    const result = await peerCall(TG_PORT, '/lanes/outbound', 'POST', body)
+    if (result?.retry !== true) return
+  }
+  D?.log('warn','lanes: outbound report refused during shutdown')
 }
 /** inbox role, WO-127 (item 6): the main checked mail #id off itself (its mailbox_check went through): a card it did not answer is closed */
 export async function noteMainMailChecked(mailId: number): Promise<void> {
@@ -11156,8 +11177,55 @@ export const handleLaneMailTool = laneOperation(async function handleLaneMailToo
   sendJson(res, 200, await mailTool(name, (b.args ?? {}) as Record<string, unknown>, String(b.lane ?? 'lane'), b.before))
 })
 
+function recordMainOutbound(b: any, owner: Journal): void {
+  // lanes-golive (C2): a mail of the main's is answered in its mailbox, never by an /inject quoting it: only a call's id routes a reply
+  const isCall = b.line == null || b.line === 'call'
+  const noReply = b.delivered !== false && (b.no_reply === true || b.asked_no_reply === true || b.reply_to != null)
+  if (isCall) {
+    const asks = b.reply_to == null && !b.no_reply
+    rememberOutbound(b.msgId, b.callId, { owner: String(b.owner ?? 'main'), thread: b.thread ?? null,
+      peer: b.to?.toLowerCase(), awaiting: b.delivered !== false && asks, ...(noReply ? { no_reply: true } : {}) })
+  }
+  else if (b.line === 'mail' && String(b.owner ?? 'main') === 'main') {
+    const id = String(b.msgId).replace(/^mail-/, '')
+    sentMailThread(id, 'main', b.reply_to != null, typeof b.title === 'string' ? b.title : typeof b.text === 'string' ? b.text.split('\n')[0] : null)
+    if (b.msgId != null) rememberOutbound(`mail-${id}`, undefined, { owner: 'main', peer: b.to?.toLowerCase(),
+      thread: b.thread ?? threadByKey('mail', id)?.id ?? null, awaiting: b.delivered !== false && !noReply, no_reply: noReply })
+  }
+  if (b.thread) { const t = ensureThread(String(b.thread), 'main', null, 0); if (b.hop) t.hops = Math.max(t.hops, Number(b.hop)) }
+  // 002e: what the main itself tells another agent is part of the day's activity (002d: only the lanes' sends were)
+  if (String(b.owner ?? 'main') === 'main' && b.to && b.text) {
+    const mailReply = b.line === 'mail' && b.reply_to != null
+    const tool = mailReply ? 'mailbox_reply' : `send_to_agent(${b.line ?? 'call'})`
+    const ref = b.msgId == null ? '' : String(b.msgId)
+    const where = peerThread(String(b.to), b.thread ?? null, b.reply_to ?? null)   // 002k (C1): before mainSentTo closes the promise this send answers; 002l (D4): the quoted message's conversation
+    if (isCall && b.msgId != null && where.thread && !b.thread && where.from.startsWith('reply_to')) S.outbound[String(b.msgId)].thread = where.thread
+    ledger({ lane: 'main', thread: b.thread ?? (where.from.startsWith('reply_to') ? where.thread : null), event: ref ? `main-send-${ref}` : undefined, kind: 'action',
+      text: `${tool} → ${String(b.to)}：${peerPreview(String(b.text), 'main', b.msgId, b.line ?? 'call')}`, refs: { btcc_msg_id: b.msgId, line: isCall ? 'call' : String(b.line), ...(b.reply_to != null ? { reply_to: String(b.reply_to) } : {}) } }, owner)
+    // File a new commitment on the request this send answered, falling back to the turn's first event.
+    const turnEv = b.quote_only ? undefined : mainTurn()?.events[0]?.id
+    const answered = mailReply
+      ? Promise.resolve(b.delivered === true ? meetMailAnswer(Number(b.reply_to), String(b.to), 'mailbox_reply', ref, true, b.reply_body ?? b.text) : [])
+      : mainSentTo(String(b.to), b.thread ?? null, b.reply_to ?? null, String(b.text), ref, b.delivered !== false, { quoteOnly: b.quote_only === true })
+    background(answered.then(met => {
+      if (liveOwner(owner)) return mainCommitmentCheck({ msgId: b.msgId, to: String(b.to), text: String(b.text), thread: where, ev: met[0] ?? turnEv })
+    }))
+  }
+  saveState(owner)
+}
+
+export function refuseLanesRequest(res: ServerResponse): true {
+  sendJson(res, 503, { error: 'lanes unavailable', retry: true })
+  return true
+}
+
 /** Returns true when the request was handled. Both roles; each endpoint checks its role. */
-export const handleLanesHttp = laneOperation(async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+  if (stopping) return refuseLanesRequest(res)
+  return trackWork(serveLanesHttp(u,req,res))
+}
+
+async function serveLanesHttp(u: URL, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
   if (u.pathname === '/lane-mcp' && D.role === 'tg') { await handleLaneMcp(req, res); return true }
   if (u.pathname === '/lane-steer' && itemReceiver?.mode.canReceive && D.role === 'tg' && req.method === 'POST') {
     const token = laneBearer(req), tok = token && runTokens.get(token)
@@ -11242,39 +11310,17 @@ export const handleLanesHttp = laneOperation(async function handleLanesHttp(u: U
     if (p === '/lanes/turn' && req.method === 'GET') { sendJson(res, 200, { main: mainTurnIdHere() }); return true }   // WO-172: asked by the inbox daemon for the main's sends
     if (p === '/lanes/state' && req.method === 'GET') { sendJson(res, 200, journal.snapshot({ current_gen: main.currentGen()?.id ?? null, wall: S.wall ?? null })); return true }
     if (p === '/lanes/outbound' && req.method === 'POST') {
+      const owner = journal
       const b = await readBody(req)
-      // lanes-golive (C2): a mail of the main's is answered in its mailbox, never by an /inject quoting it: only a call's id routes a reply
-      const isCall = b.line == null || b.line === 'call'
-      const noReply = b.delivered !== false && (b.no_reply === true || b.asked_no_reply === true || b.reply_to != null)
-      if (isCall) {
-        const asks = b.reply_to == null && !b.no_reply
-        rememberOutbound(b.msgId, b.callId, { owner: String(b.owner ?? 'main'), thread: b.thread ?? null,
-          peer: b.to?.toLowerCase(), awaiting: b.delivered !== false && asks, ...(noReply ? { no_reply: true } : {}) })
+      if (!owner || owner !== journal || owner.failed) return refuseLanesRequest(res)
+      try { recordMainOutbound(b, owner) }
+      catch (e) {
+        D.log('error', 'lanes: outbound report failed: '+e)
+        sendJson(res, 500, { error: 'outbound report failed' })
+        return true
       }
-      else if (b.line === 'mail' && String(b.owner ?? 'main') === 'main') {
-        const id = String(b.msgId).replace(/^mail-/, '')
-        sentMailThread(id, 'main', b.reply_to != null, typeof b.title === 'string' ? b.title : typeof b.text === 'string' ? b.text.split('\n')[0] : null)
-        if (b.msgId != null) rememberOutbound(`mail-${id}`, undefined, { owner: 'main', peer: b.to?.toLowerCase(),
-          thread: b.thread ?? threadByKey('mail', id)?.id ?? null, awaiting: b.delivered !== false && !noReply, no_reply: noReply })
-      }
-      if (b.thread) { const t = ensureThread(String(b.thread), 'main', null, 0); if (b.hop) t.hops = Math.max(t.hops, Number(b.hop)) }
-      // 002e: what the main itself tells another agent is part of the day's activity (002d: only the lanes' sends were)
-      if (String(b.owner ?? 'main') === 'main' && b.to && b.text) {
-        const mailReply = b.line === 'mail' && b.reply_to != null
-        const tool = mailReply ? 'mailbox_reply' : `send_to_agent(${b.line ?? 'call'})`
-        const ref = b.msgId == null ? '' : String(b.msgId)
-        const where = peerThread(String(b.to), b.thread ?? null, b.reply_to ?? null)   // 002k (C1): before mainSentTo closes the promise this send answers; 002l (D4): the quoted message's conversation
-        if (isCall && b.msgId != null && where.thread && !b.thread && where.from.startsWith('reply_to')) S.outbound[String(b.msgId)].thread = where.thread
-        ledger({ lane: 'main', thread: b.thread ?? (where.from.startsWith('reply_to') ? where.thread : null), event: ref ? `main-send-${ref}` : undefined, kind: 'action',
-          text: `${tool} → ${String(b.to)}：${peerPreview(String(b.text), 'main', b.msgId, b.line ?? 'call')}`, refs: { btcc_msg_id: b.msgId, line: isCall ? 'call' : String(b.line), ...(b.reply_to != null ? { reply_to: String(b.reply_to) } : {}) } })
-        // File a new commitment on the request this send answered, falling back to the turn's first event.
-        const turnEv = b.quote_only ? undefined : mainTurn()?.events[0]?.id
-        const answered = mailReply
-          ? Promise.resolve(b.delivered === true ? meetMailAnswer(Number(b.reply_to), String(b.to), 'mailbox_reply', ref, true, b.reply_body ?? b.text) : [])
-          : mainSentTo(String(b.to), b.thread ?? null, b.reply_to ?? null, String(b.text), ref, b.delivered !== false, { quoteOnly: b.quote_only === true })
-        background(answered.then(met => mainCommitmentCheck({ msgId: b.msgId, to: String(b.to), text: String(b.text), thread: where, ev: met[0] ?? turnEv })))
-      }
-      saveState(); sendJson(res, 200, { ok: true }); return true
+      sendJson(res, 200, { ok: true })
+      return true
     }
     if (p === '/lanes/peer-check' && req.method === 'POST') {            // 002k (K2): the main's sends and both mailbox_replies, asked by the inbox daemon before it sends
       const b = await readBody(req)
@@ -11346,7 +11392,7 @@ export const handleLanesHttp = laneOperation(async function handleLanesHttp(u: U
     }
   }
   sendJson(res, 404, { error: 'no such lanes route' }); return true
-})
+}
 
 /** /healthz extras */
 export function lanesHealth(): Record<string, unknown> {

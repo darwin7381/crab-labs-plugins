@@ -1008,3 +1008,86 @@ for (const mode of ['stop','disk','deadline']) test.skipIf(mode==='disk' && proc
       sid:false, config:false, registered:false, kills:mode==='deadline'?2:1, alerts:mode==='disk'?1:0
     })
   })
+
+async function outboundRouter(root:string) {
+  const {createServer} = await import('node:http')
+  process.env.GENESIS_LANES = '1'
+  process.env.LANES_DIR = root
+  const L = await import('./lanes.ts?drain-'+Math.random()) as typeof import('./lanes.ts')
+  L.lanesInit({role:'tg',agent:'test',workspaceDir:root,stateDir:root,transcriptDir:root,httpPort:0,log:quiet,authOk:()=>true})
+  const entered = Promise.withResolvers<void>()
+  const server = createServer((req,res)=>{
+    const task = L.handleLanesHttp(new URL(req.url!,'http://127.0.0.1'),req,res)
+    if (req.headers['x-split']) entered.resolve()
+    void task.catch(()=>res.writeHead(500).end())
+  })
+  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve))
+  const port = (server.address() as {port:number}).port
+  const body = (msgId:number)=>JSON.stringify({msgId,to:'peer',text:'question',callId:'call-'+msgId})
+  const post = async (id:number)=>(await fetch('http://127.0.0.1:'+port+'/lanes/outbound',{method:'POST',body:body(id)})).status
+  return {L,post,body,port,entered:entered.promise,close:async()=>{server.close(); await L.stopLanes()}}
+}
+
+test('review7 3 drain an accepted split outbound before close and reject new requests', async()=>{
+  const {root} = fixture()
+  const {L,post,body,port,entered,close} = await outboundRouter(root)
+  const {connect} = await import('node:net')
+  const socket = connect(port,'127.0.0.1')
+  try {
+    expect(await post(17)).toBe(200)
+    const payload = body(18)
+    const reply = new Promise<string>((resolve,reject)=>{
+      let data = ''
+      socket.on('data',b=>{data+=b}).on('end',()=>resolve(data)).on('error',reject)
+    })
+    socket.write('POST /lanes/outbound HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Split: yes\r\nContent-Length: '+payload.length+'\r\n\r\n'+payload.slice(0,-1))
+    await entered
+    let stopped = false
+    const drain = L.stopLanes().then(()=>{stopped=true})
+    const late = await post(19)
+    await Bun.sleep(5)
+    expect(stopped).toBe(false)
+    socket.write(payload.slice(-1))
+    expect(await reply).toStartWith('HTTP/1.1 200')
+    await drain
+    const rows = (await Bun.file(join(root,'ledger.jsonl')).text()).trim().split('\n').map(s=>JSON.parse(s))
+    const next = await outboundRouter(root)
+    try {
+      expect({late,ledger:rows.filter(r=>r.kind==='action').map(r=>r.refs.btcc_msg_id),
+        restored:Object.keys(next.L.__lanesState().outbound)}).toEqual({late:503,ledger:[17,18],restored:['17','18']})
+      expect(next.L.__lanesState().outbound['18']).toMatchObject({callId:'call-18',awaiting:true})
+    } finally { await next.close() }
+  } finally { socket.destroy(); await close() }
+})
+
+for (const failed of ['ledger','snapshot']) test('review7 3 reject outbound on failed '+failed+' write',async()=>{
+  const {root} = fixture()
+  const {post,close} = await outboundRouter(root)
+  try {
+    mkdirSync(join(root, failed==='ledger'?'ledger.jsonl':'state.json.'+process.pid+'.tmp'))
+    expect(await post(17)).toBeGreaterThanOrEqual(500)
+  } finally { await close() }
+})
+
+test('review7 3 inbox retries only a refused local outbound report', async()=>{
+  const {root} = fixture(), bodies:string[] = []
+  const server = Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
+    bodies.push(await req.text())
+    if (bodies.length===1) return Response.json({retry:true},{status:503})
+    if (bodies.length===2) return Response.json({ok:true})
+    return Response.json({error:'snapshot failed'},{status:500})
+  }})
+  const prior = {LANES_TG_PORT:process.env.LANES_TG_PORT,MCP_TOKEN_DIR:process.env.MCP_TOKEN_DIR}
+  try {
+    process.env.LANES_TG_PORT = String(server.port)
+    process.env.MCP_TOKEN_DIR = root
+    const L = await import('./lanes.ts?outbound-retry') as typeof import('./lanes.ts')
+    await L.noteMainOutbound(17,undefined,undefined,'peer','question')
+    expect(bodies).toEqual([bodies[0],bodies[0]])
+    await L.noteMainOutbound(18,undefined,undefined,'peer','second')
+    expect(bodies).toHaveLength(3)
+  } finally {
+    server.stop(true)
+    for (const [key,value] of Object.entries(prior)) if (value==null) delete process.env[key]; else process.env[key]=value
+  }
+})
