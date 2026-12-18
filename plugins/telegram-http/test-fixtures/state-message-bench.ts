@@ -21,14 +21,16 @@ export function messagePlan(h:LaneHistory) {
   return plan
 }
 
-async function median(fn:()=>void | Promise<void>) {
+// Default matches the review's seven samples. --steady also measures a
+// warmed daemon with enough calls to amortize JIT and GC variation.
+async function median(fn:()=>void | Promise<void>, warmup:number, samples:number) {
   const times:number[] = []
-  for (let i=-2;i<7;i++) {
+  for (let i=-warmup;i<samples;i++) {
     const start = performance.now()
     await fn()
     if (i>=0) times.push(performance.now()-start)
   }
-  return +times.sort((a,b)=>a-b)[3]!.toFixed(4)
+  return +times.sort((a,b)=>a-b)[Math.floor(samples/2)]!.toFixed(4)
 }
 
 if (import.meta.main) {
@@ -45,9 +47,13 @@ if (import.meta.main) {
     const tool = new MessageTool('me',root,root,root)
     tool.remember('call',17,'peer','me','cached')
     console.log(h['db'].query('SELECT sqlite_version() version,count(*) n FROM ledger').get(),messagePlan(h))
-    const messages = await median(()=>{assert.equal([...h.messages('17')].length,1)})
-    const ledger = await median(()=>{assert.equal([...readLedger(root,h.path,'17')].length,1)})
-    const call = await median(async()=>{assert((await tool.call({id:17})).endsWith('cached'))})
-    console.log({messages,ledger,call})
+    const measure = async(warmup:number, samples:number) => {
+      const messages = await median(()=>{assert.equal([...h.messages('17')].length,1)}, warmup, samples)
+      const ledger = await median(()=>{assert.equal([...readLedger(root,h.path,'17')].length,1)}, warmup, samples)
+      const call = await median(async()=>{assert((await tool.call({id:17})).endsWith('cached'))}, warmup, samples)
+      console.log(JSON.stringify({warmup,samples,messages,ledger,call}))
+    }
+    await measure(2,7)
+    if (process.argv.includes('--steady')) await measure(30,101)
   } finally { h.close(); rmSync(root,{recursive:true,force:true}) }
 }
