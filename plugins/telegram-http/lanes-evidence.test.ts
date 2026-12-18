@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Journal } from './lanes-state.ts'
@@ -400,7 +400,11 @@ for (const broken of ['first probe','corrupt db']) test('review3 9 local ledger 
 
 test('review3 9 failed first pairing keeps local children and transcript access', async () => {
   const {daemonChildren} = await import('./children-daemon.ts')
-  const {root} = fixture()
+  const {root:parent} = fixture()
+  // Exercise the same alias as /tmp -> /private/tmp on macOS.
+  const root = join(parent,'alias')
+  mkdirSync(join(parent,'workspace'))
+  symlinkSync(join(parent,'workspace'),root,'dir')
   process.env.LANES_DIR = root
   process.env.CHANNEL_INBOX_ONLY = '1'
   delete process.env.LANES_TG_STATE_DIR

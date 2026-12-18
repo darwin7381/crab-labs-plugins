@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { rotateJournal } from './journal-files.ts'
 import { unarchive } from './tools/lanes-unarchive.ts'
 import { closeLaneHistory, LaneHistory, laneHistory } from './lanes-history.ts'
+import { connectionFailed } from './lanes-sqlite.ts'
 import { Journal } from './lanes-state.ts'
 import { catchUpState, exportState, importState, openState, recoverPublication, retireIndexes, stageImport } from './lanes-store.ts'
 
@@ -106,7 +107,7 @@ test('a migration source cannot designate a live SQLite name', () => {
   }
 })
 
-test('publication recovery, cleanup, identity check, index retirement, export and projection rebuild preserve all live names', async () => {
+for (const inject of [false,true]) test('publication recovery, cleanup, identity check, index retirement, export and projection rebuild preserve all live names, inject VNODE='+inject, async () => {
   const { dir, src, file } = fixture()
   writeFileSync(src, line)
   stageImport(src, file, quiet)
@@ -118,6 +119,7 @@ test('publication recovery, cleanup, identity check, index retirement, export an
     linkSync(file, file + '.pending')
     linkSync(file, file + '.publishing')
     linkSync(file, file + '.import-' + randomUUID())
+    expect(statSync(file).nlink).toBe(4)
     for (const suffix of ['', '-wal', '-shm']) writeFileSync(join(dir, 'journal-index.sqlite' + suffix), '')
     recoverPublication(src, file)
     expect(files(file)).toEqual(before)
@@ -131,7 +133,19 @@ test('publication recovery, cleanup, identity check, index retirement, export an
     expect(exportState(file, src)).toBe(1)
     expect(() => stageImport(src, file, quiet)).toThrow()
     expect(() => exportState(file, file)).toThrow()
-    expect(reader.query('SELECT COUNT(*) n FROM archived').get()).toEqual({ n: 1 })
+    expect(statSync(file).nlink).toBe(1)
+    // Air returned 6922 on the existing reader after the extra links were
+    // removed. The four names can be intact even when the handle is stale.
+    const sql = 'SELECT COUNT(*) n FROM archived'
+    const read = () => reader.query(sql).get()
+    const original = Database.prototype.prepare
+    if (inject) Database.prototype.prepare = function (sql:string,...args:any[]) {
+      const stmt = original.call(this,sql,...args)
+      if (this === reader) stmt.get = () => { throw Object.assign(Error('disk I/O error'),{errno:6922}) }
+      return stmt
+    } as typeof original
+    try { expect(read()).toEqual({ n: 1 }) }
+    finally { Database.prototype.prepare = original }
     expect(files(file)).toEqual(before)
   } finally { j.close(); reader.close() }
 })
