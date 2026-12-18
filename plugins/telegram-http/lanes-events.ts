@@ -92,8 +92,10 @@ export function createEvents(J: Journal, changed?: () => void, promises?: (id: s
    *  closed at once. 002q: a Joey line handed to the main keeps its event open until the main's line meets it (002p closed it when the hand-over's
    *  M1 item was done, with the line still owed). */
   function write(e: Row | { id: string }, obs: Ob[], f: Record<string, unknown> = {}): Row {
-    promises?.(e.id, obs, (f.onsen_items ?? (e as Row).onsen_items) as import('./onsen-items.ts').ItemRef[] | undefined, (e as Row).obligations)
+    // J.write updates active rows in place, so retain the old array for the diff.
+    const previous = (e as Row).obligations
     const row = J.write('event', e.id, obs.some(owed) ? 'open' : 'closed', { obligations: obs, ...f })!
+    promises?.(e.id, obs, row.onsen_items, previous)
     try { changed?.() } catch {}
     return row
   }

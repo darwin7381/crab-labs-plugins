@@ -4813,11 +4813,11 @@ function runRec(it: QItem, state: 'queued' | 'leased' | 'running' | 'exited', f:
 }
 /** a new run record for this event: its first run, a retry, a run again after the wall (not an attempt) */
 function queueRun(it: QItem): void {
-  it.rid = `${it.ev.id}#${Date.now().toString(36)}${(++runSeq).toString(36)}`
-  it.state = 'queued'; it.pid = undefined
-  queue.set(it.ev.id, it)
-  runRec(it, 'queued', { ev: lightEv(it.ev), priority: it.priority, summary: it.summary ?? null, enqueued: it.enqueued, extra: it.extra?.map(lightEv) ?? null,
+  const rid = `${it.ev.id}#${Date.now().toString(36)}${(++runSeq).toString(36)}`
+  runRec({ ...it, rid }, 'queued', { ev: lightEv(it.ev), priority: it.priority, summary: it.summary ?? null, enqueued: it.enqueued, extra: it.extra?.map(lightEv) ?? null,
     ...(it.reconnect && { reconnect: true }), deaths: it.deaths ?? null, not_before: it.not_before ?? null, steered: it.steered?.map(lightEv) ?? null })
+  Object.assign(it, { rid, state: 'queued', pid: undefined })
+  queue.set(it.ev.id, it)
 }
 /** 002w (A): the run's event set: its event, the messages riding in it (`extra`: a peer's coalesced messages, alert repeats, Joey's messages a run never
  *  reached) and every Joey message steered into a run of it (`steered`, kept over re-runs). The lane stop, the exit rule, the re-run decision and the
