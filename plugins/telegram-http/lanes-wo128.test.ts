@@ -72,11 +72,15 @@ L.__setMailTool(async b => {
 const meshOut: any[] = []
 L.__setMeshSend(async b => { meshOut.push(b); return { text: `sent to ${b.to}`, msgId: 72000 + meshOut.length, delivered: true } })
 const sent: Array<{ text: string; silent: boolean }> = []
+let refused: string[] | undefined
 const open = new Set<string>()
 const offers: any[] = []
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: ws, transcriptDir: join(tmp, 'tr'), httpPort: 0, log: () => {}, authOk: () => true, registryNames: () => ['eve'],
   notifySession: async (sid: string, notif: any) => { if (!open.has(sid)) return false; offers.push(notif); return true }, streamOpen: (sid: string) => open.has(sid), toolsChanged: () => {},
-  sendBot: async (_c: string, text: string, o: any) => { sent.push({ text, silent: !!o?.silent }); return 9600 + sent.length }, joeyChatId: () => '1' } as any)
+  sendBot: async (_c: string, text: string, o: any) => {
+    if (refused) { refused.push(text); throw Error('refused without spool') }
+    sent.push({ text, silent: !!o?.silent }); return 9600 + sent.length
+  }, joeyChatId: () => '1' } as any)
 const procs: any[] = []
 afterAll(() => { for (const f of Object.keys(L.__lanesState().lanes)) try { writeFileSync(join(tmp, `go-${f}`), 'ok') } catch {}
   for (const p of procs) try { p.kill('SIGKILL') } catch {}
@@ -515,3 +519,45 @@ test('WO-227 #4: the 02:11Z mailbox check of #206648 is visible on the next two 
     }
   } finally { settle(id); await m.kill() }
 })
+
+test('review8 6 a seen but undecided card does not replay both reminders on recovery', async () => {
+  const m = await mainUp(), r = await start(peer('測試區部署時間可以調整嗎？'))
+  try {
+    nextDeadline = hourOut(10)
+    const out = await call(r, 'decide_later', { title: '測試區部署', card: CARD })
+    const id = Number(out.match(/#(\d+)/)![1])
+    expect(await call(r, 'handoff_main', { text: '測試區部署需要主線決定' })).toContain('handed to the main')
+    await call(r, 'receipt', { outcome: 'done', happened: '部署', did: '交給主線', promised: '無', needs_main: '#' + id })
+    await end(r)
+    await takes(m, [r.id], 'seen')
+    await m.hook('Stop', { prompt_id: 'seen', phase: 'final' })
+    expect(ob(r.id, 'main')).toMatchObject({ state: 'met', defer: true, woke: 'urgent' })
+    M().holdOffers(60_000)
+    expect((await L.routeEvent(due(id))).rule).toBe('mail-due-wake')
+    const handoff = ob(r.id, 'main'), answer = ob(r.id, 'peer')
+    expect(handoff).toMatchObject({ state: 'open', woke: 'due' })
+    expect(handoff.defer).toBeUndefined()
+    expect(answer.level).toBe('answer')
+    const first = Math.min(handoff.due_at, answer.due_at)
+    const last = Math.max(handoff.due_at, answer.due_at)
+    const tick = async (now: number) => { L.dueTick(now); await new Promise<void>(done => setImmediate(done)) }
+    const attempts: string[] = []
+    refused = attempts
+    expect(last - first).toBeLessThan(600_000)
+    for (let now = first; now < first + 600_000; now += 1000) await tick(now)
+    refused = undefined
+    const k = sent.length
+    await tick(first + 631_000)
+    // The separate, undelivered Stop report has its own timer.
+    const about = (text: string) => text.includes('這件事放在主線的信箱等決定') && text.includes('#' + id) ||
+      text.includes('還沒有回 eve') && text.includes('測試區部署')
+    expect({ refused: attempts.filter(about).length, recovered: sent.slice(k).filter(s => about(s.text)).length })
+      .toEqual({ refused: 2, recovered: 0 })
+    expect([ob(r.id, 'main').told, ob(r.id, 'peer').told]).toEqual([true, true])
+  } finally {
+    refused = undefined
+    nextDeadline = null
+    settle(r.id)
+    await m.kill()
+  }
+}, 20000)
