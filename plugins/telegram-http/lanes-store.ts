@@ -182,7 +182,10 @@ function connectState(path: string, readonly: boolean) {
         CREATE INDEX IF NOT EXISTS pending_items_event ON pending_items(event,serial);
         CREATE TABLE IF NOT EXISTS quarantined_items(id INTEGER PRIMARY KEY, serial INTEGER NOT NULL,
           event TEXT NOT NULL, payload TEXT NOT NULL, reason TEXT NOT NULL)`)
-      if (!db.query("SELECT 1 FROM pragma_table_info('pending_items') WHERE name='attempts'").get())
+      // A direct staging connection has Bun's small default query cache.
+      // Finalize this one-off probe before the importer needs close(true).
+      using attempts = db.prepare("SELECT 1 FROM pragma_table_info('pending_items') WHERE name='attempts'")
+      if (!attempts.get())
         db.exec('ALTER TABLE pending_items ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0')
     }
     return db
