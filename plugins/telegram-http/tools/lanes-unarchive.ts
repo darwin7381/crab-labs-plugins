@@ -1,6 +1,6 @@
 // Offline rollback to a reader that only knows state.json and the live journals.
 // bun --no-env-file tools/lanes-unarchive.ts <lanes-dir> <state-dir> [--no-daemon-check]
-import { closeSync, copyFileSync, existsSync, fsyncSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { basename, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
@@ -144,7 +144,20 @@ export async function unarchive(dir: string, stateDir: string, allowMissingPid =
   }
   // Only a fully staged operation is visible here. On retry finish the moves
   // before considering a new merge, so no segment can be concatenated twice.
-  const retire = (path: string) => { if (existsSync(path)) renameSync(path, join(pending, basename(path))) }
+  // This directory may have survived an interrupted downgrade. It can
+  // contain only legacy files. Never rename a directory holding live SQLite
+  // handles, even with --no-daemon-check or a misplaced state directory.
+  if (!lstatSync(pending).isDirectory()) throw Error('invalid unarchive directory')
+  for (const name of readdirSync(pending)) {
+    if (/^state\.db(?:$|[-.])/i.test(name) || !lstatSync(join(pending, name)).isFile())
+      throw Error('unexpected file in unarchive directory')
+  }
+  const retire = (path: string) => {
+    const st = lstatSync(path, { throwIfNoEntry: false })
+    if (!st) return
+    if (!st.isFile()) throw Error('cannot retire a non-file legacy index or segment')
+    renameSync(path, join(pending, basename(path)))
+  }
   for (const stem of ['lanes-archive-index.sqlite', 'journal-index.sqlite', 'journal-index.v2.sqlite'])
     for (const suffix of ['', '-wal', '-shm', '-journal']) retire(join(dir, stem + suffix))
   retire(archive)
