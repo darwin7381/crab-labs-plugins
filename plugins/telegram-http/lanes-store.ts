@@ -1,10 +1,11 @@
 // The only writer is the tg daemon (or the importer before publication).
 // Neither SQLite corruption nor a failed migration permits rebuilding an empty store.
 import { constants, Database } from 'bun:sqlite'
-import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
+import { snapshotLease } from './lanes-snapshot.ts'
 import { archiveDir, archivePath, checkRow, databaseId, readBlock, verifiedBlock, verifyFirstAppend, type Block } from './lanes-gzip.ts'
 import { expire, history } from './lanes-retention.ts'
 import { journalLines } from './journal-files.ts'
@@ -57,7 +58,30 @@ export const databasePath = (path: string) => path.replace(/\.jsonl$/, '.db')
 export const headers = 'n,rec,id,state,created,version,ts,terminal,lane,event,session_id,prompt,thread,ms,run_ts,run_id'
 class UninitializedStore extends Error {}
 export function openState(path: string, readonly = false) {
+  if (/\.publishing$/i.test(path)) throw Error('cannot open a publication link')
+  if (!/\.(pending|import-[0-9a-f-]{36})$/i.test(path)) return connectState(path, readonly)
+  if (!readonly) mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+  const lease = snapshotLease(path, false)
+  try {
+    const db = connectState(path, readonly)
+    const close = db.close.bind(db)
+    db.close = () => {
+      close(true)
+      lease[Symbol.dispose]()
+      db.close = close
+    }
+    return db
+  } catch (e) { lease[Symbol.dispose](); throw e }
+}
+
+function connectState(path: string, readonly: boolean) {
   const official = basename(path) === 'state.db'
+  // SQLite resolves symlinks. Opening an alias of a disposable file under
+  // the official name would bypass its lease and select different sidecars.
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    const st = lstatSync(path+suffix,{throwIfNoEntry:false})
+    if (st && (!st.isFile() || (suffix && st.nlink !== 1))) throw Error('unsafe state.db file or sidecar')
+  }
   const fresh = !readonly && !existsSync(path)
   if (fresh) {
     mkdirSync(dirname(path), {recursive:true,mode:0o700})
@@ -440,7 +464,12 @@ function recordMigration(path:string, uuid:string) {
     return
   }
   const tmp = marker+'.tmp'
-  const fd = openSync(tmp,'w',0o600)
+  const stale = lstatSync(tmp,{throwIfNoEntry:false})
+  if (stale) {
+    if (!stale.isFile() || stale.nlink !== 1) throw Error('unsafe installation marker temporary file')
+    rmSync(tmp)
+  }
+  const fd = openSync(tmp,'wx',0o600)
   try { writeFileSync(fd,uuid); fsyncSync(fd) } finally { closeSync(fd) }
   renameSync(tmp,marker)
   syncDir(dirname(path))
@@ -476,6 +505,7 @@ export function requireFresh(path: string, source: string, resuming?:string) {
 export function finishImport(db: Database, input: string) {
   checkArchive(db)
   if (!existsSync(input)) return
+  requireJournal(input)
   const conflict = 'both state.db and state.jsonl exist. Preserve both, reconcile downgrade writes and re-import before restarting lanes.'
   const mark = migration(db,input)
   if (!mark) throw Error(conflict)
@@ -491,8 +521,18 @@ export function finishImport(db: Database, input: string) {
   retire(input)
 }
 
+// The CLI also accepts arbitrary paths. Never let a mistaken input turn
+// source retirement into a rename of a database, WAL, SHM or directory.
+function requireJournal(path: string) {
+  if (/^state\.db(?:$|[-.])/i.test(basename(resolve(path)))) throw Error('reserved SQLite path for state journal')
+  const st = lstatSync(path,{throwIfNoEntry:false})
+  if (st && !st.isFile()) throw Error('expected a regular state journal')
+}
+
 function retire(path: string) {
-  if (!existsSync(path)) return
+  const st = lstatSync(path,{throwIfNoEntry:false})
+  if (!st) return
+  if (!st.isFile()) throw Error('cannot retire non-file state input or index')
   let dest = path + '.imported'
   if (existsSync(dest)) dest += '.' + randomUUID()
   renameSync(path, dest)
@@ -553,6 +593,7 @@ function sameFile(a:string,b:string) {
 // The first durable link pins a fully checkpointed catalog before any month
 // becomes visible. Never infer ownership from a filename or compressed size.
 function publish(tmp:string, output:string, input:string, mark:string, live:boolean, uuid:string) {
+  using lease = snapshotLease(tmp,true)
   if (unsafeSidecars(tmp)) throw Error('incomplete import checkpoint after close')
   requireAbsent(output)
   verify(input,mark)
@@ -562,7 +603,7 @@ function publish(tmp:string, output:string, input:string, mark:string, live:bool
   const src = archiveDir(tmp), dest = archiveDir(output)
   if (existsSync(src)) {
     mkdirSync(dest,{recursive:true,mode:0o700})
-    for (const name of readdirSync(src)) {
+    for (const name of archiveMembers(src)) {
       const from = join(src,name), to = join(dest,name)
       if (!existsSync(to)) linkSync(from,to)
       else if (!sameFile(from,to)) throw Error('conflicting archive: '+name)
@@ -580,6 +621,7 @@ function publish(tmp:string, output:string, input:string, mark:string, live:bool
   }
   rmSync(intent)
   syncDir(dirname(output))
+  removeSnapshot(tmp)
 }
 
 // Before the first link we can discard a private build. After it we must
@@ -606,6 +648,7 @@ function resumePublication(input:string, output:string, live:boolean) {
   })
   if (!linked) publish(tmp,target,input,result.mark,live,result.uuid)
   else {
+    using lease = snapshotLease(tmp,true)
     if (!live) {
       const db = openState(target,true)
       try { finishImport(db,input) } finally { db.close() }
@@ -614,16 +657,20 @@ function resumePublication(input:string, output:string, live:boolean) {
     }
     if (pinned) rmSync(intent)
     syncDir(dirname(target))
+    removeSnapshot(tmp)
   }
-  removeSnapshot(tmp)
   return {count:result.count,invalid:result.invalid}
 }
 
 export function recoverPublication(input:string, output:string) {
+  requireJournal(input)
   if (existsSync(output+'.pending.publishing')) throw Error('interrupted stage, rerun import and catch-up')
   resumePublication(input,output,false)
   // Also cover a kill after removing the intent but before removing pending.
-  if (sameFile(output,output+'.pending')) removeSnapshot(output+'.pending')
+  if (sameFile(output,output+'.pending')) {
+    using lease = snapshotLease(output,true)
+    removeSnapshot(output+'.pending')
+  }
   if (existsSync(output) && existsSync(output+'.pending')) throw Error('state.db conflicts with pending migration')
   if (interruptedSnapshot(output)) throw Error('interrupted state migration, rerun import and catch-up')
 }
@@ -634,12 +681,15 @@ export function importState(input: string, output: string, log = console.warn, n
   return build(input,output,false,log,now)
 }
 export function stageImport(input: string, output: string, log = console.warn, now = Date.now()) {
+  requireJournal(input)
   // A stopped automatic snapshot can become the pending catalog, retaining
   // the original absolute source path, final fingerprint and monthly inodes.
   if (existsSync(output+'.publishing')) {
     requireAbsent(output)
     requireAbsent(output+'.pending')
     requireAbsent(output+'.pending.publishing')
+    using lease = snapshotLease(output,true)
+    if (!lstatSync(output+'.publishing').isFile()) throw Error('invalid publication link')
     renameSync(output+'.publishing',output+'.pending.publishing')
     syncDir(dirname(output))
   }
@@ -658,7 +708,6 @@ export function stageImport(input: string, output: string, log = console.warn, n
       return {mark,count:store.count(),invalid:store.meta().invalid}
     })
     publish(snapshot,output+'.pending',input,result.mark,true,result.uuid)
-    removeSnapshot(snapshot)
     log('lanes: resumed interrupted import, run catch-up')
     return {count:result.count,invalid:result.invalid}
   }
@@ -677,13 +726,17 @@ function interruptedSnapshot(path:string) {
     const id = /^([0-9a-f-]{36})(?:-wal|-shm|-journal|\.archive)?$/.exec(name.slice(prefix.length))?.[1]
     if (id) builds.add(path+'.import-'+id)
   }
+  if (!builds.size) return
+  // Hold exclusivity from the cursor check through cleanup. No worker can
+  // finish a batch between the two. connectState is covered by this lease.
+  using lease = snapshotLease(path,true)
   let snapshot:string|undefined
   for (const tmp of builds) {
     if (sameFile(path,tmp) || sameFile(path+'.pending',tmp)) { removeSnapshot(tmp); continue }
     if (statSync(tmp,{throwIfNoEntry:false})?.size) {
       let db:Database|undefined
       try {
-        db = openState(tmp,true)
+        db = connectState(tmp,true)
         if (db.query('SELECT 1 FROM migration LIMIT 1').get()) {
           if (snapshot) throw Error('multiple interrupted state migrations')
           snapshot = tmp
@@ -691,7 +744,7 @@ function interruptedSnapshot(path:string) {
         }
       } catch (e) {
         if (!(e instanceof UninitializedStore)) throw e
-      } finally { db?.close() }
+      } finally { db?.close(true) }
     }
     removeSnapshot(tmp)
   }
@@ -729,14 +782,30 @@ function finishRetention(store:LaneStore,now:number) {
   if (existsSync(archiveDir(store.db.filename))) store.db.exec('VACUUM')
 }
 
+function archiveMembers(dir: string) {
+  if (!lstatSync(dir).isDirectory()) throw Error('unsafe snapshot archive')
+  const names = readdirSync(dir)
+  for (const name of names) {
+    if (!/^transitions-\d{4}-\d{2}\.jsonl\.gz$/.test(name) || !lstatSync(join(dir,name)).isFile())
+      throw Error('unexpected snapshot archive entry')
+  }
+  return names
+}
+
 // Only disposable import names and successfully published pending snapshots.
 // A failed catch-up still needs its WAL to resume from the committed marker.
 function removeSnapshot(path: string) {
-  rmSync(path+'.archive',{recursive:true,force:true})
+  if (!/\.(pending|import-[0-9a-f-]{36})$/.test(path)) throw Error('not a private state snapshot')
+  const archive = path+'.archive'
+  if (lstatSync(archive,{throwIfNoEntry:false})) {
+    for (const name of archiveMembers(archive)) rmSync(join(archive,name))
+    rmdirSync(archive)
+  }
   for (const suffix of ['-wal','-shm','-journal','']) rmSync(path+suffix, {force:true})
 }
 
 function build(input: string, output: string, live: boolean, log: (message: string) => void, now: number, automatic = false) {
+  requireJournal(input)
   const start = performance.now()
   requireAbsent(output)
   const target = live ? output+'.pending' : output
@@ -749,7 +818,6 @@ function build(input: string, output: string, live: boolean, log: (message: stri
   const result = automatic ? automaticSnapshot(input,tmp,now) : buildSnapshot(input,tmp,live,now)
   if (live) requireAbsent(output)
   publish(tmp,target,input,result.mark,live,result.uuid)
-  removeSnapshot(tmp)
   const { count, invalid } = result
   log(`lanes: ${live ? 'staged' : 'imported'} ${count} transitions in ${Math.round(performance.now()-start)} ms, ${invalid} malformed JSON lines` +
     (live ? ' (pending; stop daemon and run catch-up)' : ' (source retained)'))
@@ -757,6 +825,7 @@ function build(input: string, output: string, live: boolean, log: (message: stri
 }
 
 export function catchUpState(input: string, output: string, log = console.warn) {
+  requireJournal(input)
   const start = performance.now(), pending = output+'.pending'
   const resumed = resumePublication(input,output,false)
   if (resumed) { log('lanes: resumed final state publication'); return {added:0,...resumed} }
@@ -764,7 +833,6 @@ export function catchUpState(input: string, output: string, log = console.warn) 
   if (!existsSync(pending)) throw Error('missing pending state database; run import first')
   const result = runImport(pending,store => store.catchUp(input))
   publish(pending,output,input,result.mark,false,result.uuid)
-  removeSnapshot(pending)
   const { added, count, invalid } = result
   log(`lanes: caught up ${added} transitions in ${Math.round(performance.now()-start)} ms, ${count} total, ${invalid} malformed JSON lines (source retained)`)
   return { added, count, invalid }
@@ -772,6 +840,7 @@ export function catchUpState(input: string, output: string, log = console.warn) 
 
 export function exportState(input: string, output: string) {
   if (existsSync(output)) throw Error('export destination already exists')
+  requireJournal(output)
   const db = openState(input,true), tmp = output+'.export-'+randomUUID()
   try {
     db.exec('BEGIN')

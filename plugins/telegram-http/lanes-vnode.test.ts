@@ -217,3 +217,14 @@ test('shutdown waits for an in-flight digest, cancels queued pumps and closes ev
     else { await Bun.sleep(10); journal.close() }
   }
 })
+
+test('cleanup refuses an unexpected nested database in a disposable archive', () => {
+  const { file, src } = fixture()
+  const nested = join(file + '.import-' + randomUUID() + '.archive', 'state.db')
+  const db = openState(nested)
+  try {
+    const before = files(nested)
+    expect(() => recoverPublication(src, file)).toThrow(/archive entry/)
+    expect(files(nested)).toEqual(before)
+  } finally { db.close(true) }
+})
