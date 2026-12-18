@@ -6,6 +6,7 @@ import { Database } from 'bun:sqlite'
 import { closeSync, fstatSync, openSync, readSync, statSync, type Stats } from 'node:fs'
 import { basename, join } from 'node:path'
 import { parseLedgerLine, peerReference, type LedgerLookup, type LedgerRec } from './lanes-digest.ts'
+import { linesBack } from './transcript-lines.ts'
 import { journalFiles, journalLines, journalNames, type JournalName } from './journal-files.ts'
 
 
@@ -178,9 +179,9 @@ export class LaneHistory {
   opener(id: string) { return this.db.query<{ rule: string; sender: string }, [string]>('SELECT rule,sender FROM route WHERE lane=? ORDER BY rowid LIMIT 1').get(id) }
   // Hold at most one source descriptor per iterator. A roll updates src.name
   // without rewriting the ledger offsets. Read only rows selected by SQLite.
-  private *rows(sql: string, args: (string | number)[]): Generator<LedgerRec> {
+  private *rows(sql: string, args: (string | number)[], seen?: Set<string>): Generator<LedgerRec> {
     const stmt = this.db.prepare<Hit, (string | number)[]>(sql)
-    let fd: number | undefined, source: number | undefined
+    let fd: number | undefined, source: number | undefined, ident: string
     const buffer = Buffer.allocUnsafe(16 * 1024)
     const read = (src: number, start: number, bytes: number) => {
       if (source !== src) {
@@ -191,6 +192,7 @@ export class LaneHistory {
         const st = fstatSync(fd)
         if (file.ident !== st.dev + ':' + st.ino) throw Error('ledger segment changed during lookup')
         source = src
+        ident = file.ident
       }
       const data = bytes <= buffer.length ? buffer : Buffer.allocUnsafe(bytes)
       for (let pos = 0; pos < bytes;) {
@@ -210,6 +212,7 @@ export class LaneHistory {
           row.text = settlement.text
           row.refs = { ...settlement.refs, record: String(row.refs.record), settled_at: settlement.ts }
         }
+        seen?.add(ident!+':'+hit.start)
         yield row
       }
     } finally {
@@ -224,10 +227,12 @@ export class LaneHistory {
   receipt(event: string) {
     return Array.from(this.rows(`SELECT ${location} FROM ledger WHERE event=? AND kind='receipt' ORDER BY id DESC LIMIT 1`, [event]))[0]
   }
-  messages(id: string, handoff = false) {
-    // Older indexes kept mail-N verbatim. Probe both keys without a rebuild.
-    const where = handoff ? "handoff=?1 AND kind='escalation'" : "msg IN (?1,'mail-'||?1) AND kind='action'"
-    return this.rows(`SELECT ${location} FROM ledger WHERE ${where} ORDER BY id DESC`, [id])
+  messages(id: string, handoff = false, seen?: Set<string>) {
+    if (handoff) return this.rows(`SELECT ${location} FROM ledger WHERE handoff=? AND kind='escalation' ORDER BY id DESC`, [id], seen)
+    // Legacy indexes may still have mail-N. Each equality streams in reverse
+    // rowid order, so SQLite can merge the two keys without sorting actions.
+    const seek = `SELECT id,${location} FROM ledger INDEXED BY ledger_msg WHERE msg=? AND kind='action'`
+    return this.rows(`${seek} UNION ALL ${seek} ORDER BY id DESC`, [id,'mail-'+id], seen)
   }
   promises() { return [...this.openPromises()] }
   openPromises() {
@@ -297,47 +302,47 @@ export function prepareLaneHistory(dir: string, path: string): void {
 // Standalone readers may run with lanes disabled, before the first tg boot.
 // In that case only the independent ledger files exist. Never initialize a
 // database here, as that would shadow a pending state migration.
-export function* readLedger(dir: string, path: string | undefined, id?: string, handoff = false): Generator<LedgerRec> {
-  // Watch only needs five bodies. Stream open commitments, retaining
-  // just their IDs to avoid duplicates on a late index failure. Buffer
-  // targeted matches for a single message or handoff until the read ends.
+export function* readLedger(dir: string, path: string | Database | undefined, id?: string, handoff = false): Generator<LedgerRec> {
+  // Resume after a late index failure by physical position for messages
+  // (even identical handoff corrections count) or by id for commitments.
   const seen = new Set<string>()
-  let indexed: LedgerRec[] | undefined
   if (path) try {
-    if (stat(path)) {
+    if (typeof path !== 'string' || stat(path)) {
+      // MessageTool supplies its existing query-only snapshot for this call.
       const history = new LaneHistory(dir,path,true)
       try {
-        history.beginRead()
+        if (typeof path === 'string') history.beginRead()
         if (history.hasLedger()) {
-          if (id === undefined) {
-            for (const row of history.openPromises()) {
-              seen.add(row.refs.id)
-              yield row
-            }
-            return
+          if (id !== undefined) yield* history.messages(id,handoff,seen)
+          else for (const row of history.openPromises()) {
+            seen.add(row.refs.id)
+            yield row
           }
-          indexed = Array.from(history.messages(id,handoff))
+          return
         }
       } finally { history.close() }
     }
   } catch { /* unavailable index, fold the independent ledger below */ }
-  if (indexed) { yield* indexed; return }
-  const hits: LedgerRec[] = [], promises = new Map<string,LedgerRec>()
-  for (const file of journalFiles(join(dir,'ledger.jsonl'))) {
+  for (const file of journalFiles(join(dir,'ledger.jsonl')).reverse()) {
     const fd = openSync(file,'r')
     try {
-      for (const {text} of journalLines(fd)) {
+      const st = fstatSync(fd), ident = st.dev+':'+st.ino
+      // Ledger bodies can exceed the transcript preview limit.
+      for (const {text,start} of linesBack(fd,st.size,0,Infinity)) {
         const r = parseLedgerLine(text)
         if (!r) continue
         if (id !== undefined) {
+          if (seen.has(ident+':'+start)) continue
           if (handoff ? r.kind === 'escalation' && r.refs?.handoff === id :
-            r.kind === 'action' && peerReference(r.refs?.btcc_msg_id)?.number === id) hits.push(r)
+            r.kind === 'action' && peerReference(r.refs?.btcc_msg_id)?.number === id) yield r
         } else if (r.lane === 'main') {
-          if (r.kind === 'commitment' && r.refs?.from === 'main-tool' && !seen.has(r.refs.id)) promises.set(r.refs.id,r)
-          if (r.kind === 'action') promises.delete(r.refs?.commitment_done)
+          if (r.kind === 'action' && r.refs?.commitment_done) seen.add(r.refs.commitment_done)
+          if (r.kind === 'commitment' && r.refs?.from === 'main-tool' && !seen.has(r.refs.id)) {
+            seen.add(r.refs.id)
+            yield r
+          }
         }
       }
     } finally { closeSync(fd) }
   }
-  yield* (id === undefined ? Array.from(promises.values()) : hits).reverse()
 }

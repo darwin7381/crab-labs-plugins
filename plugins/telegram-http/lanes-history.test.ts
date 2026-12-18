@@ -4,7 +4,7 @@ import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileS
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { journalFiles, journalTail, rotateJournal } from './journal-files.ts'
-import { LaneHistory } from './lanes-history.ts'
+import { LaneHistory, readLedger } from './lanes-history.ts'
 import { Journal } from './lanes-state.ts'
 import { LaneArchive } from './lanes-archive.ts'
 import { catchUpState, exportState, importState, openState, stageImport } from './lanes-store.ts'
@@ -285,4 +285,69 @@ test('review6 boot stages all three histories and extends their complete-line of
     expect(h.hasLedger()).toBe(true)
     expect([...h.messages('2')][0]?.text).toBe('body')
   } finally { h.close() }
+})
+
+test('review7 5 ledger_msg seeks both keys in descending order without a sort',async()=>{
+  const {messagePlan} = await import('./test-fixtures/state-message-bench.ts')
+  const root = dir(), h = new LaneHistory(root)
+  try {
+    writeFileSync(join(root,'ledger.jsonl'),['17','mail-17','17','18'].map((id,n)=>JSON.stringify({
+      kind:'action',text:String(n),refs:{btcc_msg_id:id}})+'\n').join(''))
+    h.sync('ledger')
+    h['db'].exec("UPDATE ledger SET msg='mail-17' WHERE id=2")
+    expect([...h.messages('17')].map(r=>r.text)).toEqual(['2','1','0'])
+    const plan = messagePlan(h).join('\n')
+    expect(plan).toContain('SEARCH ledger USING INDEX ledger_msg (msg=?)')
+    expect(plan).not.toMatch(/TEMP B-TREE|SCAN ledger|ledger_kind_ms/)
+  } finally { h.close() }
+})
+
+for (const handoff of [false,true]) test('review7 5 stream matches and resume without duplicates on a late index failure, handoff='+handoff,()=>{
+  const root = dir(), h = new LaneHistory(root)
+  const id = handoff?'ho-17':'17'
+  try {
+    const file = join(root,'ledger.jsonl')
+    const row = (text:string)=>JSON.stringify({text,kind:handoff?'escalation':'action',refs:handoff?{handoff:id}:{btcc_msg_id:17}})+'\n'
+    writeFileSync(file,row('first')+row('same'))
+    rotateJournal(file,1,1)
+    writeFileSync(file,row('same')+row('last'))
+    h.sync('ledger')
+    h['db'].exec('UPDATE ledger SET start=9999999 WHERE id=2')
+    let reads = 0
+    const original = LaneHistory.prototype.messages
+    LaneHistory.prototype.messages = function*(...args) {
+      for (const row of original.apply(this,args)) { reads++; yield row }
+    }
+    try {
+      const rows = readLedger(root,h.path,id,handoff)
+      expect(rows.next().value?.text).toBe('last')
+      expect(reads).toBe(1)
+      expect([...rows].map(r=>r.text)).toEqual(['same','same','first'])
+    } finally { LaneHistory.prototype.messages = original }
+  } finally { h.close() }
+})
+
+test('review7 5 MessageTool probes state and ledger through one short-lived reader and stops on ambiguity',async()=>{
+  const {MessageTool} = await import('./message-tool.ts')
+  const root = dir(), h = new LaneHistory(root)
+  const mail = JSON.stringify({kind:'action',lane:'main',text:'send_to_agent(mail) → peer：ok',refs:{btcc_msg_id:'mail-17',line:'mail'}})+'\n'
+  writeFileSync(join(root,'ledger.jsonl'),mail.repeat(12))
+  h.sync('ledger')
+  const tool = new MessageTool('me',root,root,root)
+  tool.remember('call',17,'peer','me','cached')
+  const prepare = Database.prototype.prepare, messages = LaneHistory.prototype.messages
+  const readers = new Set<Database>()
+  let read = 0
+  Database.prototype.prepare = function(sql:string,...args:any[]) {
+    if (this.filename===h.path && /FROM (transitions|ledger)\b/.test(sql)) readers.add(this)
+    return prepare.call(this,sql,...args)
+  } as typeof prepare
+  LaneHistory.prototype.messages = function*(...args) {
+    for (const row of messages.apply(this,args)) { read++; yield row }
+  }
+  try {
+    expect(await tool.call({id:17})).toContain('請指定 mesh 17 或 mail-17')
+    expect({readers:readers.size,read}).toEqual({readers:1,read:1})
+    for (const db of readers) expect(()=>db.query('SELECT 1').get()).toThrow()
+  } finally { Database.prototype.prepare = prepare; LaneHistory.prototype.messages = messages; h.close() }
 })

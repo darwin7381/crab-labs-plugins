@@ -1,12 +1,13 @@
-import { mkdirSync, readFileSync } from 'node:fs'
+import type { Database } from 'bun:sqlite'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
 import type { InboxItem } from './onsen-items.ts'
 import { peerPreviewCaps, peerReference } from './lanes-digest.ts'
 import { readLedger } from './lanes-history.ts'
 import { SentRoutes } from './onsen-routes.ts'
-import { stateChanges } from './lanes-retention.ts'
-import { optionalReaderStatePath, readerStatePath } from './lanes-store.ts'
+import { history } from './lanes-retention.ts'
+import { optionalReaderStatePath, openState } from './lanes-store.ts'
 import { mailTiming, type BodyDeadline, type MailClock } from './mail-deadline.ts'
 
 export const MESSAGE_TOOL = {
@@ -121,19 +122,32 @@ export class MessageTool {
     }
   }
 
-  private *stateRows(number:string) {
-    try { yield* stateChanges(readerStatePath(this.stateDir), {message:number, reverse:true}) }
+  // One query-only snapshot per lookup, closed before any remote fallback.
+  private openReader() {
+    const path = optionalReaderStatePath(this.stateDir)
+    if (!path || !existsSync(path)) return
+    let db: Database | undefined
+    try {
+      db = openState(path,true)
+      db.exec('BEGIN')
+      return db
+    } catch { db?.close() }
+  }
+
+  private *stateRows(db: Database | undefined, number: string) {
+    if (!db) return
+    try { for (const row of history(db,{message:number, reverse:true})) yield row.change }
     catch { /* A degraded router must still allow ledger and remote full-text lookup. */ }
   }
 
-  private *ledgerRows(id: string, handoff = false) {
-    try { yield* readLedger(this.lanesDir, optionalReaderStatePath(this.stateDir), id, handoff) } catch {}
+  private *ledgerRows(id: string, source: string | Database | undefined, handoff = false) {
+    try { yield* readLedger(this.lanesDir,source,id,handoff) } catch {}
   }
 
   private handoff(id: string): Message | null {
     const bodies: string[] = []
     let first: any
-    for (const row of this.ledgerRows(id, true)) {
+    for (const row of this.ledgerRows(id, optionalReaderStatePath(this.stateDir), true)) {
       if (row.kind !== 'escalation' || row.refs?.handoff !== id || typeof row.text !== 'string') continue
       const prefix = '〔' + id + '〕'
       bodies.push(row.text.startsWith(prefix) ? row.text.slice(prefix.length) : row.text)
@@ -165,8 +179,8 @@ export class MessageTool {
     }
     // Pre-upgrade run records carry the event before display formatting. M1 also keeps the peer notification.
     if (ref.line && hits.size || hits.size === 2) return hits
-    for (const r of this.stateRows(ref.number)) {
-      if (ref.line && hits.get(ref.line) || hits.size === 2) break
+    using db = this.openReader()
+    for (const r of this.stateRows(db,ref.number)) {
       if (r.rec === 'run' && r.ev) {
         for (const e of [r.ev, ...(Array.isArray(r.extra) ? r.extra : []), ...(Array.isArray(r.steered) ? r.steered : [])]) {
           if (e?.source !== 'mesh' || e.synthetic || e.local_msg_id || typeof e.text !== 'string') continue
@@ -177,10 +191,10 @@ export class MessageTool {
         if (meta?.via === 'local-inject' && typeof p.content === 'string')
           add({ number: meta.btcc_msg_id, line: meta.line ?? 'call', from: meta.user, to: this.agent, at: meta.ts ?? r.ts, text: p.content }, p.content.length >= 4000)
       }
+      if (ref.line && hits.get(ref.line) || hits.size === 2) return hits
     }
     // The exact id of a send lives in refs. An old preview at the writer's cap is never passed off as a complete message.
-    for (const r of this.ledgerRows(ref.number)) {
-      if (ref.line && hits.get(ref.line) || hits.size === 2) break
+    for (const r of this.ledgerRows(ref.number,db)) {
       if (r.kind !== 'action' || r.refs?.delivered === false || reference(r.refs?.btcc_msg_id)?.number !== ref.number) continue
       const m = /^(send_to_agent\((?:mail|call)\)|mailbox_reply|reply_agent\((?:mail|call)\)) → ([^：（\s]+)(?:（hop \d+）)?：([\s\S]*)$/.exec(r.text)
       if (!m) continue
@@ -188,6 +202,7 @@ export class MessageTool {
       const writer = m[1]!.startsWith('reply_agent') || (m[1] === 'mailbox_reply' && r.lane !== 'main') ? 'lane' : 'main'
       add({ number: r.refs.btcc_msg_id, line: r.refs.line, from: this.agent, to: m[2], at: r.ts, text: m[3] },
         m[3]!.length >= peerPreviewCaps[writer])
+      if (ref.line && hits.get(ref.line) || hits.size === 2) break
     }
     return hits
   }
