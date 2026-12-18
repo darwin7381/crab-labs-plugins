@@ -188,7 +188,7 @@ for (const state of ['bound','offered','wake']) test('review3 '+(state==='bound'
     expect(alerts[0]).toContain('reject')
     await main.pump()
     expect(offers).toEqual(state==='bound'?[]:['one'])
-    if (state==='offered') expect(main.handoffWakes().hour).toBe(1)
+    if (state==='offered') expect(main.handoffWakes().hour).toBe(0)
     using reader = openState(j.path,true)
     expect(reader.query("SELECT state FROM rows WHERE rec='msg' AND id='one'").get()).toEqual({state:state==='offered'?'queued':'offered'})
   } finally {
@@ -271,7 +271,8 @@ test('review5 6 a rejected prompt receipt freezes even an offer already in fligh
     await main.mainEvent({event:'Stop',pid:process.pid})
     await Bun.sleep(0)
     const notif = {method:'notifications/claude/channel',params:{content:'one',meta:{}}}
-    j.write('msg','one','queued',{kind:'joey',via:'tg',notif})
+    j.write('event','e','open',{obligations:[{kind:'main',state:'open',item:'one'}]})
+    j.write('msg','one','queued',{event:'e',kind:'joey',via:'tg',notif})
     db.exec("CREATE TRIGGER reject BEFORE INSERT ON transitions WHEN NEW.state='bound' BEGIN SELECT RAISE(ABORT,'reject'); END")
     const flight = main.pump()
     await entered.promise

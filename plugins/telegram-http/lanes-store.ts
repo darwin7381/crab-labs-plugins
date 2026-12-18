@@ -148,7 +148,7 @@ function connectState(path: string, readonly: boolean) {
       if (rc !== 0) throw Error('SQLite PERSIST_WAL failed with code '+rc)
     }
     if (readonly) db.exec('PRAGMA query_only=ON')
-    db.exec('PRAGMA busy_timeout=5000; PRAGMA cache_size=-2048; PRAGMA mmap_size=0; PRAGMA foreign_keys=ON')
+    db.exec('PRAGMA busy_timeout=0; PRAGMA cache_size=-2048; PRAGMA mmap_size=0; PRAGMA foreign_keys=ON')
     const version = () => (db.query('PRAGMA user_version').get() as any).user_version
     // Never bootstrap a pre-existing SQLite file, even after VACUUM.
     if (!fresh && !version()) {
@@ -219,6 +219,9 @@ function connectState(path: string, readonly: boolean) {
         CREATE INDEX IF NOT EXISTS pending_items_event ON pending_items(event,serial);
         CREATE TABLE IF NOT EXISTS quarantined_items(id INTEGER PRIMARY KEY, serial INTEGER NOT NULL,
           event TEXT NOT NULL, payload TEXT NOT NULL, reason TEXT NOT NULL)`)
+      // READWRITE may silently fall back to READONLY on an existing file.
+      // A zero-row UPDATE requires a write transaction without changing data.
+      if (official) db.exec('UPDATE meta SET n=n WHERE 0')
       // A direct staging connection has Bun's small default query cache.
       // Finalize this one-off probe before the importer needs close(true).
       using attempts = db.prepare("SELECT 1 FROM pragma_table_info('pending_items') WHERE name='attempts'")

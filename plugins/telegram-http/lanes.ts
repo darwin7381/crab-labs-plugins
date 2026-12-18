@@ -29,7 +29,6 @@ import { helperSettings, launchSettings, prepareWorkspacePin } from './fleet-lau
 import { queueDetails, queueItem, queueOrigin, type ObservationQueue, type QueuePriority, type QueueSender } from './onsen-queue.ts'
 import { inViews, refusedLaneReceipt } from './lanes-queries.ts'
 import { readerStatePath } from './lanes-store.ts'
-import { isBusy } from './lanes-sqlite.ts'
 import { Journal, type Row } from './lanes-state.ts'
 import { laneRetryText } from './lanes-undelivered.ts'
 import { TASK_CHECK_RULE, type OpenWorkStop } from './lanes-open-work.ts'
@@ -353,8 +352,7 @@ function scheduled(fn: () => void) {
   return () => {
     if (stopping) return
     try { fn() } catch (e) {
-      if (isBusy(e)) D.log('warn','lanes: SQLite busy during scheduled work')
-      else if (!journal?.failed) throw e
+      if (!journal?.failed) throw e
     }
   }
 }
@@ -415,6 +413,7 @@ export function lanesInit(deps: LanesDeps): void {
   const failed = (e: unknown) => {
     if (alerted) return
     alerted = true
+    journal?.fail(e)
     LANES_ON = false
     lanesStartup = 'failed'
     void stopLanes().catch(err => deps.log('error', 'lanes: state close failed: ' + err))
@@ -429,11 +428,7 @@ export function lanesInit(deps: LanesDeps): void {
       wait = startLanes(deps, failed)
       if (!wait) return
       deps.log('warn','lanes: rebuilding projections in background')
-    } catch (e) {
-      if (!isBusy(e)) return failed(e)
-      deps.log('warn','lanes: state busy, retrying startup')
-      wait = Bun.sleep(250)
-    }
+    } catch (e) { return failed(e) }
     const owner = journal
     lanesStartup = 'rebuilding'
     LANES_ON = false
@@ -462,16 +457,19 @@ function startLanes(deps: LanesDeps, failed: (e: unknown) => void): void | Promi
     closeStorage()
     stopping = undefined
     journal = new Journal(join(deps.stateDir ?? LANES_DIR, 'lanes', 'state.db'))
-    journal.load(!!itemReceiver, LANES_DIR, stateWarning)
-    if (journal.projectionsReady) return journal.projectionsReady
     const owner = journal
     owner.onStateError(error => { if (journal === owner) failed(error) })
+    journal.load(!!itemReceiver, LANES_DIR, stateWarning)
+    if (journal.projectionsReady) return journal.projectionsReady
     owner.onQuarantine = message => {
       deps.log('error',message)
       try { deps.stateAlert?.(message,'quarantine') } catch { deps.log('error','lanes: system alert failed') }
     }
     try { prepareLaneHistory(LANES_DIR, journal.path) }
-    catch (e) { D.log('warn', `lanes: journal index unavailable: ${e}`) }
+    catch (e) {
+      if (owner.failed) throw e
+      D.log('warn', `lanes: journal index unavailable: ${e}`)
+    }
     loadState()
     if (retitleThreads('start')) saveState()        // WO-164 titles: the open threads get their titles from the key (Onsen: at the handshake's sync)
     itemReceiver?.claims.restoreMessageIds(journal)
@@ -484,7 +482,7 @@ function startLanes(deps: LanesDeps, failed: (e: unknown) => void): void | Promi
       if (pendingWait(w) && !w.told_at) for (const r of journal.scan('msg', { reference: 'card:' + w.mail_id })) noteCardDigest(r)
     }
     journal.observe(noteCardDigest)
-    main = createMain({ ...mainEnv(), deliveryFailure:failed })
+    main = createMain(mainEnv())
     events = createEvents(journal, writeOpenHandoffs, {
       prepare: planPromises,
       writer: () => takingItems() ? itemWriter : undefined,
@@ -514,7 +512,11 @@ function startLanes(deps: LanesDeps, failed: (e: unknown) => void): void | Promi
       expireState(journal)
     }), 3600_000).unref())
     deliveryModeChanged()
-    timers.add(setInterval(scheduled(() => { if (journal===owner && !lanesStartup) { void main.tick(); checkLaneStalls() } }), 5_000).unref())       // M2: kill -0, the stuck rule; M1: the offer
+    timers.add(setInterval(scheduled(() => {
+      if (journal!==owner || lanesStartup) return
+      void main.tick().catch(e=>D.log('error','lanes: main tick failed: '+e))
+      checkLaneStalls()
+    }), 5_000).unref())
     timers.add(setInterval(scheduled(() => { if (journal===owner && !lanesStartup) checkMainTranscript() }), 2_000).unref())
     // lanes-topics (item 4): a worker closed before the previous daemon stopped, its topic not finished yet (only `pending` ones: older closed lanes untouched)
     later(() => { for (const l of viewStateRows(S.lanes, laneViewFields)) if (l.status === 'closed' && l.topic_close === 'pending' && !l.topic_done && !running.has(l.id)) void finishTopic(S.lanes[l.id], '關閉時 daemon 重啟，開機後補上') },

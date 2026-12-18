@@ -25,7 +25,6 @@ import { alertKinds, callKinds, canWait, deadlineWindowStart, idleDelay, personO
 import { turnAppend, turnMark } from './lanes-turn-transcript.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
 import type { Selection } from './lanes-queries.ts'
-import { isBusy, retryBusy } from './lanes-sqlite.ts'
 import type { Journal, Row } from './lanes-state.ts'
 import { undeliveredItems, undeliveredText, type UndeliveredItem } from './lanes-undelivered.ts'
 import { BOUNDARY_MAIN_RULE, boundaryCardOn, decisionMainRule, decisionsOn, deferDecisionsOn, deferMainRule } from './lanes-boundary.ts'
@@ -287,14 +286,13 @@ export function createMain(E: MainEnv) {
     return active ? new Promise(resolve => drains.push(resolve)) : Promise.resolve()
   }
   async function track(pass: () => Promise<void>) {
-    if (stopped) return
+    if (stopped || J().failed) return
     active++
     try { await pass() }
     catch (e) {
       // Fatal storage errors have already disabled this Journal and queued
       // the router's alert. Don't reject a fire-and-forget pump as well.
-      if (isBusy(e)) E.log('warn','lanes: SQLite busy, retry on next tick')
-      else if (!stopped && !J().failed) throw e
+      if (!stopped && !J().failed) throw e
     } finally {
       if (!--active) for (const drained of drains.splice(0)) drained()
     }
@@ -307,11 +305,12 @@ export function createMain(E: MainEnv) {
   // After an external success, even a non-corrupting SQL rejection needs
   // operator attention. Stop the router without poisoning healthy readers.
   function recordDelivery(record:()=>void, received = ()=>true) {
-    // A hook can retry its transaction up to the first external receipt.
-    // Stream and prompt deliveries already have one on entry.
-    try { retryBusy(record,()=>!received()) }
+    try { record() }
     catch (e) {
-      if (received() && !J().failed && !isBusy(e)) E.deliveryFailure?.(e)
+      if (received() && !J().failed) {
+        J().fail(e)
+        E.deliveryFailure?.(e)
+      }
       throw e
     }
   }
@@ -497,6 +496,7 @@ export function createMain(E: MainEnv) {
   /** WO-177 一: the status record changed (lanes.ts mainStatusChanged, at each record server.ts hands out whose member state or interruption differs): an
    *  item held while the main could not take it is offered at that moment, not at the next tick */
   function statusChanged(clearedMs?: number | null): void {
+    if (J().failed) return
     takeEpoch++                                                             // 1.59.40: a handed-back row may be claimed again
     const g = currentGen()
     // The keeper timestamps a clear to whole seconds. Preserve an observed transition even when
@@ -811,7 +811,7 @@ export function createMain(E: MainEnv) {
         const receiver = E.itemReceiver?.()
         if (receiver && takingItems() && !receiver.claims.blocked()) {
           // Finish the indexed read before receive() lets LaneHistory commit.
-          const ready = retryBusy(()=>J().rows('msg', undefined, 'resume'))
+          const ready = J().rows('msg', undefined, 'resume')
           for (const r of ready) await restoreResumeClaim(receiver, r)
         }
         if (!stopped) await offerNext()
@@ -1072,19 +1072,19 @@ export function createMain(E: MainEnv) {
         }
         // 002w: the offer is awaited, and the main can take it in meanwhile: its UserPromptSubmit names the item (did) and binds it. Only an item still
         // queued becomes `offered`; writing `offered` over `bound` sent a taken item back to be offered again (stuck_unbound), a second delivery.
-        if (wake != null) wakeTimes = [...wakeTimes.filter(t => t > wake - 3600_000), wake]
         for (const id of ids) {
           const r = J().get('msg', id)!
           const times = id === it.id && wake != null ? { handoff_wakes: [...(r.handoff_wakes ?? []), wake] } : undefined
           if (r.state === 'queued') J().write('msg', id, 'offered', { gen: g.id, last_no_wake: null, person_wall_offer: wall.active && !probe || null, ...times })
           else if (times) J().write('msg', id, r.state, times)
+          if (times && wake != null) wakeTimes = [...wakeTimes.filter(t => t > wake - 3600_000), wake]
         }
+        finishFirst(session)
         mentionsReached(dg)                                                                     // WO-181: in its session now: the mentions it carried are read
         J().write('wake', it.id, 'wake', { reason: `main ${probe ? 'walled: its probe' : 'idle'} (gen ${g.id}); offered ${it.kind}${dg ? ' with the digest' : ''}${riders.length ? `, ${riders.length} item(s) riding` : ''}` })
         for (const r of riders) J().write('wake', r.id, 'wake', { reason: `${r.reason}: rides the offer of ${it.id} (gen ${g.id})` })
       })
       try { E.woke?.(J().get('msg', it.id)!, { gen: g.id, probe }) } catch (e) { E.log('warn', `lanes: woke hook: ${e}`) }
-      finishFirst(session)
       delivered(ids)
       return
     }
@@ -1095,14 +1095,15 @@ export function createMain(E: MainEnv) {
       localResumeInFlight = cut
       const sent = await E.offer(notif, 'tg', Number(g.pid)).catch(e => { E.log('warn', `lanes: resume offer failed: ${e}`); return false })
       localResumeInFlight = undefined
-      if (sent) {
-        finishFirst(session)
+      if (sent) recordDelivery(() => {
         // Hooks may already have refused this turn, replaced its gen, or finished it. Count every write
         // on the agent's latest gen. Only a still-open interval between final Stops needs the guard.
         const now = J().lastMain ?? g
         const fields = { resumes: (now.resumes ?? 0) + 1, ...(before === finalStops ? { cut_turn: cut, resume_sent: cut.at } : {}) }
-        J().write('main', now.id, now.state, { ...fields, ...(probe && now === g && deliveryVersion(now) === version ? clearFields : {}) })
-      }
+        J().write('main', now.id, now.state, { ...fields,
+          ...(now.clear_first === session && now.session_id === session ? {clear_first:null} : {}),
+          ...(probe && now === g && deliveryVersion(now) === version ? clearFields : {}) })
+      })
       syncResumes()
     }
   }
@@ -1686,6 +1687,7 @@ export function createMain(E: MainEnv) {
 
   /** /lanes/main-event: every hook event of the main. The reply is what the hook prints. */
   async function mainEvent(b: MainEvent): Promise<MainReply> {
+    if (J().failed) return {}
     takeEpoch++                                                             // 1.59.40: a handed-back row may be claimed again
     const pid = Number(b.pid) || 0
     const ev = String(b.event ?? '')

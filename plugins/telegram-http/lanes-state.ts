@@ -1,7 +1,7 @@
 // Public lanes API. The store commits before publishing changes to live callers.
 import type { ItemWrite, ItemWriter } from './onsen-item-writes.ts'
 import { dirname } from 'node:path'
-import { checkState, isBusy, onStateFailure, retryBusy } from './lanes-sqlite.ts'
+import { checkState, fatal, lockState, onStateFailure, stateError } from './lanes-sqlite.ts'
 import { peerHistory } from './peer-history.ts'
 import { databasePath, finishImport, LaneStore, projectionVersion, retireIndexes, terminal, type Change } from './lanes-store.ts'
 import { expire } from './lanes-retention.ts'
@@ -27,13 +27,25 @@ export class Journal {
   private fault?:Error
   private unsubscribe?:()=>void
   get failed() { return !!this.fault }
+  private reportFailure?: (error:Error)=>void
   onStateError(handler:(error:Error)=>void) {
-    this.unsubscribe = onStateFailure(this.open().db,error=>{
-      if (this.fault) return
-      this.fault = error
-      // Finish unwinding any SQLite transaction before closing its handle.
-      queueMicrotask(()=>handler(error))
-    })
+    this.reportFailure = handler
+    if (this.fault) handler(this.fault)
+  }
+  // Latch before invoking any callback, including shutdown and alerting.
+  // All facades sharing this connection must also refuse an in-flight COMMIT.
+  fail(error:unknown) {
+    if (this.fault) return
+    this.fault = stateError(error)
+    if (this.store) lockState(this.store.db,this.fault)
+    this.reportFailure?.(this.fault)
+  }
+  private checked<T>(run:()=>T):T {
+    try { return run() }
+    catch (e) {
+      if (fatal(e)) this.fail(e)
+      throw this.fault ?? e
+    }
   }
   private active: Record<Table, Map<string, Row>> = { msg: new Map(), main: new Map(), event: new Map(), run: new Map() }
   messageCount = 0
@@ -54,8 +66,7 @@ export class Journal {
     do {
       await Bun.sleep(5)
       if (this.store !== store) return
-      try { if (store.rebuildBatch()) break }
-      catch (e) { if (!isBusy(e)) throw e }
+      if (this.checked(()=>store.rebuildBatch())) break
     } while (true)
     this.projectionsReady = undefined
   }
@@ -95,6 +106,7 @@ export class Journal {
       try {
         checkState(store.db)
         if (source !== this.path) finishImport(store.db,source)
+        this.unsubscribe = onStateFailure(store.db,error=>this.fail(error))
         this.store = store
       } catch (e) { store.close(); throw e }
     }
@@ -175,7 +187,7 @@ export class Journal {
           remove.run(serial)
         }
       })
-      retryBusy(()=>ack.immediate())
+      this.checked(()=>ack.immediate())
       for (const {serial,reason} of bad) this.onQuarantine?.('lanes: reminder '+serial+' quarantined ('+reason+')')
       if (retry.length) throw failure
       return rows.length === itemBatch || done.length+bad.length < rows.length
@@ -192,7 +204,7 @@ export class Journal {
   write(rec: RecKind, id: string, state: string, fields: Record<string, unknown> = {}, pending?:ItemWrite[]): Row | null {
     const line = this.change(rec,id,state,fields)
     const store = this.open()
-    const row = this.fold(line,retryBusy(()=>store.write(line,pending)))
+    const row = this.fold(line,this.checked(()=>store.write(line,pending)))
     this.notify(line,row)
     return row
   }
@@ -202,7 +214,7 @@ export class Journal {
   writePull(items:{id:string; fields:Record<string,unknown>}[], bind:()=>void, wakes:string[], prompt:string) {
     const bound = items.map(({id,fields})=>this.change('msg',id,'bound',fields))
     const log = wakes.map(id=>this.change('wake',id,'wake',{reason:`pulled into the running turn ${prompt}`}))
-    const saved = this.open().writePull(bound,bind,log)
+    const saved = this.checked(()=>this.open().writePull(bound,bind,log))
     const rows = bound.map((line,i)=>this.fold(line,saved[i]!))
     bound.forEach((line,i)=>this.notify(line,rows[i]!))
     for (const line of log) this.notify(line,null)

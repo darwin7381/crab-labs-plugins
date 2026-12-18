@@ -98,7 +98,9 @@ test('4 swapping a member after a successful read cannot poison a cached row or 
     renameSync(b.gzip,a.gzip)
     expect(()=>j.get('event','A')).toThrow(/archive/)
     expect(()=>j.write('event','A','open')).toThrow(/archive/)
-    expect(j['store']!.count()).toBe(1)
+    expect(j.failed).toBe(true)
+    using reader = openState(a.file,true)
+    expect(reader.query("SELECT seq FROM sqlite_sequence WHERE name='transitions'").get()).toEqual({seq:1})
     expect(j.pending('event')).toHaveLength(0)
   } finally { j.close() }
 })
@@ -138,23 +140,23 @@ for (const foreign of [true,false]) test('4 retry a rolled-back first member, fo
     copyFileSync(b.gzip,a.gzip)
     expect(()=>j.expire()).toThrow(/archive/)
     expect(readFileSync(a.gzip).equals(readFileSync(b.gzip))).toBe(true)
-    expect(j.get('event','A')?.state).toBe('closed')
-    expect(db.query('SELECT count(*) n FROM archived').get()).toEqual({n:0})
+    expect(j.failed).toBe(true)
+    using reader = openState(a.file,true)
+    expect(reader.query("SELECT state FROM rows WHERE id='A'").get()).toEqual({state:'closed'})
+    expect(reader.query('SELECT count(*) n FROM archived').get()).toEqual({n:0})
   } finally { j.close() }
 })
 
 test('4 the catalog must match rec, id and n even for a valid member', () => {
-  const a = archived('A'), j = new Journal(a.file)
-  try {
-    j.load()
-    const db = j['store']!.db
-    db.exec("UPDATE archived SET id='B'")
-    expect(()=>j.get('event','B')).toThrow(/archive/)
-    db.exec("UPDATE archived SET rec='msg',id='A'")
-    expect(()=>j.rows('msg')).toThrow(/archive/)
-    db.exec("UPDATE archived SET rec='event',n=2")
-    expect(()=>j.get('event','A')).toThrow(/archive/)
-  } finally { j.close() }
+  for (const [delta,rec,id] of [["id='B'",'event','B'],["rec='msg'",'msg','A'],['n=2','event','A']] as const) {
+    const a = archived('A'), j = new Journal(a.file)
+    try {
+      j.load()
+      j['store']!.db.exec('UPDATE archived SET '+delta)
+      expect(()=>rec==='msg' ? j.rows(rec) : j.get(rec,id)).toThrow(/archive/)
+      expect(j.failed).toBe(true)
+    } finally { j.close() }
+  }
 })
 
 // Intercept only the actual filesystem publication calls in the disposable process.

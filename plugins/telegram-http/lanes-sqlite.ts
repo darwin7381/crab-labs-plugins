@@ -1,53 +1,71 @@
 import { Database } from 'bun:sqlite'
+import { realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 // A query-only reader can be the first to detect damage. Fail the owner of
 // this store even if the immediate caller has a fallback for unavailable data.
-type Owner = { notify:(error:Error)=>void; fault?:Error }
+type Owner = { db:Database; handlers:Set<(error:Error)=>void>; fault?:Error }
 const owners = new Map<string, Owner>()
 const failed = new WeakSet<Database>()
+const lockedWriters = new WeakMap<Database,Error>()
+// Capture the name on open. Resolving it for the first time during an
+// IOERR_VNODE could identify a replacement or a now-missing directory.
+const names = new WeakMap<Database,string>()
+function canonical(path:string) {
+  try { return realpathSync(path) } catch { return resolve(path) }
+}
+const nameOf = (db:Database) => names.get(db) ?? canonical(db.filename)
 
 export function onStateFailure(db: Database, handler: (error: Error) => void) {
-  const path = resolve(db.filename)
-  const owner:Owner = {notify:handler}
-  owners.set(path, owner)
-  return () => { if (owners.get(path) === owner) owners.delete(path) }
+  const path = nameOf(db)
+  let owner = owners.get(path)
+  if (!owner) owners.set(path,owner = {db,handlers:new Set()})
+  if (owner.fault) throw owner.fault
+  owner.handlers.add(handler)
+  return () => {
+    owner.handlers.delete(handler)
+    if (!owner.handlers.size && owners.get(path) === owner) owners.delete(path)
+  }
 }
-function notify(path:string, error:Error): never {
+
+function latch(path:string, error:Error) {
   const owner = owners.get(path)
   if (owner && !owner.fault) {
     owner.fault = error
-    owner.notify(error)
+    failed.add(owner.db)
+    lockedWriters.set(owner.db,error)
+    for (const handler of owner.handlers) handler(error)
   }
-  throw error
+}
+export function lockState(db:Database, error:Error) {
+  failed.add(db)
+  latch(nameOf(db),error)
 }
 export function stateFailure(db: Database, error: Error): never {
-  failed.add(db)
-  notify(resolve(db.filename),error)
+  lockState(db,error)
+  throw error
 }
 export function connectionFailed(db: Database) { return failed.has(db) }
 
 type SQLiteFault = { code?:string; errno?:number; message?:string }
-export function isBusy(error:unknown) {
+class WriterConflict extends Error {}
+function isBusy(error:unknown) {
   const e = error as SQLiteFault
   return ((e?.errno ?? 0) & 255) === 5 || /^SQLITE_BUSY(?:_|$)/.test(e?.code ?? '')
 }
 
-// Retry an entire synchronous operation after its statements and transaction
-// have unwound. Never retry a step inside a stale snapshot or replay a callback.
-export function retryBusy<T>(run:()=>T, canRetry?:()=>boolean):T {
-  try { return run() }
-  catch (e) {
-    if (!isBusy(e) || (canRetry && !canRetry())) throw e
-    return run()
-  }
+export function stateError(error:unknown):Error {
+  if (error instanceof WriterConflict || !isBusy(error)) return error instanceof Error ? error : Error(String(error))
+  const e = error as SQLiteFault
+  const code = e.code ?? (e.errno===517 ? 'SQLITE_BUSY_SNAPSHOT' : 'SQLITE_BUSY')
+  return Object.assign(new WriterConflict(code+' external writer violated exclusive state ownership: '+e.message,{cause:error}),{code,errno:e.errno})
 }
 
-function fatal(error:unknown) {
+export function fatal(error:unknown) {
   const e = error as SQLiteFault
   // Bun may supply the extended number without the symbolic name.
-  if ([10,11,13,14,26].includes((e?.errno ?? 0) & 255) || e?.errno === 1032 ||
-      /^SQLITE_(IOERR|CORRUPT|FULL|CANTOPEN|NOTADB|READONLY_DBMOVED)(_|$)/.test(e?.code ?? '')) return true
+  if ([5,8,10,11,13,14,26].includes((e?.errno ?? 0) & 255) ||
+      /^SQLITE_(BUSY|READONLY|IOERR|CORRUPT|FULL|CANTOPEN|NOTADB)(_|$)/.test(e?.code ?? '')) return true
   // Only use the diagnostic when SQLite provided no more specific result.
   // For example, RAISE(ABORT, ...) has an application-defined message.
   return (!e?.errno || e.errno === 1) && (!e?.code || e.code === 'SQLITE_ERROR') &&
@@ -66,7 +84,12 @@ export function stateObject(db:Database, data:string) {
 
 export function openObserved(path:string) {
   try { return new Database(path,{readwrite:true,create:false}) }
-  catch (e) { if (fatal(e)) notify(resolve(path),e as Error); throw e }
+  catch (e) {
+    if (!fatal(e)) throw e
+    const error = stateError(e)
+    latch(canonical(path),error)
+    throw error
+  }
 }
 
 function sqliteError(db: Database, error: unknown): never {
@@ -74,8 +97,8 @@ function sqliteError(db: Database, error: unknown): never {
   const e = error as SQLiteFault
   const vnode = e?.code === 'SQLITE_IOERR_VNODE' || e?.errno === 6922
   const fault = vnode ? Object.assign(Error('SQLITE_IOERR_VNODE: state database changed under an open connection', { cause: error }),
-    { code: 'SQLITE_IOERR_VNODE', errno: 6922 }) : error as Error
-  if (vnode && !failed.has(db) && !owners.has(resolve(db.filename))) console.error('lanes: ' + fault.message)
+    { code: 'SQLITE_IOERR_VNODE', errno: 6922 }) : stateError(error)
+  if (vnode && !failed.has(db) && !owners.has(nameOf(db))) console.error('lanes: ' + fault.message)
   stateFailure(db,fault)
 }
 
@@ -86,11 +109,12 @@ export function observeState(db: Database) {
   // Bun 1.3.11 only finalizes cached queries at close. Its default 20
   // entries are exhausted during a normal offer. Keep the fixed SQL set
   // cached on this connection only, restoring the global limit synchronously.
-  const path = resolve(db.filename)
+  const path = canonical(db.filename)
+  names.set(db,path)
   // COMMIT and BEGIN use prepared run() too. Keep ROLLBACK available
   // until Bun has unwound the failing transaction and any savepoint.
   const guard = (sql:string) => {
-    const fault = owners.get(path)?.fault
+    const fault = lockedWriters.get(db)
     if (fault && !/^\s*(ROLLBACK|RELEASE)\b/i.test(sql)) throw fault
   }
   const query = db.query.bind(db)
