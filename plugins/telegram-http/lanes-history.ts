@@ -329,11 +329,19 @@ export function* readLedger(dir: string, path: string | Database | undefined, id
   // MessageTool can stop at a full typed hit or a call/mail collision.
   // A handoff needs every part before we can expose even the first one.
   const parts: LedgerRec[] = []
-  for (const file of journalFiles(join(dir,'ledger.jsonl')).reverse()) {
+  const live = join(dir,'ledger.jsonl')
+  // Only the live name can roll. Check its identity across the listing
+  // and open, before yielding any hits from the newest segment.
+  let ino = stat(live)?.ino, files = journalFiles(live), canRefresh = true
+  while (files.length) {
+    const file = files.pop()!
     let fd: number | undefined
     try {
       fd = openSync(file,'r')
-      for (const {text} of linesBack(fd,fstatSync(fd).size,0,Infinity)) {
+      const st = fstatSync(fd)
+      if (file === live && st.ino !== ino) throw Error('ledger rotated during lookup')
+      canRefresh = false
+      for (const {text} of linesBack(fd,st.size,0,Infinity)) {
         const r = parseLedgerLine(text)
         if (!r) continue
         if (handoff) {
@@ -349,6 +357,15 @@ export function* readLedger(dir: string, path: string | Database | undefined, id
         }
       }
     } catch (e) {
+      if (canRefresh && file === live) {
+        const current = stat(live)?.ino // also handles the rename/create gap
+        if (current !== ino) {
+          canRefresh = false
+          ino = current
+          files = journalFiles(live)
+          continue
+        }
+      }
       readerError('lanes: cannot read '+basename(file)+': '+e)
       if (handoff) throw e // A correction alone cannot stand in for the original.
     } finally { if (fd !== undefined) closeSync(fd) }

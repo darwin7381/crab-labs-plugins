@@ -327,6 +327,43 @@ for (const handoff of [false,true]) test('review8 8 discard partial index matche
   } finally { h.close() }
 })
 
+for (const gap of [false,true]) test('review9 2 unpaired handoff survives a roll between listing and open, gap='+gap,()=>{
+  const root = dir(), file = join(root,'ledger.jsonl')
+  const row = (text:string)=>JSON.stringify({lane:'one',kind:'escalation',text,refs:{handoff:'ho-17'}})+'\n'
+  writeFileSync(join(root,'ledger.20261201.jsonl'),row('first'))
+  writeFileSync(file,row('original'))
+  // Force the race at readdir, including the interval between rename and create.
+  const child = Bun.spawnSync([process.execPath,'--no-env-file','-e',`
+    import fs from 'node:fs'
+    import { mock } from 'bun:test'
+    const [root,file,correction] = process.argv.slice(1)
+    const list = fs.readdirSync
+    let rolled = false
+    mock.module('node:fs',()=>({...fs,readdirSync:(dir,...args)=>{
+      const files = list(dir,...args)
+      if (dir===root && !rolled) {
+        rolled = true
+        if (correction) {
+          rotateJournal(file,1,1,new Date('2026-12-02'))
+          fs.appendFileSync(file,correction)
+        } else fs.renameSync(file,root+'/ledger.20261202.jsonl')
+      }
+      return files
+    }}))
+    const {rotateJournal} = await import('./journal-files.ts')
+    const {discoverInboxState} = await import('./lanes-store.ts')
+    const {MessageTool} = await import('./message-tool.ts')
+    process.env.CHANNEL_INBOX_ONLY = '1'
+    await discoverInboxState(0,'first',()=>{})
+    const tool = new MessageTool('me',root,root,root)
+    const text = await tool.call({id:'ho-17'})
+    if (!rolled) throw Error('roll not triggered')
+    process.stdout.write(text)
+  `,root,file,gap?'':row('correction')],{cwd:import.meta.dir})
+  expect(child.exitCode,child.stderr.toString()).toBe(0)
+  expect(child.stdout.toString().split('\n').slice(1).join('\n')).toBe('first\n\noriginal'+(gap?'':'\n\ncorrection'))
+})
+
 test.skipIf(process.getuid?.()===0)('review8 8 an unreadable original never leaves a correction as the entire handoff',async()=>{
   const {MessageTool} = await import('./message-tool.ts')
   const root = dir(), file = join(root,'ledger.jsonl'), id = 'ho-17'
