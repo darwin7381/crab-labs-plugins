@@ -4852,8 +4852,8 @@ if (Lanes.LANES_ON) {
   const agent = lanesAgent
   const crawlHints = new CrawlHints(STATE_DIR, agent)
   Lanes.lanesInit({
-    stateAlert: message => {
-      useLanesMenuRules(false)
+    stateAlert: (message, kind) => {
+      if (kind === 'disabled') useLanesMenuRules(false)
       sendOpsAlert(message, 'lanes-state')
     },
     // WO-157 (Chiron 13:46Z): the one state source: the status record computed now (what goes to Onsen; WO-169: currentStatus()); null = no status here

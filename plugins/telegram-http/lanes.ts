@@ -182,7 +182,7 @@ export type Notif = { method: string; params: unknown }
 type Log = (level: 'info' | 'warn' | 'error', msg: string) => void
 
 export interface LanesDeps {
-  stateAlert?: (message: string) => void
+  stateAlert?: (message: string, kind: 'disabled' | 'quarantine') => void
   role: 'tg' | 'inbox'
   /** WO-157 (Chiron 13:46Z): the main's status now, the one value the daemon reports to Onsen, computed locally (no network; WO-169: the status record,
    *  server.ts currentStatus(): the screen judge's verdict composed with statusOf's facts, or statusOf's view). The one state source of decideWake, the
@@ -420,7 +420,7 @@ export function lanesInit(deps: LanesDeps): void {
     void stopLanes().catch(err => deps.log('error', 'lanes: state close failed: ' + err))
     const message = 'lanes disabled: state failure. ' + String(e)
     deps.log('error', message)
-    try { deps.stateAlert?.(message) } catch { deps.log('error','lanes: system alert failed') }
+    try { deps.stateAlert?.(message,'disabled') } catch { deps.log('error','lanes: system alert failed') }
   }
   const enabled = LANES_ON
   function start(): void | Promise<void> {
@@ -468,7 +468,7 @@ function startLanes(deps: LanesDeps, failed: (e: unknown) => void): void | Promi
     owner.onStateError(error => { if (journal === owner) failed(error) })
     owner.onQuarantine = message => {
       deps.log('error',message)
-      try { deps.stateAlert?.(message) } catch { deps.log('error','lanes: system alert failed') }
+      try { deps.stateAlert?.(message,'quarantine') } catch { deps.log('error','lanes: system alert failed') }
     }
     try { prepareLaneHistory(LANES_DIR, journal.path) }
     catch (e) { D.log('warn', `lanes: journal index unavailable: ${e}`) }
