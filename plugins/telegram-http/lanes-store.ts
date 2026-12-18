@@ -410,13 +410,19 @@ function unsafeSidecars(path: string) {
   return (wal && (!wal.isFile() || wal.size !== 0)) || (shm && !shm.isFile()) || existsSync(path+'-journal')
 }
 
-export function requireFresh(path: string, source: string) {
+function isSnapshot(path:string, name:string) {
+  const prefix = basename(path)+'.import-'
+  return name.startsWith(prefix) && /^[a-f0-9-]{36}$/.test(name.slice(prefix.length))
+}
+
+export function requireFresh(path: string, source: string, resuming?:string) {
   const dir = dirname(path)
   if (!existsSync(dir)) return
   if (existsSync(archiveDir(path)) || existsSync(path+'.migrated') || unsafeSidecars(path)
       || existsSync(path+'.pending') || existsSync(path+'.pending.archive') || unsafeSidecars(path+'.pending')
       || existsSync(path+'.migrated.tmp') || existsSync(path+'.publishing') || existsSync(path+'.pending.publishing')
-      || readdirSync(dir).some(f => f.startsWith(basename(source)+'.imported')))
+      || readdirSync(dir).some(f => f.startsWith(basename(source)+'.imported') ||
+        (isSnapshot(path,f) && (!resuming || f !== basename(resuming)))))
     throw Error('missing state.db with migration, archive or SQLite files present. Restore the matching database and archive before restarting lanes.')
 }
 
@@ -531,13 +537,17 @@ function publish(tmp:string, output:string, input:string, mark:string, live:bool
 // reuse the exact inodes, including on a second interruption during recovery.
 function resumePublication(input:string, output:string, live:boolean) {
   const target = live ? output+'.pending' : output, intent = target+'.publishing'
-  if (!existsSync(intent)) return
-  const prefix = basename(output)+'.import-'
+  const pinned = existsSync(intent), linked = existsSync(target)
+  // The last unlink can be interrupted too. A remaining private name for
+  // the exact published inode is sufficient to finish cleanup on retry.
+  if (!pinned && !linked) return
   const tmp = [output+'.pending',...readdirSync(dirname(output))
-    .filter(n=>n.startsWith(prefix) && /^[a-f0-9-]{36}$/.test(n.slice(prefix.length)))
-    .map(n=>join(dirname(output),n))].find(p=>p!==target && sameFile(p,intent))
-  if (!tmp) throw Error('missing checkpointed state publication')
-  const linked = existsSync(target)
+    .filter(n=>isSnapshot(output,n))
+    .map(n=>join(dirname(output),n))].find(p=>p!==target && sameFile(p,pinned ? intent : target))
+  if (!tmp) {
+    if (!pinned) return
+    throw Error('missing checkpointed state publication')
+  }
   if (linked && !sameFile(target,tmp)) throw Error('conflicting published state database')
   const result = runImport(linked ? target : tmp, store=>{
     const mark = migration(store.db,input)
@@ -553,7 +563,7 @@ function resumePublication(input:string, output:string, live:boolean) {
       retireIndexes(dirname(input))
       syncDir(dirname(input))
     }
-    rmSync(intent)
+    if (pinned) rmSync(intent)
     syncDir(dirname(target))
   }
   removeSnapshot(tmp)
@@ -590,7 +600,7 @@ export function stageImport(input: string, output: string, log = console.warn, n
   if (snapshot) {
     requireAbsent(output)
     requireAbsent(output+'.pending')
-    requireFresh(output,input)
+    requireFresh(output,input,snapshot)
     const result = runImport(snapshot,store=>{
       const mark = migration(store.db,input)
       if (!mark) throw Error('wrong interrupted state migration source')

@@ -138,8 +138,12 @@ test('4 the catalog must match rec, id and n even for a valid member', () => {
 function killDuring(mode:string, point:string, src:string, file:string) {
   const child = Bun.spawnSync([process.execPath,'--no-env-file','-e',`
     const [mode,point,src,file] = process.argv.slice(1)
-    const fs = require('node:fs'), link = fs.linkSync, rename = fs.renameSync
+    const fs = require('node:fs'), link = fs.linkSync, rename = fs.renameSync, remove = fs.rmSync
     const die = stage => { if (stage === point) process.kill(process.pid,'SIGKILL') }
+    fs.rmSync = (path,opts) => {
+      remove(path,opts)
+      if (path.endsWith('.publishing')) die('cleanup')
+    }
     fs.linkSync = (a,b) => {
       link(a,b)
       if (b.endsWith('.publishing')) die('intent')
@@ -158,7 +162,7 @@ function killDuring(mode:string, point:string, src:string, file:string) {
   expect(child.signalCode,child.stderr.toString()).toBe('SIGKILL')
 }
 
-for (const mode of ['stage','auto','catch-up']) for (const point of ['intent','gzip','database','retired']) {
+for (const mode of ['stage','auto','catch-up']) for (const point of ['intent','gzip','database','retired','cleanup']) {
   if (mode === 'stage' && point === 'retired') continue
   test('5 retry after SIGKILL at '+mode+' '+point, () => {
     const {dir,file,src} = fixture()
@@ -262,7 +266,12 @@ test('1+5 protect a committed migration cursor before the first publication link
   expect(()=>new Journal(file).load(false,dir,quiet)).toThrow()
   expect(existsSync(file)).toBe(false)
   expect(readdirSync(dir).some(f=>f.startsWith('state.db.import-'))).toBe(true)
-  if (truncated) expect(()=>stageImport(src,file,quiet)).toThrow('truncated')
+  if (truncated) {
+    expect(()=>stageImport(src,file,quiet)).toThrow('truncated')
+    renameSync(src,src+'.unavailable')
+    expect(()=>openState(file).close()).toThrow()
+    expect(existsSync(file)).toBe(false)
+  }
   else {
     expect(stageImport(src,file,quiet).count).toBe(1)
     if (stage) appendFileSync(src,one)
