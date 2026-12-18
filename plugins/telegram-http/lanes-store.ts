@@ -2,55 +2,18 @@
 // Neither SQLite corruption nor a failed migration permits rebuilding an empty store.
 import { Database } from 'bun:sqlite'
 import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, renameSync, rmSync, statSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { fileLines } from './journal-files.ts'
-import { projectionSchema, RowQueries, decode, type Saved } from './lanes-queries.ts'
+import { RowQueries, decode, type Saved } from './lanes-queries.ts'
 import type { Row, Table } from './lanes-state.ts'
-import { archiveSchema } from './lanes-retention.ts'
+import schema from './lanes-schema.sql' with { type: 'text' }
 
 export const terminal = { event: 'closed', run: 'exited', msg: 'done', main: 'gone' }
 export type Change = { ts: string; rec: string; id: string; state: string; [key: string]: any }
 export const statePath = (dir: string) => join(dir, 'lanes', 'state.db')
 export const databasePath = (path: string) => path.replace(/\.jsonl$/, '.db')
 export const headers = 'n,rec,id,state,created,version,ts,terminal,lane,event,session_id,prompt,thread,ms,run_ts,run_id'
-const schema = () => `
-  CREATE TABLE meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1), n INTEGER NOT NULL,
-    messages INTEGER NOT NULL, last_message INTEGER NOT NULL, last_main TEXT, pid INTEGER, invalid INTEGER NOT NULL);
-  INSERT INTO meta VALUES(1,0,0,0,NULL,NULL,0);
-  CREATE TABLE sessions(session_id TEXT PRIMARY KEY, transcript TEXT, at_ms INTEGER);
-  CREATE TABLE resumes(key TEXT PRIMARY KEY, text TEXT);
-  CREATE TABLE transitions(seq INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, rec TEXT NOT NULL,
-    id TEXT NOT NULL, state TEXT NOT NULL, fields TEXT NOT NULL, registration INTEGER, gen TEXT);
-  CREATE INDEX change_time ON transitions(ts,seq);
-  CREATE INDEX change_record ON transitions(rec,id,seq);
-  CREATE INDEX change_gen ON transitions(gen,seq) WHERE gen IS NOT NULL;
-  CREATE INDEX registrations ON transitions(seq) WHERE registration=1;
-  CREATE TABLE message_refs(ref TEXT, seq INTEGER, PRIMARY KEY(ref,seq)) WITHOUT ROWID;
-  CREATE INDEX message_change ON message_refs(seq);
-  ${archiveSchema}
-  ${['rows','archived'].map(table => `
-    CREATE TABLE ${table}(n INTEGER PRIMARY KEY, rec TEXT NOT NULL, id TEXT NOT NULL, state TEXT NOT NULL,
-      created TEXT NOT NULL, version INTEGER NOT NULL, ts TEXT NOT NULL, terminal INTEGER NOT NULL,
-      lane TEXT, event TEXT, session_id TEXT, prompt TEXT, thread TEXT, ms INTEGER, run_ts TEXT, run_id TEXT,
-      ${table === 'rows' ? 'fields TEXT NOT NULL' : 'block INTEGER NOT NULL REFERENCES blocks'}, UNIQUE(rec,id));
-    CREATE INDEX ${table}_by_rec ON ${table}(terminal,rec,n);
-    CREATE INDEX ${table}_by_time ON ${table}(rec,ms);
-    CREATE INDEX ${table}_by_event ON ${table}(rec,event,n) WHERE event IS NOT NULL;
-    CREATE INDEX ${table}_by_session ON ${table}(session_id,n) WHERE session_id IS NOT NULL;
-    CREATE INDEX ${table}_by_prompt ON ${table}(prompt,n) WHERE prompt IS NOT NULL;
-    CREATE INDEX ${table}_by_thread ON ${table}(thread,n) WHERE thread IS NOT NULL;
-    CREATE INDEX ${table}_by_lane ON ${table}(rec,lane,n) WHERE lane IS NOT NULL;
-    CREATE INDEX ${table}_last_run ON ${table}(lane,run_ts DESC,n DESC,run_id) WHERE run_ts IS NOT NULL;
-  `).join('')}
-  CREATE INDEX expiration ON rows(terminal,ms);
-  CREATE VIEW all_rows AS SELECT ${headers},fields,NULL AS block FROM rows
-    UNION ALL SELECT ${headers},NULL,block FROM archived;
-  CREATE VIEW finished AS SELECT * FROM all_rows WHERE terminal=1;
-  ${projectionSchema}
-  PRAGMA user_version=1;
-`
-
 export function openState(path: string, readonly = false) {
   if (!readonly) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
@@ -66,7 +29,7 @@ export function openState(path: string, readonly = false) {
       if (!version()) db.transaction(() => {
         if (!version()) {
           if (db.query('SELECT 1 FROM sqlite_master LIMIT 1').get()) throw Error('unknown state schema')
-          db.exec(schema())
+          db.exec(schema)
         }
       }).immediate()
     }
@@ -134,8 +97,9 @@ export class LaneStore extends RowQueries {
   private apply(line: Change) {
     const { ts, rec, id, state, ...delta } = line
     const registration = rec === 'main' && delta.pid != null
-    const { lastInsertRowid } = this.db.query(`INSERT INTO transitions(ts,rec,id,state,fields,registration,gen)
-      VALUES(?,?,?,?,?,?,?)`).run(ts,rec,id,state,JSON.stringify(delta),registration ? 1 : null, rec === 'msg' ? key(delta.gen) : null)
+    const { lastInsertRowid } = this.db.query(`INSERT INTO transitions(ts,rec,id,state,fields,registration,gen,ms)
+      VALUES(?,?,?,?,?,?,?,?)`).run(ts, rec, id, state, JSON.stringify(delta), registration ? 1 : null,
+        rec === 'msg' ? key(delta.gen) : null, Date.parse(ts))
     if (rec === 'msg' || rec === 'run') for (const ref of messageRefs(delta))
       this.db.query('INSERT INTO message_refs VALUES(?,?)').run(ref,lastInsertRowid)
     if (!Object.hasOwn(terminal, rec)) return { row:null, oldLane:undefined }
@@ -163,6 +127,8 @@ export class LaneStore extends RowQueries {
   write(line: Change) { return this.db.transaction(() => this.apply(line)).immediate() }
 
   import(path: string) {
+    if (this.count()) throw Error('cannot import into a populated store')
+    const before = identity(path)
     const batch: Change[] = []
     let bytes = 0, invalid = 0, end = 0
     const flush = this.db.transaction(() => { for (const line of batch) this.apply(line) })
@@ -178,11 +144,24 @@ export class LaneStore extends RowQueries {
         flush(); batch.length = 0; bytes = next
       }
     }
-    if (end !== statSync(path).size) throw Error('short or changing state journal')
+    if (before !== identity(path) || end !== statSync(path).size) throw Error('short or changing state journal')
     flush()
     this.db.query('UPDATE meta SET invalid=?').run(invalid)
+    this.db.query('INSERT INTO migration VALUES(?,?)').run(resolve(path),before)
     return { count: this.count(), invalid }
   }
+}
+
+function identity(path: string) {
+  const st = statSync(path)
+  return [st.dev,st.ino,st.size,st.mtimeMs].join(':')
+}
+
+// A crash can leave the published database alongside its input. Verify the
+// original file identity before finishing the rename. Never replay either.
+export function finishImport(db: Database, input: string) {
+  if (!existsSync(input)) return
+  if (db.query('SELECT 1 FROM migration WHERE source=? AND identity=?').get(resolve(input),identity(input))) retire(input)
 }
 
 function retire(path: string) {
@@ -213,9 +192,10 @@ export function importState(input: string, output: string, log = console.warn) {
     linkSync(tmp, output)
     const fd = openSync(dirname(output), 'r')
     try { fsyncSync(fd) } finally { closeSync(fd) }
-    retire(input)
+    const published = openState(output,true)
+    try { finishImport(published,input) } finally { published.close() }
     retireIndexes(dirname(input))
-    if (process.env.LANES_DIR) retireIndexes(process.env.LANES_DIR)
+
     log(`lanes: imported ${result.count} transitions in ${Math.round(performance.now()-start)} ms, ${result.invalid} malformed or unterminated lines (source retained)`)
     return result
   } finally {
@@ -226,4 +206,5 @@ if (import.meta.main) {
   const [cmd, input, output] = process.argv.slice(2)
   if (cmd !== 'import' || !input || !output) throw Error('usage: bun lanes-store.ts import <state.jsonl> <state.db>')
   importState(input,output)
+  if (process.env.LANES_DIR) retireIndexes(process.env.LANES_DIR)
 }

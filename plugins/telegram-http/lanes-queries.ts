@@ -98,28 +98,6 @@ export function decode(db: Database, hit: Saved): Row {
 }
 const columns = 'id,rec,ts,state,created,n,version,fields,block'
 const keys = Object.keys(tags) as (keyof typeof tags)[]
-export const projectionSchema = `
-      CREATE TABLE handoff_wakes(n INTEGER, at_ms INTEGER);
-      CREATE INDEX wake_time ON handoff_wakes(at_ms);
-      CREATE INDEX wake_msg ON handoff_wakes(n);
-      CREATE TABLE tagged(tag TEXT, n INTEGER, PRIMARY KEY(tag,n)) WITHOUT ROWID;
-      CREATE INDEX by_row ON tagged(n);
-      CREATE TABLE matters(subject TEXT, met TEXT, n INTEGER, PRIMARY KEY(subject,met,n)) WITHOUT ROWID;
-      CREATE INDEX by_matter_row ON matters(n);
-      CREATE TABLE shown(event TEXT, version INTEGER, n INTEGER, PRIMARY KEY(event,version,n)) WITHOUT ROWID;
-      CREATE INDEX by_digest ON shown(n);
-      CREATE TABLE news(n INTEGER PRIMARY KEY, event TEXT UNIQUE, threshold INTEGER, visible INTEGER, pending INTEGER);
-      CREATE INDEX unseen ON news(n) WHERE pending=1;
-      CREATE INDEX digest_news ON news(n) WHERE pending=1 AND visible=1;
-      CREATE TRIGGER mark_shown AFTER INSERT ON shown BEGIN
-        UPDATE news SET pending=0 WHERE event=NEW.event AND threshold<=NEW.version;
-      END;
-      CREATE TRIGGER retract_shown AFTER DELETE ON shown BEGIN
-        UPDATE news SET pending=(threshold>COALESCE((SELECT max(version) FROM shown WHERE event=OLD.event),0))
-          WHERE event=OLD.event AND threshold<=OLD.version;
-      END;
-`
-
 export class RowQueries {
   constructor(readonly db: Database) {}
   get(rec: Table, id: string): Row | undefined {

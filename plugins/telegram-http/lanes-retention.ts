@@ -4,11 +4,6 @@ import { gzipSync } from 'node:zlib'
 import { dirname } from 'node:path'
 import { headers, messageRefs, openState, databasePath, type Change } from './lanes-store.ts'
 
-export const archiveSchema = `
-  CREATE TABLE blocks(block INTEGER PRIMARY KEY, month TEXT NOT NULL, start INTEGER NOT NULL, bytes INTEGER NOT NULL,
-    first_seq INTEGER, last_seq INTEGER, UNIQUE(month,start));
-  CREATE TABLE block_keys(kind TEXT, key TEXT, block INTEGER REFERENCES blocks, PRIMARY KEY(kind,key,block)) WITHOUT ROWID;
-`
 import { archivePath, readBlock, type Block, type Entry } from './lanes-gzip.ts'
 type Transition = { seq: number; ts: string; rec: string; id: string; state: string; fields: string }
 type Filter = { record?: [string,string]; registration?: boolean; gen?: string; message?: string; at?: string; reverse?: boolean }
@@ -26,8 +21,9 @@ function* keys(c: Change): Generator<[string,string]> {
 function append(db: Database, month: string, entries: Entry[]) {
   const file = archivePath(db,month)
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-  const start = db.query<{end:number},[string]>('SELECT start+bytes AS end FROM blocks WHERE month=? ORDER BY start DESC LIMIT 1').get(month)?.end ?? 0
+  const start = db.query<{ end:number },[string]>('SELECT end FROM archive_files WHERE month=?').get(month)!.end
   const data = gzipSync(entries.map(e => JSON.stringify(e)+'\n').join(''))
+  if (start && !existsSync(file)) throw Error('missing archive')
   const fd = openSync(file, 'a+', 0o600)
   try {
     const size = fstatSync(fd).size
@@ -42,6 +38,7 @@ function append(db: Database, month: string, entries: Entry[]) {
     const fd = openSync(dir,'r')
     try { fsyncSync(fd) } finally { closeSync(fd) }
   }
+  db.query('UPDATE archive_files SET end=? WHERE month=?').run(start + data.length, month)
   const seqs = entries.flatMap(e => 'seq' in e ? [e.seq] : [])
   const block = db.query('INSERT INTO blocks(month,start,bytes,first_seq,last_seq) VALUES(?,?,?,?,?)')
     .run(month,start,data.length,seqs[0] ?? null,seqs.at(-1) ?? null).lastInsertRowid
@@ -60,29 +57,38 @@ function append(db: Database, month: string, entries: Entry[]) {
 export function expire(db: Database, now = Date.now(), days = Number(process.env.LANES_STATE_RETENTION_DAYS ?? 30), limit = 256) {
   if (!(days > 0 && Number.isFinite(days)) || !Number.isSafeInteger(limit) || limit <= 0) throw Error('invalid state retention')
   const cutoff = now - days * 86400_000
+  const groups = new Map<string,Entry[]>()
+  let rows = 0, transitions = 0, bytes = 0
+  const add = (ts: string, entry: Entry) => {
+    const month = new Date(ts).toISOString().slice(0,7)
+    if (!groups.has(month)) groups.set(month,[])
+    groups.get(month)!.push(entry)
+  }
+  // Bound both record count and uncompressed bytes. One large record
+  // must still make progress. Preserve sequence order across clock jumps.
+  for (const r of db.query<Transition,[number,number]>(`SELECT * FROM transitions WHERE ms<?
+    ORDER BY ms,seq LIMIT ?`).iterate(cutoff,limit)) {
+    add(r.ts,{ seq:r.seq, change:change(r) })
+    transitions++
+    if ((bytes += Buffer.byteLength(r.fields)) >= 1024*1024) break
+  }
+  bytes = 0
+  for (const r of db.query<any,[number,number]>('SELECT * FROM rows WHERE terminal=1 AND ms<? ORDER BY ms,n LIMIT ?').iterate(cutoff,limit)) {
+    const { ts,rec,id,state,n,created,version } = r
+    add(ts,{ row:{ ts,rec,id,state,n,created,version,...JSON.parse(r.fields) } })
+    rows++
+    if ((bytes += Buffer.byteLength(r.fields)) >= 1024*1024) break
+  }
+  if (!groups.size) return { rows, transitions }
+  // Only this thread writes. Reserve new files durably before the first
+  // append, so a crash on the very first member is also retryable. Never
+  // truncate an unrelated archive found next to a new/restored database.
+  for (const month of groups.keys()) {
+    if (db.query('SELECT 1 FROM archive_files WHERE month=?').get(month)) continue
+    if (existsSync(archivePath(db, month))) throw Error('archive has no matching state catalog')
+    db.query('INSERT INTO archive_files VALUES(?,0)').run(month)
+  }
   return db.transaction(() => {
-    const groups = new Map<string,Entry[]>()
-    let rows = 0, transitions = 0, bytes = 0
-    const add = (ts: string, entry: Entry) => {
-      const month = new Date(ts).toISOString().slice(0,7)
-      if (!groups.has(month)) groups.set(month,[])
-      groups.get(month)!.push(entry)
-    }
-    // Bound both record count and uncompressed bytes. One large record
-    // must still make progress. Preserve sequence order across clock jumps.
-    for (const r of db.query<Transition,[string,number]>(`SELECT * FROM transitions WHERE ts<? AND ts!=''
-      ORDER BY ts,seq LIMIT ?`).iterate(new Date(cutoff).toISOString(),limit)) {
-      add(r.ts,{ seq:r.seq, change:change(r) })
-      transitions++
-      if ((bytes += Buffer.byteLength(r.fields)) >= 1024*1024) break
-    }
-    bytes = 0
-    for (const r of db.query<any,[number,number]>('SELECT * FROM rows WHERE terminal=1 AND ms<? ORDER BY ms,n LIMIT ?').iterate(cutoff,limit)) {
-      const { ts,rec,id,state,n,created,version } = r
-      add(ts,{ row:{ ts,rec,id,state,n,created,version,...JSON.parse(r.fields) } })
-      rows++
-      if ((bytes += Buffer.byteLength(r.fields)) >= 1024*1024) break
-    }
     for (const [month, entries] of groups) {
       entries.sort((a,b) => ('seq' in a ? a.seq : Infinity) - ('seq' in b ? b.seq : Infinity))
       append(db,month,entries)

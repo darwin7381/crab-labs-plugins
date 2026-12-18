@@ -2,7 +2,7 @@
 import { existsSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { peerHistory } from './peer-history.ts'
-import { databasePath, importState, LaneStore, retireIndexes, terminal, type Change } from './lanes-store.ts'
+import { databasePath, finishImport, importState, LaneStore, retireIndexes, terminal, type Change } from './lanes-store.ts'
 import { expire } from './lanes-retention.ts'
 import { inViews, matches, type Selection } from './lanes-queries.ts'
 
@@ -43,6 +43,7 @@ export class Journal {
       const source = this.path.replace(/\.db$/, '.jsonl')
       if (source !== this.path && !existsSync(this.path) && existsSync(source)) importState(source,this.path,log)
       this.store = new LaneStore(this.path)
+      if (source !== this.path) finishImport(this.store.db, source)
     }
     return this.store
   }
