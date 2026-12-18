@@ -1,3 +1,5 @@
+> **已被取代。** 現行儲存格式、開機、搬家和歷史查詢請見 [state-store.md](state-store.md)。以下保留舊版設計與業務規則供查考。
+
 # The lanes state journal, and the hooks a slot must carry
 
 Lanes mode (`GENESIS_LANES=1`) runs on five mechanisms with explicit state. One writer keeps all of it: the tg daemon (telegram-http, not

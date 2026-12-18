@@ -1,0 +1,155 @@
+# 車道狀態資料庫 v1
+
+車道的即時狀態在 `<STATE_DIR>/lanes/state.db`。tg daemon 是唯一的寫入者。離線搬家期間由 importer 接手。
+[lanes-schema.sql](../lanes-schema.sql) 是建庫時直接執行的 SQL。Rust 可以用 `include_str!` 載入同一份 DDL，
+既有檔案直接開啟。欄位只用 SQLite 的 INTEGER、TEXT 和 NULL。任務的業務規則仍可參考
+[舊版 M1–M5 說明](state-journal.md)。
+
+## 位置與連線
+
+- tg 的 STATE_DIR 來自 `TELEGRAM_STATE_DIR`，預設 `~/.claude/channels/telegram`。嵌入式測試沒有傳 stateDir 時用 LANES_DIR。
+- inbox 的 TELEGRAM_STATE_DIR 屬於 inbox 自己。它從 `<workspace>/.telegram-state/lanes/state.db` 唯讀查詢。
+  若 tg 用其他路徑，在 inbox 設 `LANES_TG_STATE_DIR` 為 tg 的 STATE_DIR。
+- LANES_DIR 通常是工作區的 `.lanes`，裡面的 `state.json` 仍保存車道設定、工作區與討論串。
+  inbox、watch 與離線查詢以 SQLITE_OPEN_READONLY 開庫。查詢跨數個 SELECT 或讀取歸檔時用一個讀交易固定版本。
+  讀者啟動時不建庫、不升級。保持主檔、WAL 和 SHM 在同一個本機檔案系統。
+- 私有目錄 0700，檔案 0600。每個連線設 busy_timeout=5000、foreign_keys=ON、cache_size=-2048、mmap_size=0。
+  寫入者確認 journal_mode=WAL，設定 synchronous=FULL。只在空庫用 BEGIN IMMEDIATE 執行 DDL 再 COMMIT。
+  PRAGMA user_version 必須是 1。遇到無法開啟、損毀或未知版本，回報錯誤並停止，禁止移走或清空主檔再建。
+  macOS 用 Bun 所連結的系統 SQLite。所有主檔都保持具名，直到連線關閉。
+- 備份時停寫、完成 checkpoint 並關庫後一起備份 state.db 和整個 archive 目錄。運行中單獨複製主檔可能遺失 WAL 裡的提交。
+  另保存 LANES_DIR 原有的檔案。先還原同一批資料再啟動。
+
+## 搬家
+
+先停止 tg 和舊版讀者。舊版會更新自己的索引，必須先讓它們關檔。下列命令在 `plugins/telegram-http` 執行。
+先把環境變數指向目標的兩個目錄，尤其是分開設定 STATE_DIR 與 LANES_DIR 的安裝。
+
+```sh
+export LANES_DIR="$WORKSPACE/.lanes"
+bun lanes-store.ts import "$TELEGRAM_STATE_DIR/lanes/state.jsonl" "$TELEGRAM_STATE_DIR/lanes/state.db"
+```
+
+1. 已有目標或其 SQLite sidecar 時離線指令拒絕覆寫。預留原件、完整新庫與暫時 WAL 的磁碟空間。導入依原始檔案順序，
+   每 2,000 筆或約 1 MiB 提交一批到同目錄的私有暫存檔。使用相同寫入規則，沒有 observer 或外部動作。
+   來源的裝置、inode、長度、修改時間改變，或讀取不完整時中止。
+2. 匯入資料庫 checkpoint、關閉後，以不覆寫既有目標的 hard link 發布並同步目錄。發布前被殺時原件仍在，
+   未發布的 `state.db.import-*` 不會被當作狀態，重新執行即可。發布後改名為 `state.jsonl.imported`。
+   `migration(source,identity)` 記錄原始絕對路徑與 dev、ino、size、mtimeMs 以冒號相連的字串。
+   若在發布與改名之間中斷，下次開相同位置的庫只補同一來源的改名。保留同名備份並以 UUID 區分。
+3. 在來源目錄與 LANES_DIR 將 `journal-index.sqlite`、`journal-index.v2.sqlite`、`lanes-archive-index.sqlite`、
+   舊 `state.jsonl.peer.sqlite` 和各自的 -wal、-shm、-journal 改名加 .imported。沒有提供 LANES_DIR 時，
+   daemon 會在下一次啟動處理工作區的索引。原件與舊索引均保留。
+4. 開機已有 DB 就讀 DB。只有舊檔時自動做上述匯入，日誌記筆數、毫秒數和異常行數。兩者皆無才建立空庫。
+   空行忽略。不能解析或缺少字串 rec、id 的行保留在原件，計入 meta.invalid。可解析的未換行尾筆仍匯入，
+   同時計入異常。異常大於零時歷史 peer 查詢拒絕猜測所有權，應以原件檢查。完整匯入後不再開啟原件來查詢或啟動。
+5. 舊版只認 JSONL。上線後直接降版會漏掉後來的寫入。若需降版，先停寫，從一個讀交易依 seq 匯出所有
+   `change` 物件，包括歸檔，逐行寫入新 JSONL，核對筆數再切換。舊 .imported 只涵蓋切換前的範圍。
+   `tools/lanes-unarchive.ts` 處理獨立的 LANES_DIR 舊格式，不能用來還原此資料庫。
+
+## 欄位與交易
+
+所有時間字串用 UTC ISO 8601，固定毫秒和 Z。ms 與 at_ms 是 Unix 毫秒。計數、版本、序號及 byte offset
+使用 SQLite 的 64 位元整數，與 Bun 互通範圍為 0 到 2^53−1。id 一律當字串。JSON 以 UTF-8 TEXT 存放，
+保留未知欄位。布林投影用 0、1，缺值用 SQL NULL。JSON 內的 null 另有下述清除語義。
+
+| 表 | 欄位與意義 |
+|---|---|
+| transitions | seq 是 AUTOINCREMENT 提交順序。ts、ms 是本次時間。rec、id、state 是種類、識別碼與寫入狀態。fields 是本次其餘欄位的 JSON 物件，包含顯式 null。registration 只在 main 這次帶非 null pid 時為 1。gen 只取 msg 本次帶的字串 gen。 |
+| rows | 唯一鍵 (rec,id)。n 是所有種類共用的首次建立順序，亦為主鍵。created 是首次 ts，允許明示的字串 created 保留來源抵達時間。version 由 1 起每次加一。state、ts、ms 是最近一次值。fields 是合併後的 JSON 物件，排除 rec、id、state、ts、n、version、created。 |
+| rows 查詢欄 | terminal 對 msg/done、event/closed、run/exited、main/gone 為 1。lane、event、session_id、thread 和 prompt 分別複製 fields 裡同名字串及 prompt_id。run_ts、run_id 只在已退出且有實際 run 的記錄保存 ts 與字串化的 run。 |
+| meta | singleton 固定 1。n 是已發出的最大建立序號，messages 是歷來建立的 msg 數，last_message 是最後一個新 msg 的 n，last_main 是最後註冊的 main id，pid 是該次的數字 PID，invalid 見搬家規則。 |
+| sessions | session_id 是目前註冊 PID 曾用的 session 主鍵，transcript 是對應 transcript_path，at_ms 是最後註冊時間。同 PID 的 clear 保留先前 session。 |
+| resumes | key 對應仍在等待的 resume 項目，text 是可跨 ACK 與 PID 變動保存的原文。 |
+| message_refs | ref 是去除 mesh、mail、#、btcc_msg_id 前綴的十進位訊息編號，seq 是原 transition。只對 msg、run 本次的 notif.params.meta.btcc_msg_id 和有 ev 時的 ev、extra、steered 的 btcc_msg_id 或 id 去重建立。 |
+
+每次 `write` 的順序如下。失敗必須回滾並讓呼叫端收到錯誤。
+
+1. BEGIN IMMEDIATE。丟棄 undefined 及呼叫者嘗試覆蓋的 ts、rec、id、state。插入 transitions，
+   留給 SQLite 分配 seq。寫入 message_refs。`wake` 到此提交，只通知 lineObservers。
+2. 在 all_rows 依 rec、id 找前值。若來自 archived，讀取指定 gzip member 的完整 row，並在交易內移除該 archived 指標。
+   新列才增加 meta.n。若是新 msg，同時遞增 messages 並把 last_message 設成 n。重開沿用 n、created、version。
+3. 淺合併本次欄位，物件或陣列整個替換。頂層 null 刪除該鍵，巢狀 null 原樣保留。呼叫者不能指定 n 或 version。
+   依合併結果計算查詢欄，依 (rec,id) UPSERT rows，版本遞增。相同時間或時鐘倒退仍以版本及 seq 為準。
+4. main 的 pid 只看這次 delta。註冊要覆寫 fields.session_started_at 為本次 ts，更新 meta.last_main 和 pid。
+   PID 改變時清空 sessions。有 session_id 和 transcript_path 兩個字串才 UPSERT sessions。
+   本次明示 resume_items 才整批更新 resumes。每項取 create.body.text、text、舊 key 原文中第一個非 null 值，
+   排除空值、withdrawn、superseded。清單為 null 表示清空。
+5. 同交易維護下節的查詢表。COMMIT 成功才變更記憶體中的 row、active 集合、lastMain，
+   再呼叫 row observers 和 lineObservers。載入與搬家不觸發通知。observer 是唯讀訂閱，異常不撤銷已提交的寫入。
+
+開機只讀 meta、`rows WHERE terminal=0 ORDER BY rec,n`、依 last_main 點查的最後世代，
+以及 sqlite_sequence 中 transitions 的累計筆數。不要用 max(seq) 取代累計數，最近的歷史也可能全已搬出。
+main 的恢復規則再按需查近期 wake 時間、尚欠的收據、卡片或特定 Item。一般查詢合併 active 與 finished 時按 n 排序。
+`all_rows` 是 rows 與 archived 的聯集，`finished` 限 terminal=1。只有 fields 非空的熱資料可直接解碼。
+
+## 已結束列的查詢表
+
+這些表與 rows 共用交易。新舊狀態有任一方為 terminal，先刪除該 n 的舊投影，若新狀態仍為 terminal 再插入。
+僅搬往歸檔時保留投影，讓舊的去重、已讀及待辦證據繼續有效。完整判定可與 [lanes-queries.ts](../lanes-queries.ts) 對照。
+
+- `handoff_wakes(n,at_ms)` 每個已完成 msg 的 handoff_wakes 陣列元素一列。只查最近一小時，再合併 active。
+- `shown(event,version,n)` 每個 done digest 的 events 物件中每一組 event id 與版本，n 是該 digest。查 max(version)。
+  暫時 offered、bound 的 digest 只在記憶體參與已讀判定。
+- `news(n,event,threshold,visible,pending)` 只記 version 大於 main_seen（預設 0）的結束 event。
+  threshold 在 stopped_delivery 為真時為 1，其他取 version。visible 表示 owner 非 main，無其他 episode 主件，
+  且沒有 repeat_of 或仍有 obligations。pending 等於 threshold 大於該事件已展示的最高版本（預設 0）。
+  shown 的插入與刪除由 SQL trigger 更新 pending。
+- `matters(subject,met,n)` 取 class 非 joey 的 event，逐一收入 kind=joey、state=met、有 subject 的 obligation，
+  met 是字串 met_at 或空字串。同一 subject 以 met 再 n 降序取第一筆。
+- `tagged(tag,n)` 是多值欄位與條件查詢的反向鍵。每一對只記一次。下表列出產生規則。
+  以冒號串接前綴和值，數值使用十進位，JSON 鍵使用緊湊 UTF-8 JSON，保留陣列順序與值型別。
+
+| tag 或前綴 | 取值 |
+|---|---|
+| waits、waiting | 有 waits 或 batch。waiting 限開放 batch 或存在未 decided 且未 checked 的 wait。 |
+| proposals、openProposals | 有提案，後者要求至少一筆沒有 decision。 |
+| cutReplies、wall、wakes、cards、boundary、resume、items | 分別為 reason=answered_before_cut 或未 done 且有 handled_by、有 wall_since、有 handoff_wakes、有 cards、有 boundary_card、有 resume_claim、有 onsen_items。陣列看非空。 |
+| promises、receipts | obligations 有 self 或 level=commitment、有 kind=receipt。 |
+| pendingItemReceipts、refusedReceipts | 前者有 onsen_items 且收據為 open、requested 或 handed。後者有 met 收據由 receipt 或 btcc-receipt 寫入，ref 存在且 schedulerAnswerOk 回報失敗，依 [lanes-boundary.ts](../lanes-boundary.ts) 的 HTTP 狀態與已完成判定。 |
+| msg 的 item、check | onsen_items 的 onsen_item_id、task_checks 每個元素的 JSON。 |
+| digest 的 card、boundary、shown-proposal | cards 的數字、boundary_card、proposals 各 id。 |
+| event 的 summary、sender | 有 thread 且 visible 時用 thread。sender 用 thread，要求 from 存在且非 main、router、joey。 |
+| event 的 proposal、receipt、batched、decision、btcc、event-item | proposal.id、receipt obligation 的 run_id、batch.cards 的數字、decision_mail_id、btcc_msg_id、onsen_item_id。 |
+| event 的 wait、told-by | waits 的 mail_id，及有 told_at 時的 told_by。 |
+| event 的 open-peer、peer-quote | 有 thread 且 peer obligation 的 owner=main。open 時收入 to，另逐一收入 req、sent 存在時的 JSON 陣列 [to,ref]。 |
+| run 的 run、run-item | event 和 ev、extra、steered 內的 id，以及這些事件內 onsen_items 的 onsen_item_id。 |
+
+## 每小時歸檔與讀回
+
+`LANES_STATE_RETENTION_DAYS` 預設 30，必須是有限正數。每小時由 tg 選 ms 嚴格小於現在減 N×86,400,000 的
+transitions，以及同條件且 terminal=1 的 rows。缺有效時間的列留庫。每類每批最多 256 列，fields 累積達 1 MiB 後停，
+允許單筆超過。每批之間讓出事件迴圈 25 ms。這個期限與工作區的 LANES_ARCHIVE_DAYS 相互獨立。
+
+- 依 UTC 月份寫入 `<STATE_DIR>/lanes/archive/transitions-YYYY-MM.jsonl.gz`，每批每月一個獨立 gzip member。
+  每行是 `{"seq":整數,"change":{...}}` 或 `{"row":{...}}`。change 展開本次 delta 與 ts、rec、id、state，
+  row 展開完整 Row，包含 n、version、created。保留舊版 row 供稽核，當前指標只指向最後一次搬出的版本。
+- `archive_files(month,end)` 記錄已提交的檔尾 byte offset。首次建立月份先確認沒有陌生同名檔，再獨立提交 end=0。
+  `blocks(block,month,start,bytes,first_seq,last_seq)` 記每個 member 的主鍵、月份、起點、壓縮長度與 seq 範圍。
+  無 transition 時兩個 seq 為 NULL。`archived` 保留查詢欄，以 block 取代 fields，用 n 在解壓後定位 row。
+- `block_keys(kind,key,block)` 逐 member 去重，包含每筆的 (rec,id)，註冊另加 (registration,空字串)，
+  綁定加 (gen,gen 值)，訊息加 (message,ref)。只對符合的 member 解壓，仍須逐筆套用條件。
+- 寫入者在 BEGIN IMMEDIATE 後檢查檔長。已提交部分短缺或讀取失敗要報錯。檔尾超過 end 是上次未提交的部分，
+  重試先截到 end。寫入並 fsync，首次建立也同步目錄。然後更新 end、blocks、block_keys、archived，
+  刪除這批 transitions、message_refs 和已結束 rows，最後 COMMIT。失敗回滾，已提交 member 永不改寫。
+  SQLite 刪除後的頁面由後續寫入重用，資料庫檔案不會立即縮小。
+- 歷史讀者以同一 SQLite 讀交易取得熱資料及已提交區段。依 seq 合併，可逆序，不能依檔名或時間排序。
+  `peerTurn` 先過濾 ts 不晚於提交時間，再依 seq 逆序找最後註冊及個別欄位，顯式 null 阻止沿用更舊值。
+  `stateChanges` 是包含歸檔的公開讀取器，message 工具以 ref 逆查，wake-replay 依提交順序重播決策。
+  多個 member 的讀者可逐段用普通 gzip decoder，不能只讀檔案第一段。
+
+## 工作區其他歷史
+
+[lanes-history.ts](../lanes-history.ts) 與 [lanes-archive.ts](../lanes-archive.ts) 的附屬表同樣在 state.db，
+由 tg 初始化。其他語言僅寫 M1–M5 時不需要更動它們。它們各有獨立來源。
+
+- `src` 的 id 是分段編號，journal 是 ledger、routing 或 lanes，ident 是裝置與 inode，name 是檔名。
+  bytes 是完整行邊界，size 和 mtime 是檔案大小與修改時間，tail 是該邊界前最多 96 bytes 的十六進位。
+  `life(src,lane,kind,ts,fresh)` 記關閉或新鮮 token 數，`route(src,lane,rule,sender)` 記分流。
+- `ledger` 的 id 是順序，src、start、bytes 是來源位置，ms、lane、event、kind 是選取欄。
+  record、settles 是更正關係，handoff、msg、promise 是交接、訊息、承諾識別碼。
+  `folded` 解析帳本更正，`open_promise(promise,id)` 記未結承諾。這些檔案不包含車道狀態的 transitions。
+- `cursor(ino,bytes)` 只追蹤獨立的 lanes-archive.jsonl 車道與討論串資料。lane、thread 的 start、bytes 指向原文，
+  其他欄位是同名摘要，indexed_key 是歸檔討論串的路由鍵，closed_at 可由 rotated.at 補足。
+- `peer-deliveries.sqlite` 由 tg 和 inbox 在實際交付時各自記錄每個 agent、session、peer 的 Onsen id 與 bound_at。
+  它包含狀態表無法推知的收件證據，兩個程序都需要寫入，故維持獨立。舊的 peer_cursor、peer_change 已移除。
