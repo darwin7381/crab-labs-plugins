@@ -1079,36 +1079,68 @@ async function outboundRouter(root:string) {
   return {...http,post,body,errors}
 }
 
-test('review7 3 drain an accepted split outbound before close and reject new requests', async()=>{
+for (const quoted of [false,true]) test('review8 4 drain both an in-flight check and a split outbound before close, quoted='+quoted, async()=>{
   const {root} = fixture()
-  const {L,post,body,port,entered,close} = await outboundRouter(root)
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+  const text = '我會在明天 10:00 前把端點規格整理給你。'
+  let checks = 0
+  const judge = Bun.serve({hostname:'127.0.0.1',port:0,async fetch(){
+    checks++
+    started.resolve()
+    await release.promise
+    return Response.json({answers:{promises:{type:'noul',noul:0.93}}})
+  }})
+  process.env.TYPESAFE_BASE_URL = 'http://127.0.0.1:'+judge.port
+  process.env.TYPESAFE_API_KEY = 'local-test'
+  const {L,post,body,port,entered,close,errors} = await outboundRouter(root)
   const {connect} = await import('node:net')
   const socket = connect(port,'127.0.0.1')
   try {
-    expect(await post(17)).toBe(200)
-    const payload = body(18)
+    if (quoted) L.__events().open('request',{class:'peer',owner:'main',from:'eve',
+      obligations:[{kind:'peer',level:'answer',req:'8',to:'eve'}]})
+    expect(await post(17,{text})).toBe(200)
+    await started.promise
+    const payload = body(18,{text,to:'eve',...(quoted?{reply_to:8}:{})})
     const reply = new Promise<string>((resolve,reject)=>{
       let data = ''
       socket.on('data',b=>{data+=b}).on('end',()=>resolve(data)).on('error',reject)
     })
-    socket.write('POST /lanes/outbound HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Split: yes\r\nContent-Length: '+payload.length+'\r\n\r\n'+payload.slice(0,-1))
+    socket.write('POST /lanes/outbound HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Split: yes\r\nContent-Length: '+Buffer.byteLength(payload)+'\r\n\r\n'+payload.slice(0,-1))
     await entered
     let stopped = false
     const drain = L.stopLanes().then(()=>{stopped=true})
-    const late = await post(19)
+    const late = await post(19,{text})
     await Bun.sleep(5)
     expect(stopped).toBe(false)
     socket.write(payload.slice(-1))
     expect(await reply).toStartWith('HTTP/1.1 200')
+    expect(stopped).toBe(false)
+    release.resolve()
     await drain
     const rows = (await Bun.file(join(root,'ledger.jsonl')).text()).trim().split('\n').map(s=>JSON.parse(s))
     const next = await outboundRouter(root)
     try {
       expect({late,ledger:rows.filter(r=>r.kind==='action').map(r=>r.refs.btcc_msg_id),
         restored:Object.keys(next.L.__lanesState().outbound)}).toEqual({late:503,ledger:[17,18],restored:['17','18']})
-      expect(next.L.__lanesState().outbound['18']).toMatchObject({callId:'call-18',awaiting:true})
+      expect(next.L.__lanesState().outbound['18']).toMatchObject({callId:'call-18',awaiting:!quoted})
+      expect({checks,errors,commitments:rows.filter(r=>r.kind==='commitment').map(r=>r.refs.btcc_msg_id).sort()})
+        .toEqual({checks:2,errors:[],commitments:[17,18]})
+      const E = next.L.__events()
+      const recipients = E.rows(()=>true).flatMap(e=>E.obsOf(e).filter(o=>o.level==='commitment').map(o=>o.to))
+      expect(recipients.sort()).toEqual(quoted?['peer']:['eve','peer'])
+      if (quoted) {
+        expect(E.get('request')?.promised).toMatchObject([{by:'main',to:'eve',ref:'18'}])
+        expect(rows.some(r=>r.kind==='fyi' && r.refs?.matched==='reply_to')).toBe(true)
+      }
     } finally { await next.close() }
-  } finally { socket.destroy(); await close() }
+  } finally {
+    release.resolve()
+    socket.destroy()
+    await close()
+    judge.stop(true)
+    delete process.env.TYPESAFE_BASE_URL
+    delete process.env.TYPESAFE_API_KEY
+  }
 })
 
 for (const line of ['call','mail']) test('review8 3 ledger failure still settles a delivered '+line+' and saves its route',async()=>{

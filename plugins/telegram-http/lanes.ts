@@ -8051,19 +8051,19 @@ async function interimToPeer(lane: Lane, tok: RunTok, hid: string, dueAt?: numbe
   const warning = hopWarning(hop, r.msgId)
   return { to: from, receipt: warning ? receipt + '\n' + warning : receipt }
 }
-function keepPromise(p: { ev: Row; o: Ob }, how: 'thread' | 'reply_to', ref: string): void {
+function keepPromise(p: { ev: Row; o: Ob }, how: 'thread' | 'reply_to', ref: string, admitted?: Journal): void {
   const late = !!p.o.told
   events.set(p.ev.id, p.o.id, { state: 'met', by: `send_to_agent (${how})`, ...(ref ? { ref } : {}) }, { tool: 'send_to_agent' })
   events.push(p.ev.id, 'main_sends', { to: p.o.to, ref, at: nowIso(), delivered: true, matched: how }, true)   // 002r (C07): the event records the send that kept it, as a send in its own turn does
   ledger({ lane: 'router', thread: p.ev.thread ?? null, event: p.ev.id, kind: 'fyi',
-    text: `主線已回覆 ${p.o.to}（${p.o.sent ? `系統告訴過對方 ${simTime(p.o.due_at!)} 前會回的那件事` : '交給主線、要回對方的那件事'}${late ? '；過了時間才回' : ''}）`, refs: { obligation: p.o.id, matched: how, late } })
+    text: `主線已回覆 ${p.o.to}（${p.o.sent ? `系統告訴過對方 ${simTime(p.o.due_at!)} 前會回的那件事` : '交給主線、要回對方的那件事'}${late ? '；過了時間才回' : ''}）`, refs: { obligation: p.o.id, matched: how, late } }, admitted)
   logos('lane.promise.kept', { obligation: p.o.id, peer: p.o.to, late, matched: how })
 }
 /** WO-227: a quote identifies a specific request even when the inbox also filled in its thread.
  *  Only a thread reply without a quote answers the peer's batch on that thread. A fresh call
  *  has neither reference. Turn membership controls the journal entry, never the match. */
 export async function mainSentTo(to: string, thread: string | null, replyTo?: string | number | null, text?: string, ref = '', delivered = true,
-  options: { quoteOnly?: boolean } = {}): Promise<string[]> {
+  options: { quoteOnly?: boolean; admitted?: Journal } = {}): Promise<string[]> {
   const rt = String(replyTo ?? '').trim()
   if (!events || options.quoteOnly || (!rt && !thread)) return []
   const answer = hasAnswerText(text)
@@ -8084,7 +8084,7 @@ export async function mainSentTo(to: string, thread: string | null, replyTo?: st
       if (turn && inTurn.has(ev.id)) {
         if (delivered) events.set(ev.id, o.id, { state: 'met', by: 'send_to_agent', ref }, { tool: 'send_to_agent' })
         events.push(ev.id, 'main_sends', { to: peer, ref, at: nowIso(), delivered, prompt: turn.prompt }, true)
-      } else if (delivered) keepPromise({ ev, o }, rt ? 'reply_to' : 'thread', ref)
+      } else if (delivered) keepPromise({ ev, o }, rt ? 'reply_to' : 'thread', ref, options.admitted)
       if (delivered) met.push(ev.id)
     }
   }
@@ -8402,7 +8402,8 @@ function recordPromise(evId: string, p: { by: string; to?: string | null; text: 
 }
 /** an entry of `promised` as its record (journals before 002x hold bare texts: the lane's, on the event's own thread) */
 export const promiseOf = (x: unknown, e?: Row): Promise_ => typeof x === 'string' ? { text: x, by: String(e?.lane ?? e?.owner ?? 'lane'), to: null, thread: (e?.thread as string) ?? null, at: '' } : x as Promise_
-export const promiseCheck = laneOperation(async function promiseCheck(o: { who: string; to: string; text: string; ev?: string; thread: string | null; ref?: unknown; tok?: RunTok; relay?: boolean; thread_from?: string; detail?: string }): Promise<'written' | 'no' | 'error' | 'off' | 'dup'> {
+export const promiseCheck = laneOperation(checkPromise)
+async function checkPromise(o: { who: string; to: string; text: string; ev?: string; thread: string | null; ref?: unknown; tok?: RunTok; relay?: boolean; thread_from?: string; detail?: string }, admitted?: Journal): Promise<'written' | 'no' | 'error' | 'off' | 'dup'> {
   const saidAt = Date.now()
   const to = String(o.to ?? '').toLowerCase(), byMain = o.who === 'main'
   if (o.tok && (o.tok.commitments ?? 0) > 0) return 'dup'
@@ -8447,10 +8448,10 @@ export const promiseCheck = laneOperation(async function promiseCheck(o: { who: 
     obligations: [{ kind: to === 'joey' ? 'joey' : 'peer', level: 'commitment', owner: 'main', to, what: cm.what, by: 'promise-check' }] })
   ledger({ lane: byMain ? 'main' : o.who, thread: o.thread, event: o.ev ?? (byMain ? `main-send-${o.ref}` : undefined), kind: 'commitment', text: commitmentText(cm),
     refs: { ...cm, ...(id ? { id } : {}), from: o.relay ? 'owner-relay' : byMain ? 'main-send' : 'lane-send', auto: true, ...(ask ? { p: ask.p } : {}), ...(dl != null ? { deadline: dl } : {}),
-      btcc_msg_id: o.ref ?? null, ...(o.thread_from ? { thread_from: o.thread_from } : {}) }, ...(o.detail ? { detail: o.detail } : {}) })
+      btcc_msg_id: o.ref ?? null, ...(o.thread_from ? { thread_from: o.thread_from } : {}) }, ...(o.detail ? { detail: o.detail } : {}) }, admitted)
   logos('lane.commitment_auto', { who: o.who, to, p: ask?.p ?? null, deadline: dl, thread: o.thread, event: o.ev ?? null, relay: !!o.relay })
   return 'written'
-})
+}
 
 // ------------------------------------------------------------------ M3: what a lane tells Joey, and how
 // The lane says WHAT (text, and the outcome as a field: normal | changed | failed); the router decides HOW from class × obligation × outcome:
@@ -11174,8 +11175,11 @@ function logMainCommitment(rec: Record<string, unknown>): void {
   try { appendFileSync(join(LANES_DIR, 'run', 'main-commitment.jsonl'), JSON.stringify({ ts: nowIso(), ...rec }) + '\n') } catch {}
 }
 /** the main's send_to_agent through the one promise check (the C1 tests' entry; /lanes/outbound passes the event the send is about) */
-export const mainCommitmentCheck = (m: { msgId: unknown; to: string; text: string; thread: { thread: string | null; from: string }; ev?: string }) =>
-  promiseCheck({ who: 'main', to: m.to, text: m.text, ev: m.ev, thread: m.thread.thread, thread_from: m.thread.from, ref: m.msgId })
+export function mainCommitmentCheck(m: { msgId: unknown; to: string; text: string; thread: { thread: string | null; from: string }; ev?: string }, admitted?: Journal) {
+  const o = { who: 'main', to: m.to, text: m.text, ev: m.ev, thread: m.thread.thread, thread_from: m.thread.from, ref: m.msgId }
+  // The admitted outbound already tracks this continuation through shutdown.
+  return admitted ? checkPromise(o, admitted) : promiseCheck(o)
+}
 
 // ================================================================== HTTP surface
 export const handleLaneSend = laneOperation(async function handleLaneSend(req: IncomingMessage, res: ServerResponse, send: NonNullable<LanesDeps['meshSend']>, repliesOnly = false): Promise<void> {
@@ -11241,10 +11245,8 @@ function recordMainOutbound(b: any, owner: Journal): void {
     const turnEv = b.quote_only ? undefined : mainTurn()?.events[0]?.id
     const answered = mailReply
       ? Promise.resolve(b.delivered === true ? meetMailAnswer(Number(b.reply_to), String(b.to), 'mailbox_reply', ref, true, b.reply_body ?? b.text) : [])
-      : mainSentTo(String(b.to), b.thread ?? null, b.reply_to ?? null, String(b.text), ref, b.delivered !== false, { quoteOnly: b.quote_only === true })
-    background(answered.then(met => {
-      if (liveOwner(owner)) return mainCommitmentCheck({ msgId: b.msgId, to: String(b.to), text: String(b.text), thread: where, ev: met[0] ?? turnEv })
-    }))
+      : mainSentTo(String(b.to), b.thread ?? null, b.reply_to ?? null, String(b.text), ref, b.delivered !== false, { quoteOnly: b.quote_only === true, admitted: owner })
+    background(answered.then(met => mainCommitmentCheck({ msgId: b.msgId, to: String(b.to), text: String(b.text), thread: where, ev: met[0] ?? turnEv }, owner)))
   }
   saveState(owner)
 }
