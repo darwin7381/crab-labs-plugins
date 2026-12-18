@@ -10,7 +10,7 @@ import { journalFiles, journalLines, journalNames, type JournalName } from './jo
 import { linesBack } from './transcript-lines.ts'
 
 
-type Source = { id: number; bytes: number; size: number; mtime: number; tail: string; name: string }
+type Source = { id: number; ident: string; bytes: number; size: number; mtime: number; tail: string; name: string }
 type FileMark = { key: string; version: string }
 type Location = { src: number; start: number; bytes: number }
 type Hit = Location & { settledSrc?: number; settledStart: number; settledBytes: number }
@@ -22,6 +22,10 @@ function marker(fd: number, end: number): string {
 }
 function stat(path: string): Stats | null {
   try { return statSync(path) } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null; throw e }
+}
+function matchesMessage(r: LedgerRec, id: string, handoff: boolean) {
+  return handoff ? r.kind === 'escalation' && r.refs?.handoff === id
+    : r.kind === 'action' && peerReference(r.refs?.btcc_msg_id)?.number === id
 }
 
 export class LaneHistory {
@@ -85,18 +89,27 @@ export class LaneHistory {
       }).immediate()
     } catch (e) { this.close(); throw e }
   }
-  // A writer may have appended to the source but rolled back the index. Compare
-  // every segment, including a rotation or removal since the last successful sync.
-  hasLedger() {
-    if (!this.db.query("SELECT 1 FROM sqlite_master WHERE name='src'").get()) return false
-    const saved = this.db.query<Source & {ident:string},[]>("SELECT * FROM src WHERE journal='ledger'").all()
-    const files = journalFiles(join(this.dir,'ledger.jsonl'))
-    if (files.length !== saved.length) return false
+  // Only growth of the same live file can extend the indexed prefix.
+  // A roll, replacement or changed older segment still needs the file fallback.
+  private ledgerIndex(): { tail?: Source } | undefined {
+    if (!this.db.query("SELECT 1 FROM sqlite_master WHERE name='src'").get()) return
+    const saved = this.db.query<Source,[]>("SELECT * FROM src WHERE journal='ledger'").all()
+    const live = join(this.dir,'ledger.jsonl'), files = journalFiles(live)
+    if (files.length !== saved.length) return
     const byName = new Map(saved.map(row => [row.name,row]))
-    return files.every(path => {
+    let tail: Source | undefined
+    for (const path of files) {
       const st = stat(path), row = byName.get(basename(path))
-      return st && row && row.ident === st.dev + ':' + st.ino && row.size === st.size && row.mtime === st.mtimeMs
-    })
+      if (!st || !row || row.ident !== st.dev + ':' + st.ino) return
+      if (row.size === st.size && row.mtime === st.mtimeMs) continue
+      if (path !== live || st.size <= row.size) return
+      tail = row
+    }
+    return { tail }
+  }
+  hasLedger() {
+    const index = this.ledgerIndex()
+    return !!index && !index.tail
   }
   beginRead() { this.db.exec('BEGIN') }
   get invalid() { return connectionFailed(this.db) }
@@ -232,6 +245,28 @@ export class LaneHistory {
     const seek = `SELECT id,${location} FROM ledger INDEXED BY ledger_msg WHERE msg=? AND kind='action'`
     return this.rows(`${seek} UNION ALL ${seek} ORDER BY id DESC`, [id,'mail-'+id])
   }
+  // The cursor and the SQL hits belong to the same read transaction. Keep
+  // both sets private until all reads succeed, including the oldest hit.
+  indexedMessages(id: string, handoff: boolean) {
+    const index = this.ledgerIndex()
+    if (!index) return
+    const hits: LedgerRec[] = [], src = index.tail
+    if (src) {
+      const fd = openSync(join(this.dir,src.name),'r')
+      try {
+        const st = fstatSync(fd)
+        if (src.ident !== st.dev + ':' + st.ino || st.size <= src.size || marker(fd,src.bytes) !== src.tail)
+          throw Error('ledger changed during tail lookup')
+        // bytes ends at the last LF. size may include part of the next row.
+        for (const {text} of linesBack(fd,st.size,src.bytes,Infinity)) {
+          const r = parseLedgerLine(text)
+          if (r && matchesMessage(r,id,handoff)) hits.push(r)
+        }
+      } finally { closeSync(fd) }
+    }
+    for (const row of this.messages(id,handoff)) hits.push(row)
+    return hits
+  }
   promises() { return [...this.openPromises()] }
   openPromises() {
     return this.rows(`SELECT ${location} FROM ledger WHERE id IN (SELECT id FROM open_promise) ORDER BY id DESC`, [])
@@ -312,15 +347,13 @@ export function* readLedger(dir: string, path: string | Database | undefined, id
       const history = new LaneHistory(dir,path,true)
       try {
         if (typeof path === 'string') history.beginRead()
-        if (history.hasLedger()) {
-          if (id === undefined) {
-            for (const row of history.openPromises()) {
-              seen.add(row.refs.id)
-              yield row
-            }
-            return
+        if (id !== undefined) indexed = history.indexedMessages(id,handoff)
+        else if (history.hasLedger()) {
+          for (const row of history.openPromises()) {
+            seen.add(row.refs.id)
+            yield row
           }
-          indexed = Array.from(history.messages(id,handoff))
+          return
         }
       } finally { history.close() }
     }
@@ -344,10 +377,10 @@ export function* readLedger(dir: string, path: string | Database | undefined, id
       for (const {text} of linesBack(fd,st.size,0,Infinity)) {
         const r = parseLedgerLine(text)
         if (!r) continue
-        if (handoff) {
-          if (r.kind === 'escalation' && r.refs?.handoff === id) parts.push(r)
-        } else if (id !== undefined) {
-          if (r.kind === 'action' && peerReference(r.refs?.btcc_msg_id)?.number === id) yield r
+        if (id !== undefined) {
+          if (!matchesMessage(r,id,handoff)) continue
+          if (handoff) parts.push(r)
+          else yield r
         } else if (r.lane === 'main') {
           if (r.kind === 'action' && r.refs?.commitment_done) seen.add(r.refs.commitment_done)
           if (r.kind === 'commitment' && r.refs?.from === 'main-tool' && !seen.has(r.refs.id)) {

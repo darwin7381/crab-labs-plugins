@@ -327,6 +327,37 @@ for (const handoff of [false,true]) test('review8 8 discard partial index matche
   } finally { h.close() }
 })
 
+test('round14 a lagging index reads only handoff hits and complete rows after the cursor',async()=>{
+  const {MessageTool} = await import('./message-tool.ts')
+  const root = dir(), file = join(root,'ledger.jsonl'), id = 'ho-17'
+  const row = (text:string,handoff=id)=>JSON.stringify({lane:'one',kind:'escalation',text,refs:{handoff}})+'\n'
+  const other = row('unrelated','ho-18'), split = Buffer.from(row('補充二'))
+  const cut = split.indexOf('二')+1
+  writeFileSync(join(root,'ledger.20261201.jsonl'),row('原文')+other.repeat(50))
+  writeFileSync(file,other.repeat(50)+row('補充一'))
+  appendFileSync(file,split.subarray(0,cut))
+  const h = new LaneHistory(root).sync('ledger')
+  try {
+    appendFileSync(file,split.subarray(cut))
+    appendFileSync(file,other+row('補充三')+row('unfinished').trimEnd())
+    const expected = [...readLedger(root,undefined,id,true)].reverse().map(r=>r.text)
+    expect(expected).toEqual(['原文','補充一','補充二','補充三'])
+    const tool = new MessageTool('me',root,root,root)
+    const parse = JSON.parse
+    let reads = 0
+    JSON.parse = (text,reviver)=>{
+      const r = parse(text,reviver)
+      if (r?.kind==='escalation') reads++
+      return r
+    }
+    try {
+      expect(await tool.call({id})).toEndWith('\n'+expected.join('\n\n'))
+    } finally { JSON.parse = parse }
+    expect(h.hasLedger()).toBe(false) // the reader never advances the writer's cursor
+    expect(reads).toBe(5) // two index hits plus three complete tail rows
+  } finally { h.close() }
+})
+
 for (const gap of [false,true]) test('review9 2 unpaired handoff survives a roll between listing and open, gap='+gap,()=>{
   const root = dir(), file = join(root,'ledger.jsonl')
   const row = (text:string)=>JSON.stringify({lane:'one',kind:'escalation',text,refs:{handoff:'ho-17'}})+'\n'
