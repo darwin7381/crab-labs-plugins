@@ -1619,7 +1619,7 @@ export function triggerOfItem(row: Record<string, any>): { trigger: TurnTrigger;
 }
 /** PL7 (M4): an item is owed to the main (offered, pulled, wakes) only while its event carries an open main obligation */
 function itemOwed(r: Row): boolean {
-  return !r.pending_correction && r.kind !== 'digest' && !!r.event && ((events?.get(String(r.event))?.obligations ?? []) as Ob[]).some(o => o.kind === 'main' && o.state === 'open' && (!o.item || o.item === r.id || o.earlier?.includes(r.id)))
+  return !r.pending_correction && r.kind !== 'digest' && !!r.event && ((journal?.activeRow('event',String(r.event))?.obligations ?? []) as Ob[]).some(o => o.kind === 'main' && o.state === 'open' && (!o.item || o.item === r.id || o.earlier?.includes(r.id)))
 }
 /** WO-169 (the observation's queue): the main's items not yet handed into its conversation (queued) / handed in, not yet in a turn (offered).
  *  Only what is still owed to it: a row whose obligation was met or dropped another way stays `queued` in M1 and is never offered. Counting those,
@@ -1633,7 +1633,7 @@ export function mainQueueCounts(withItems = false, priority?: QueuePriority): Ob
     if (!withItems) return counts
     const entries = rows.map(r => {
       const p = r.notif?.params
-      const ev = r.event ? events?.get(r.event) : null
+      const ev = r.event ? journal.activeRow('event',r.event) : null
       const sender = r.queue_sender ?? (Array.isArray(r.onsen_items) ? r.onsen_items.find((ref: ItemRef) => ref?.kind === 'message') : undefined)
       const origin = queueOrigin(r.source_kind ?? p?.meta?.kind ?? ev?.call?.kind ?? r.kind, r.from ?? p?.meta?.user ?? ev?.from, sender)
       return { at: r.created, ...origin, text: p?.content }
@@ -3024,7 +3024,7 @@ const BATCH_KIND = 'mailbox'
 function settleBatch(): void {
   for (const e of journal.pending('event', r => !!r.batch && r.state === 'open')) {
     const ob = ((e.obligations ?? []) as Ob[]).find(o => o.kind === 'main' && o.state === 'open')
-    if (!ob?.item || !journal.queued(String(ob.item))) continue
+    if (!ob?.item || journal.activeRow('msg',String(ob.item))?.state !== 'queued') continue
     const cards = new Set(((e.batch?.cards ?? []) as unknown[]).map(Number))
     const still = journal.rows('event', r => waitsOf(r).some(w => cards.has(w.mail_id) && pendingWait(w) && !w.told_at), 'waiting').length
     if (still) continue
@@ -7881,13 +7881,13 @@ export async function mainSentTo(to: string, thread: string | null, replyTo?: st
  *  When the item leaves the main's hands with the hand-over still open (StopFailure, the main went away: M1 queues it again) and no reply was sent, the
  *  hand-over's own due time stands: past it, the next sweep tells Joey, once, as before. Returns why it waits, or null. */
 function mainOnIt(e: Row, o: Ob, now: number): 'turn' | 'stop' | 'replied' | null {
-  const g = main?.currentGen(), it = o.item ? journal?.get('msg', String(o.item)) : undefined
+  const g = main?.currentGen(), it = o.item ? journal?.activeRow('msg', String(o.item)) : undefined
   if (g && it && it.gen === g.id && (it.state === 'offered' || it.state === 'bound')) return 'turn'
   // A single tool can span the whole wait. Stop suppresses the notice only
   // while the next tool boundary would also leave this work queued.
   if (g && it?.state === 'queued' &&
       (g.state === 'in_turn' ? waitForStop(it.attention, now) : main.waitingForBatch(it, now))) return 'stop'
-  if (g?.state === 'in_turn' && !it && waitForStop(o.attention, now)) return 'stop' // awaiting reassignment
+  if (g?.state === 'in_turn' && !it && (!o.item || !journal.messageDone(String(o.item))) && waitForStop(o.attention, now)) return 'stop' // awaiting reassignment
   const since = String(o.at ?? '')
   return ((e.main_sends ?? []) as Array<{ to?: string; at?: string }>).some(s => s?.to === 'joey' && (!since || String(s.at ?? '') >= since)) ? 'replied' : null
 }
@@ -7949,7 +7949,7 @@ export function dueTick(now = Date.now()): void {
     }
     const lane = laneById(String(e.lane ?? ''))
     if (o.kind === 'joey' && o.local_reminder && o.item) {
-      if (journal.get('msg', o.item)?.state !== 'done') continue // another hook continued this turn
+      if (!journal.messageDone(o.item)) continue // another hook continued this turn
       // Reserve the next retry before sending. Only a delivered line (including
       // a durable Onsen write awaiting Telegram) can pay this particular duty.
       events.set(e.id, o.id, { due_at: now + HANDOFF_DUE_MS() })

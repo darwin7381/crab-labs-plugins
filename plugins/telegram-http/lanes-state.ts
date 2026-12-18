@@ -153,7 +153,11 @@ export class Journal {
     return this.pending('event',r => matches(r,{reference:'batched:'+mail})).length > 0
       || !!this.store?.hasReference('batched:'+mail)
   }
-  queued(id: string) { return this.active.msg.get(id)?.state === 'queued' }
+  activeRow(rec: Table, id: string) { return this.active[rec].get(id) }
+  messageDone(id: string) {
+    return !!this.store?.db.query(`SELECT 1 FROM rows WHERE rec='msg' AND id=?1 AND terminal=1
+      UNION ALL SELECT 1 FROM archived WHERE rec='msg' AND id=?1 LIMIT 1`).get(id)
+  }
   hasTaskCheck(key: string) {
     for (const _ of this.scan('msg', { reference: 'check:' + key })) return true
     return false
