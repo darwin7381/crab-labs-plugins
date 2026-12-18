@@ -1,43 +1,36 @@
 import { test, expect } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
+import { startTgDaemon, until, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 import { Journal } from './lanes-state.ts'
 
-test('tg stays up with MCP and inject when lanes cannot load', async () => {
+test('tg keeps polling, sends an ops alert and serves MCP and inject when lanes cannot load', async () => {
   const root = mkdtempSync(join(tmpdir(),'boot-')), state = join(root,'tg'), dir = join(state,'lanes')
   mkdirSync(dir,{recursive:true})
   writeFileSync(join(dir,'state.db'),'corrupt'.repeat(100))
-  const socket = Bun.listen({hostname:'127.0.0.1',port:0,socket:{data(){}}})
-  const port = String(socket.port)
-  socket.stop(true)
-  const child = Bun.spawn([process.execPath,'--no-env-file','--no-install','server.ts'],{
-    cwd:import.meta.dir,stdout:'ignore',stderr:'ignore',env:{
-      PATH:process.env.PATH,HOME:root,TMPDIR:root,TELEGRAM_HTTP_PORT:port,TELEGRAM_STATE_DIR:state,
-      AGENT_WORKSPACE_DIR:root,GENESIS_LANES:'1',LANES_AGENT:'test',ONSEN_BASE:'http://127.0.0.1:1',
-      ONSEN_RECORD:'0',HUB_SYNC:'0',CRAB_LABS_PLUGINS_ENV:'/dev/null',GIT_ALLOW_PROTOCOL:'file',
-    }})
-  const base = 'http://127.0.0.1:'+port
+  const api = startBotApiMock({},{pollHoldMs:300})
+  let d: TgDaemon | undefined
   try {
-    let health:any
-    for (let i=0;i<150 && child.exitCode===null;i++) {
-      health = await fetch(base+'/healthz').then(r=>r.json()).catch(()=>null)
-      if (health?.pid === child.pid) break
-      await Bun.sleep(50)
-    }
-    expect(health?.ok).toBe(true)
-    expect(health.lanes_on).toBe(false)
-    expect(readFileSync(join(state,'server.log'),'utf8')).toMatch(/\[error\].*lanes disabled.*database/i)
-    const post = (path:string,body:object) => fetch(base+path,{method:'POST',headers:{'content-type':'application/json',accept:'application/json, text/event-stream'},body:JSON.stringify(body)})
-    const init = await post('/mcp',{jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'boot',version:'1'}}})
-    expect(init.ok).toBe(true)
-    expect((await post('/inject',{text:'fixture',from:'test'})).ok).toBe(true)
+    d = await startTgDaemon(api,root,123456,{TELEGRAM_STATE_DIR:state,ROAMER_MODE:'1',
+      SYSTEM_ALERT_FORWARD:'1',ONSEN_RECORD:'0',ONSEN_BASE:'http://127.0.0.1:1',TMPDIR:root})
+    const base = 'http://127.0.0.1:'+d.port
+    const health = await fetch(base+'/healthz').then(r=>r.json()) as any
+    expect(health).toMatchObject({ok:true,lanes_on:false,lanes_state:'failed',polling:true,state_dir:state})
+    expect(d.log()).toMatch(/\[error\].*lanes disabled.*database/i)
+    expect(await until(()=>api.of('sendMessage').some(c=>String(c.body.text).includes('lanes disabled')),4000)).toBe(true)
+    expect((await (await d.client()).listTools()).tools.length).toBeGreaterThan(0)
+    const inject = await fetch(base+'/inject',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({text:'fixture',from:'test'})})
+    expect(inject.ok).toBe(true)
+    expect(api.polls.length).toBeGreaterThan(0)
   } finally {
-    child.kill('SIGKILL')
-    await child.exited
+    await d?.stop()
+    api.stop()
     rmSync(root,{recursive:true,force:true})
   }
-},15000)
+},30000)
 
 test('conflict, unsupported schema and missing database disable only lanes and invoke the ops alert callback', async () => {
   const root = mkdtempSync(join(tmpdir(),'disabled-'))
