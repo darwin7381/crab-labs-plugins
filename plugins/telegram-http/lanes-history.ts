@@ -79,6 +79,20 @@ export class LaneHistory {
   hasLedger() { return !!this.db.query("SELECT 1 FROM sqlite_master WHERE name='src'").get() && !!this.db.query("SELECT 1 FROM src WHERE journal='ledger' LIMIT 1").get() }
   close() { this.db.close() }
 
+  needsBootstrap() {
+    let bytes = 0
+    for (const name of journalNames) for (const path of journalFiles(join(this.dir, name + '.jsonl'))) {
+      const st = stat(path)
+      if (!st) continue
+      const saved = this.db.query<Source, [string, string]>('SELECT * FROM src WHERE journal=? AND ident=?')
+        .get(name, st.dev + ':' + st.ino)
+      if (saved && st.size === saved.size && st.mtimeMs === saved.mtime) continue
+      bytes += saved && st.size > saved.size ? st.size - saved.bytes : st.size
+      if (bytes >= 8 * 1024 * 1024) return true
+    }
+    return false
+  }
+
   private record(name: JournalName, src: number, text: string, start: number, bytes: number) {
     if (name === 'ledger') {
       const r = parseLedgerLine(text)
@@ -245,7 +259,17 @@ export function laneHistory(dir: string, path = current?.dir === dir ? current.p
 
 export function prepareLaneHistory(dir: string, path: string): void {
   const history = laneHistory(dir,path)
+  if (history.needsBootstrap()) {
+    const result = Bun.spawnSync([process.execPath, '--smol', '--no-env-file', import.meta.path, dir, path],
+      { stdout:'ignore', stderr:'pipe' })
+    if (!result.success) throw Error('lane journal bootstrap failed: ' + result.exitCode)
+  }
   for (const name of journalNames) history.sync(name)
+}
+
+if (import.meta.main) {
+  const history = new LaneHistory(process.argv[2]!,process.argv[3]!)
+  try { for (const name of journalNames) history.sync(name) } finally { history.close() }
 }
 
 // Standalone readers may run with lanes disabled, before the first tg boot.

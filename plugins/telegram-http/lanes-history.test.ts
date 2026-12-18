@@ -193,3 +193,17 @@ for (const mode of ['watch', 'pull', 'take-pending', 'take-ack']) {
     expect(statSync(join(state,'state.jsonl.imported')).size).toBeGreaterThan(0)
   })
 }
+
+test('large first bootstrap runs once in a smol child and leaves only tail work for the parent', async () => {
+  const {prepareLaneHistory, laneHistory} = await import('./lanes-history.ts')
+  const root = dir(), path = join(root,'state.db')
+  writeFileSync(join(root,'lanes.jsonl'), ' '.repeat(8*1024*1024)+'\n'+JSON.stringify({kind:'exit',lane:'x',tokens_fresh:44})+'\n')
+  const {spyOn} = await import('bun:test')
+  const spy = spyOn(Bun,'spawnSync')
+  try {
+    prepareLaneHistory(root,path)
+    prepareLaneHistory(root,path)
+    expect(spy.mock.calls.map(c=>c[0])).toEqual([[process.execPath,'--smol','--no-env-file',join(import.meta.dir,'lanes-history.ts'),root,path]])
+    expect(laneHistory(root,path).lastFresh('x')).toBe(44)
+  } finally { spy.mockRestore() }
+})
