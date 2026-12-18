@@ -4,7 +4,7 @@ import { dirname } from 'node:path'
 import { headers, messageRefs, openState, databasePath, type Change } from './lanes-store.ts'
 
 import { decode } from './lanes-queries.ts'
-import { archivePath, encodeBlock, readBlock, verifiedBlock, type Block, type Entry } from './lanes-gzip.ts'
+import { archivePath, corrupt, encodeBlock, readBlock, verifiedBlock, verifyFirstAppend, type Block, type Entry } from './lanes-gzip.ts'
 type Transition = { seq: number; ts: string; rec: string; id: string; state: string; fields: string }
 type Filter = { record?: [string,string]; registration?: boolean; gen?: string; prompt?: string; message?: string; at?: string; reverse?: boolean }
 
@@ -37,18 +37,21 @@ function append(db: Database, month: string, entries: Entry[]) {
   const start = db.query<{ end:number },[string]>('SELECT end FROM archive_files WHERE month=?').get(month)!.end
   const {data,sha256} = encodeBlock(db,month,entries)
   if (start) {
-    if (!existsSync(file)) throw Error('missing archive')
+    if (!existsSync(file)) corrupt(db,'missing archive')
     const last = db.query<Block,[string]>('SELECT * FROM blocks WHERE month=? ORDER BY start DESC LIMIT 1').get(month)
-    if (!last || last.start+last.bytes!==start) throw Error('invalid archive boundary')
+    if (!last || last.start+last.bytes!==start) corrupt(db,'invalid archive boundary')
     verifiedBlock(db,last)
   }
   const fd = openSync(file, 'a+', 0o600)
   try {
     const size = fstatSync(fd).size
-    if (size < start) throw Error('truncated archive')
+    if (size < start) corrupt(db,'truncated archive')
     // SQLite commits only after fsync. A failed transaction can leave an
     // unreferenced tail but can never invalidate an earlier reader's bytes.
-    if (size > start) ftruncateSync(fd,start)
+    if (size > start) {
+      if (!start) verifyFirstAppend(db,month,fd,size)
+      ftruncateSync(fd,start)
+    }
     writeFileSync(fd,data)
     fsyncSync(fd)
   } finally { closeSync(fd) }
@@ -103,7 +106,7 @@ export function expire(db: Database, now = Date.now(), days = Number(process.env
   // truncate an unrelated archive found next to a new/restored database.
   for (const month of groups.keys()) {
     if (db.query('SELECT 1 FROM archive_files WHERE month=?').get(month)) continue
-    if (existsSync(archivePath(db, month))) throw Error('archive has no matching state catalog')
+    if (existsSync(archivePath(db, month))) corrupt(db,'archive has no matching state catalog')
     db.query('INSERT INTO archive_files VALUES(?,0)').run(month)
   }
   return db.transaction(() => {

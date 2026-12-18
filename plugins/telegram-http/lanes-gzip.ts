@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite'
 import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { gzipSync, gunzipSync } from 'node:zlib'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import type { Row } from './lanes-state.ts'
 import type { Change } from './lanes-store.ts'
 
@@ -43,12 +43,29 @@ export function encodeBlock(db:Database, month:string, entries:Entry[]) {
   return {sha256:digest.toString('hex'),data:Buffer.concat([header,extension(db,month,digest),body])}
 }
 
-const failures = new WeakMap<Database,(e:Error)=>void>()
-export function onArchiveFailure(db:Database, handler:(e:Error)=>void) { failures.set(db,handler) }
-function corrupt(db:Database, message:string):never {
+// A lookup on a separate, query-only connection can be the first place
+// the running router discovers damage. Notify only the owner of this store.
+const failures = new Map<string,(e:Error)=>void>()
+export function onArchiveFailure(db:Database, handler:(e:Error)=>void) {
+  const path = resolve(db.filename)
+  failures.set(path,handler)
+  return () => { if (failures.get(path) === handler) failures.delete(path) }
+}
+export function corrupt(db:Database, message:string):never {
   const e = Error('state archive '+message)
-  failures.get(db)?.(e)
+  failures.get(resolve(db.filename))?.(e)
   throw e
+}
+
+// No committed block yet. Only a failed first append with the matching
+// LS prefix may be truncated. A crash can leave part of that header.
+export function verifyFirstAppend(db:Database, month:string, fd:number, size:number) {
+  const binding = extension(db,month,Buffer.alloc(0))
+  const prefix = Buffer.alloc(Math.min(size,fixed+binding.length))
+  if (readSync(fd,prefix,0,prefix.length,0) !== prefix.length ||
+      !prefix.subarray(0,4).equals(Buffer.from([31,139,8,4]).subarray(0,size)) ||
+      !prefix.subarray(fixed).equals(binding.subarray(0,Math.max(0,size-fixed))))
+    corrupt(db,'unrecognized uncommitted member for '+month)
 }
 
 export function verifiedBlock(db:Database,b:Block) {

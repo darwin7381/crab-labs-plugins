@@ -101,9 +101,9 @@ test('4 swapping a member after a successful read cannot poison a cached row or 
     expect(j.pending('event')).toHaveLength(0)
   } finally { j.close() }
 })
-test('4 even an identical row from another installation trips the running router alert once', async () => {
+for (const reader of ['writer','history']) test('4 an identical foreign row trips one running router alert via '+reader, async () => {
   const a = archived('A'), b = archived('A')
-  const L = await import('./lanes.ts?live-archive')
+  const L = await import('./lanes.ts?live-archive-'+reader)
   const alerts:string[] = []
   L.lanesInit({role:'tg',agent:'test',stateDir:a.root,workspaceDir:a.root,transcriptDir:a.root,log:quiet,
     stateAlert:(m:string)=>alerts.push(m)} as any)
@@ -111,12 +111,34 @@ test('4 even an identical row from another installation trips the running router
   try {
     expect(L.lanesStartup).toBeUndefined()
     copyFileSync(b.gzip,a.gzip)
-    expect(()=>j.write('event','A','open')).toThrow(/archive/)
+    if (reader === 'history') expect(()=>[...stateChanges(a.file)]).toThrow(/archive/)
+    else expect(()=>j.write('event','A','open')).toThrow(/archive/)
     expect(()=>j.write('event','other','open')).toThrow(/archive/)
     await Promise.resolve()
     expect(L.lanesStartup).toBe('failed')
     expect(alerts).toHaveLength(1)
     expect(alerts[0]).toContain('archive')
+  } finally { j.close() }
+})
+
+for (const foreign of [true,false]) test('4 retry a rolled-back first member, foreign='+foreign, () => {
+  const a = fixture(), b = archived('B'), j = new Journal(a.file,()=>Date.parse(ts))
+  try {
+    j.write('event','A','closed')
+    const db = j['store']!.db
+    db.exec("CREATE TRIGGER fail BEFORE DELETE ON rows BEGIN SELECT RAISE(ABORT,'reject'); END")
+    expect(()=>j.expire()).toThrow('reject')
+    db.exec('DROP TRIGGER fail')
+    if (!foreign) {
+      expect(j.expire()).toEqual({rows:1,transitions:1})
+      expect([...stateChanges(a.file)].map(c=>c.id)).toEqual(['A'])
+      return
+    }
+    copyFileSync(b.gzip,a.gzip)
+    expect(()=>j.expire()).toThrow(/archive/)
+    expect(readFileSync(a.gzip).equals(readFileSync(b.gzip))).toBe(true)
+    expect(j.get('event','A')?.state).toBe('closed')
+    expect(db.query('SELECT count(*) n FROM archived').get()).toEqual({n:0})
   } finally { j.close() }
 })
 

@@ -15,8 +15,9 @@ export type Row = { ts: string; rec: RecKind; id: string; state: string; created
 export class Journal {
   private store?: LaneStore
   private fault?:Error
+  private unsubscribe?:()=>void
   onArchiveError(handler:(error:Error)=>void) {
-    onArchiveFailure(this.open().db,error=>{
+    this.unsubscribe = onArchiveFailure(this.open().db,error=>{
       if (this.fault) return
       this.fault = error
       // Finish unwinding any SQLite transaction before closing its handle.
@@ -28,7 +29,13 @@ export class Journal {
   lastMessage = 0
   lastMain: Row | null = null
   projectionsReady?: Promise<void>
-  close() { this.store?.close(); this.store = undefined; this.projectionsReady = undefined }
+  close() {
+    this.unsubscribe?.()
+    this.unsubscribe = undefined
+    this.store?.close()
+    this.store = undefined
+    this.projectionsReady = undefined
+  }
   private checkProjections() {
     if (this.projectionsReady) throw Error('lane projections are rebuilding')
   }

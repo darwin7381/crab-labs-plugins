@@ -5,7 +5,7 @@ import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdir
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
-import { archiveDir, archivePath, checkRow, databaseId, readBlock, verifiedBlock, type Block } from './lanes-gzip.ts'
+import { archiveDir, archivePath, checkRow, databaseId, readBlock, verifiedBlock, verifyFirstAppend, type Block } from './lanes-gzip.ts'
 import { expire, history } from './lanes-retention.ts'
 import { journalLines } from './journal-files.ts'
 import { RowQueries, decode, type Saved } from './lanes-queries.ts'
@@ -466,6 +466,10 @@ function checkArchive(db: Database) {
     const path = archivePath(db,month)
     if (end && (!existsSync(path) || statSync(path).size < end))
       throw Error('missing or truncated state archive for '+month)
+    if (!end && existsSync(path)) {
+      const fd = openSync(path,'r')
+      try { verifyFirstAppend(db,month,fd,fstatSync(fd).size) } finally { closeSync(fd) }
+    }
     let offset = 0
     for (const b of db.query<Block,[string]>('SELECT * FROM blocks WHERE month=? ORDER BY start').iterate(month)) {
       if (b.start !== offset) throw Error('non-contiguous state archive for '+month)
