@@ -336,13 +336,15 @@ CRAB_LABS_PLUGINS_ENV=/dev/null bun --no-env-file --no-install test-fixtures/mac
 
 在上述兩個比對指令前加 `LANES_TEST_PERSIST_WAL=1` 即可模擬持久 WAL。每個 Bun 狀態庫連線都會呼叫
 `fileControl(SQLITE_FCNTL_PERSIST_WAL, 1)`，包含匯入子程序、待發布庫、讀者及測試 daemon。
-一般模式沿用平台預設。以下在 Bun 1.3.11 逐檔執行 45 個相關測試檔，包含四個跨版本案例。
+一般模式沿用平台預設。以下在 Bun 1.3.11 逐檔執行 56 個相關測試檔，包含四個跨版本案例。
 
 ```bash
 for mode in 0 1
 do
   for file in $(git diff --name-only --relative 99b11fe fa5b0a85 -- '*.test.ts') \
-    lanes-{evidence,recovery,hot,countdown,wo131-promise,wo169}.test.ts watch-work.test.ts onsen-c5-lanes.test.ts
+    lanes-{evidence,recovery,hot,countdown,wo131-promise,wo169,wo218,vnode,unarchive,state-file}.test.ts \
+    lanes-main-{adopt,clear,heldstop}.test.ts watch-work.test.ts keepwarm-local.test.ts \
+    onsen-{c5-lanes,item-writes,take}.test.ts state-store-bench.test.ts
   do
     env -i PATH="$PATH" HOME="$SCRATCH" TMPDIR="$SCRATCH" CRAB_LABS_PLUGINS_ENV=/dev/null \
       GIT_ALLOW_PROTOCOL=file LANES_15961_DIR="$OLD_PLUGIN_DIR" LANES_TEST_PERSIST_WAL="$mode" \
