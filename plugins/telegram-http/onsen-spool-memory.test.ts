@@ -53,6 +53,8 @@ test('offline history joins edits across generations without parsing the status 
 
 test('priority reports across windows precede the first status, including retries and appends during a PUT', async () => {
   const { client, paths } = offline()
+  let retries = 0
+  client.cfg.onRetry = () => { retries++ }
   const first = report('first'), last = report('last')
   client.recordItemReport(first)
   appendFileSync(client.spool, status.repeat(300))
@@ -69,8 +71,10 @@ test('priority reports across windows precede the first status, including retrie
   }
   await client.syncNow(true)
   expect(paths).toEqual(['/v1/items/first/report', '/v1/items/last/report', '/status/batch'])
+  expect(retries).toBe(0)
   await client.syncNow(true)
   expect(paths.slice(3)).toEqual(['/v1/items/new/report', '/status/batch', '/status/batch'])
+  expect(retries).toBe(1)
   expect(client.pendingBytes()).toBe(0)
   expect(client.hasItemReports()).toBe(false)
 })

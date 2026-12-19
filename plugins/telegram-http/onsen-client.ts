@@ -465,6 +465,7 @@ export type OnsenConfig = {
   fetch?: HttpFetch
   intervalMs?: number
   maxBackoffMs?: number
+  onRetry?: () => void
   rotateBytes?: number
   queryTimeoutMs?: number
   postTimeoutMs?: number
@@ -802,6 +803,7 @@ export class OnsenClient {
       return
     }
     if (!force && Date.now() < m.next) return
+    if (m.delay) this.cfg.onRetry?.()
     let r: { status: number; json: any } | null = null
     try {
       const firstPost = !body.conversation_id && !body.to
@@ -902,7 +904,10 @@ export class OnsenClient {
     if (!entry) return
     if (entry.peerNotice || entry.resultNotice) return this.finishResult(claim)
     if (entry.peer) {
-      if (force || Date.now() >= (this.scheduledRetry.get(claim) ?? 0)) await this.syncPeerResult(claim, entry.peer)
+      if (force || Date.now() >= (this.scheduledRetry.get(claim) ?? 0)) {
+        if (this.scheduledRetry.has(claim)) this.cfg.onRetry?.()
+        await this.syncPeerResult(claim, entry.peer)
+      }
       return
     }
     if (entry.receipt && entry.putStatus !== 200 && !entry.archived) {
@@ -912,6 +917,7 @@ export class OnsenClient {
       if (!entry.rejection) {
         const cred = this.cfg.credential()
         if (!cred) return
+        if (this.scheduledRetry.has(claim)) this.cfg.onRetry?.()
         const r = await this.putResult(receipt, cred, () => this.scheduled[claim] === entry).catch(e => ({ status: 0, json: { error: errText(e) }, putId: null }))
         if (this.scheduled[claim] !== entry) return
         const refused = !!r.putId && refusedForGood(r)
@@ -1832,6 +1838,7 @@ export class OnsenClient {
       this.nextTryAt = Date.now() + 30_000
       return
     }
+    if (this.backoffMs) this.cfg.onRetry?.()
     // Prioritize reports ahead of a blocked FIFO, one read window at a time. Stop at
     // this pass's backlog so new appends during a PUT cannot starve the FIFO.
     let remaining = this.itemReports

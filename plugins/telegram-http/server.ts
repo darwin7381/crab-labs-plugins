@@ -131,6 +131,7 @@ import * as Connector from './onsen-connector.ts'
 import type { RoamerTelegram, RoamerHost } from './roamer-telegram.ts'
 import * as OnsenWake from './onsen-wake.ts'
 import { refsOf as threadRefsOf, runOf, type ThreadRefs } from './lanes-threads.ts'
+import { HeapSpikes } from './heap-spike.ts'
 import { WallAlerts, WallReader, type WallState, lanesEnterNote, wallKeeperAlive, clearedLimitTextOf } from './usage-wall.ts'
 import { richToMarkdown } from './rich-inbound.ts'
 
@@ -228,6 +229,7 @@ const LOG_MAX_BYTES = 20 * 1024 * 1024   // rotate current log past 20MB
 const LOG_KEEP = 2                        // keep this many rotated archives
 const LOG_CHECK_EVERY = 200               // size-check cadence (log calls)
 let logCallsSinceCheck = 0
+const heapSpikes = new HeapSpikes()
 function rotateLogIfNeeded(): void {
   try {
     if (statSync(LOG_FILE).size < LOG_MAX_BYTES) return
@@ -239,6 +241,7 @@ function rotateLogIfNeeded(): void {
   } catch {}
 }
 function log(level: 'info' | 'warn' | 'error', msg: string): void {
+  if (msg.startsWith('lanes: spawn ')) heapSpikes.spawn()
   const line = `${new Date().toISOString()} [${level}] pid=${process.pid} ${msg}\n`
   if (++logCallsSinceCheck >= LOG_CHECK_EVERY) { logCallsSinceCheck = 0; rotateLogIfNeeded() }
   try { appendFileSync(LOG_FILE, line) } catch {}
@@ -433,6 +436,7 @@ function peerHandoff(member: string): PeerResultHandoff {
 let takeMode: TakeMode | undefined
 const onsen: Onsen.OnsenClient | null = INBOX_ONLY ? null : new Onsen.OnsenClient({ fetch: fleetFetch, fastStatus: process.env.ONSEN_STATUS_FAST !== '0',
   dir: join(STATE_DIR, 'onsen'), base: ONSEN_BASE, agent: ONSEN_AGENT, roamer: ROAMER,
+  onRetry: () => heapSpikes.event('onsenRetry'),
   messageNotice: (key, text) => {
     if (Lanes.LANES_ON) return Lanes.messageNotice(key, text)
     broadcastNotification({ method: 'notifications/claude/channel', params: { content: text, meta: { chat_id: 'onsen', user: 'onsen', no_reply: 'true' } } })
@@ -1516,6 +1520,8 @@ function mainWallNoticeOwned(rule: 'main-wall-up' | 'main-wall-down', kind: stri
   return owned
 }
 function onWallChange(prev: WallState | null, next: WallState | null): void {
+  if (next?.walled) heapSpikes.event('wallEnter')
+  else if (next && (prev?.walled || (next.clearedMs != null && Date.now() - next.clearedMs < 60_000))) heapSpikes.event('wallClear')
   // 1.59.4 (WO-204 part 2): one line per transition (the WO-120 parking that used to log these is gone); what waits and what goes is M1's (lanes-main)
   if (!prev?.walled && next?.walled) log('info', `usage wall: ${next.episode} (${next.kind ?? '?'}, since ${next.since}) — any new item is a probe (WO-200; Joey TG 9090: nothing is held for a quota wall)`)
   // 1.59.8 (Chiron, 1.59.7 lab 20:31:23Z): a clear the keeper writes after its state had gone stale (prev not walled) gets its own line, so a later offer
@@ -3375,8 +3381,9 @@ process.on('SIGHUP', () => shutdown('SIGHUP'))
 // Now also reports active MCP session count so we can see when claude TUI
 // instances connect/disconnect.
 setInterval(() => {
-  const mb = (process.memoryUsage().rss / 1024 / 1024).toFixed(0)
-  log('info', `heartbeat uptime=${process.uptime().toFixed(0)}s mem=${mb}MB lastUpdate=${tg?.lastUpdateId ?? 0} sessions=${activeServers.size}`)
+  const { rss, external } = process.memoryUsage()
+  const mb = (rss / 1024 / 1024).toFixed(0)
+  log('info', `heartbeat uptime=${process.uptime().toFixed(0)}s mem=${mb}MB lastUpdate=${tg?.lastUpdateId ?? 0} sessions=${activeServers.size}${heapSpikes.heartbeat(external)}`)
 }, 30000).unref()
 
 // System-alert forwarder (opt-in: SYSTEM_ALERT_FORWARD=1) — tails the newest
@@ -4701,6 +4708,7 @@ const lanesAgent = process.env.LANES_AGENT ?? INBOX_SELF
 const watchHistory = new WatchHistory(), watchSince = new Since()
 const watchStarts = new WatchStarts(STATE_DIR)
 function sessionRegistered(pid: number, sid: string, source: string | null, at: string, before?: string) {
+  if (source === 'compact') heapSpikes.event('compact')
   const previous = watchStarts.register(pid, sid, source, at, before)
   if (!Lanes.LANES_ON && keptWatches && !previous) {
     for (const s of activeServers) if (watchMainPid(serverSessionId.get(s)) === pid) void s.sendToolListChanged().catch(() => {})
