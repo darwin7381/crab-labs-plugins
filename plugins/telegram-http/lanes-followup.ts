@@ -9,6 +9,7 @@
  * (who, what, by when): by the lane's own commitment(...) call, or, if the lane only wrote it in its closing receipt
  * (`promised`), derived from that receipt.
  */
+import { wallClockFormat } from './intl-cache.ts'
 import { isNone } from './lanes-digest.ts'
 
 export const FOLLOWUP_MIN_MINUTES = 1
@@ -58,9 +59,10 @@ export function sameOutcome(x: string, y: string): boolean {
   return inter / (bx.size + by.size - inter) >= 0.85
 }
 
+const simClock = wallClockFormat('Asia/Taipei')
 /** Simulated wall time as "YYYY-MM-DD HH:MM" in the lab's zone (UTC+8). */
 export function simTime(ms: number): string {
-  const p = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Taipei', hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).formatToParts(new Date(ms))
+  const p = simClock.formatToParts(new Date(ms))
   const g = (t: string) => p.find(x => x.type === t)?.value ?? ''
   return `${g('year')}-${g('month')}-${g('day')} ${g('hour')}:${g('minute')}`
 }

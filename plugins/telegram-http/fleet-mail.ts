@@ -12,6 +12,7 @@
 // is whoever the credential says, never a name in the body. The wall never pushes: these tools are the
 // only way anything on it reaches an agent, and only when the agent asks.
 import { FLEET_TEXT, withOnsenFormat } from './fleet-text.ts'
+import { dateTimeFormat } from './intl-cache.ts'
 import { cardNeedsNoReply } from './mail-events.ts'
 import { mailReadTime, mailTiming, type MailClock } from './mail-deadline.ts'
 import { inFlightNote, recipientNote, type PeerGuard } from './onsen-inbox.ts'
@@ -460,7 +461,7 @@ async function runTool(name: string, args: Record<string, unknown>, deps: FleetD
       // WO-164 point 7 (Chiron 15:56Z): the recipient's state when the mail's answer carries it (onsen-inbox.ts recipientNote; nothing for other states)
       const zone = process.env.LANES_TZ || 'Asia/Taipei'
       const parsed = mailTiming({ body, sent_at: j.sent_at ?? j.created_at, sender_tz: zone }, Date.now()).body_deadline
-      const read = parsed ? `讀到期限 ${new Date(parsed.at).toLocaleTimeString('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit' })}（來自「${parsed.phrase}」）。` : ''
+      const read = parsed ? `讀到期限 ${dateTimeFormat('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit' }).format(new Date(parsed.at))}（來自「${parsed.phrase}」）。` : ''
       const opNote = read + (j.warning ? `（${j.warning}）` : '') + (j.title_truncated ? CUT_NOTE : '') + recipientNote(to, j.recipient, deps.sender) + inFlightNote(j)
       const routing = deps.sentRoutes ? `由收件端決定分流，回報後可用 message("mail-${j.id}")、mail_sent 或 watch 查。` : ''
       if (j.stored) return text(`已放進 ${to} 的信箱（#${j.id}）。${routing || '它一小時內會知道有信；讀了沒用 mail_sent 查。'}${opNote}`)

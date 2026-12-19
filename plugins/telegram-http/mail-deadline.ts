@@ -1,3 +1,5 @@
+import { wallClockFormat } from './intl-cache.ts'
+
 /** A body's deadline is for scheduling the read. Keep the sender's text and reply policy intact. */
 export type BodyDeadline = { phrase: string; at: string; zone?: string }
 export type MailClock = {
@@ -102,7 +104,7 @@ function wallClock(zone: string): (ms: number) => number {
   else {
     let fmt: Intl.DateTimeFormat
     try {
-      fmt = new Intl.DateTimeFormat('en-GB', { timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+      fmt = wallClockFormat(zone)
     } catch { return () => NaN }
     wall = ms => {
       const p = Object.fromEntries(fmt.formatToParts(ms).map(part => [part.type, Number(part.value)]))
