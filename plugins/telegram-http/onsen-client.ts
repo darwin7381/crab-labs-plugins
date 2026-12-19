@@ -989,9 +989,14 @@ export class OnsenClient {
     this.itemAck = ack
     this.missingResult = missingResult
     this.itemReports = 0
-    const pending = [...this.pendingReports()]
-    // Upgrade a C2 FIFO which already contains both halves of a receipt.
-    const old = new Map(pending.filter(({ line }) => line.r.body.outcome === 'completed').map(({ line }) => [line.r.item_id, line.r]))
+    // Only completed reports participate in the old C2 receipt migration. Replay
+    // from disk after migration instead of pinning every raw and parsed report.
+    let lastReport = 0
+    const old = new Map<string, ItemReport>()
+    for (const { line, end } of this.pendingReports()) {
+      lastReport = end
+      if (line.r.body.outcome === 'completed') old.set(line.r.item_id, line.r)
+    }
     if (old.size) for (const line of this.pendingLines()) {
       if (line.k !== 'c' || !('run_id' in line.r)) continue
       if (!line.takeResult && !line.r.claim && this.cfg.canSync?.() === false) continue
@@ -1002,19 +1007,22 @@ export class OnsenClient {
         this.holdScheduled(scheduleKey(completion.item_id, completion.body.claim_id), { receipt: line.r, completion })
       }
     }
-    for (const { line } of pending) { this.itemReports++; replay(this.restoreItemReport(line.r)) }
+    for (const { line } of this.pendingReports(lastReport)) { this.itemReports++; replay(this.restoreItemReport(line.r)) }
     for (const entry of Object.values(this.scheduled)) {
       if (entry.completion) replay(this.restoreItemReport(entry.completion))
       else if (entry.archived || entry.rejection) this.closeMissingClaim(entry)
     }
   }
 
-  private *pendingReports() {
+  private *pendingReports(through = Infinity) {
     let offset = Math.max(this.readCursor(), this.reportedThrough)
-    for (;;) {
+    while (offset < through) {
       const lines = this.unsent(offset)
       if (!lines.length) return
-      for (const entry of lines) if (entry.line?.k === 'ir') yield { ...entry, line: entry.line }
+      for (const entry of lines) {
+        if (entry.end > through) return
+        if (entry.line?.k === 'ir') yield { ...entry, line: entry.line }
+      }
       offset = lines[lines.length - 1]!.end
     }
   }
@@ -1841,12 +1849,11 @@ export class OnsenClient {
     if (this.backoffMs) this.cfg.onRetry?.()
     // Prioritize reports ahead of a blocked FIFO, one read window at a time. Stop at
     // this pass's backlog so new appends during a PUT cannot starve the FIFO.
-    let remaining = this.itemReports
-    const reports = remaining ? this.pendingReports() : null
+    const reports = this.itemReports ? this.pendingReports(statSync(this.spool).size) : null
     let i = 0
     while (i < todo.length) {
       if (this.cfg.canSync?.() === false) return
-      const priority = reports && remaining-- > 0 ? reports.next().value : undefined
+      const priority = reports?.next().value
       const t = priority || todo[i]!
       if (!t.line) { this.reject(t.raw.slice(0, 2000), 'unreadable spool line'); this.writeCursor(t.end); i++; continue }
       if (t.line.k === 'l' || t.line.k === 'u') {
