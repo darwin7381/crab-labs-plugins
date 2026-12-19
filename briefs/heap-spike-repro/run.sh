@@ -25,10 +25,13 @@ else
   echo 'Using 3860e31b' >&2
 fi
 run "$probe" wall 135 6 1
+run "$probe" wall 135 6 2
 run "$probe" wall 210 6 1
 run "$probe" wall 135 10 1
+run "$probe" wall 210 10 0
 run "$probe" wall 210 10 1
 run "$probe" wall 210 10 3
+run "$probe" compact 210 10 3
 run "$probe" fifo 64
 run "$probe" history 64
 run "$probe" reports 64

@@ -31,12 +31,13 @@ async function measure(run: () => Promise<unknown>) {
   const start = performance.now()
   const result = await run()
   const ms = performance.now() - start, after = sample()
+  await Bun.sleep(0)
   Bun.gc(true)
   const gc = sample()
   console.log(JSON.stringify({ mode, args: Bun.argv.slice(3), result, ms: +ms.toFixed(1), before, after, gc }))
 }
 
-async function wall() {
+async function mainEvent() {
   const total = +a, recent = +b, items = +c
   const path = join(dir, 'main.jsonl')
   // Sparse non-Latin text forces a two-byte string for a decoded window.
@@ -58,6 +59,12 @@ async function wall() {
     kind: 'joey', gen: String(pid), prompt_id: 'p', bound_at: at, notif: { params: { content: 'test' } },
   })
   await measure(async () => {
+    if (mode === 'compact') {
+      await main.mainEvent({ ...hook, event: 'SessionStart', source: 'compact', transcript_path: path })
+      const bound = journal.pending('msg', r => r.state === 'bound').length
+      if (bound !== items || reads || main.mainPhase() !== 'in_turn') throw Error('compact case did not run')
+      return { bytes: statSync(path).size, reads, bound }
+    }
     await main.mainEvent({ ...hook, event: 'StopFailure', error: 'rate_limit' })
     const queued = journal.pending('msg', r => r.state === 'queued').length
     if (queued !== items || reads !== items || main.mainPhase() !== 'walled') throw Error('wall case did not run')
@@ -76,8 +83,8 @@ async function spool() {
     } })
   const detail = { heartbeat_s: 15, walled: { kind: 'weekly' }, counts: { agents: 0, shells: 0, pending: 1 } }
   const status = { k: 's', r: { agent: 'probe', idem_key: 'synthetic', state: 'walled', at, detail } }
-  const ir = { k: 'ir', r: { item_id: 'i', body: { claim_id: 'c', outcome: 'in_session', session_id: 's' } } }
-  if (mode === 'reports') client.recordItemReport(ir.r as any)
+  const ir = { k: 'ir', r: { item_id: 'i', body: { claim_id: 'c', at, outcome: 'in_session' as const, session_id: 's' } } }
+  if (mode === 'reports') client.recordItemReport(ir.r)
   fill(client.spool, +a, mode === 'reports' ? ir : status)
   const bytes = statSync(client.spool).size
   await measure(async () => {
@@ -89,7 +96,7 @@ async function spool() {
   })
 }
 try {
-  if (mode === 'wall') await wall()
+  if (mode === 'wall' || mode === 'compact') await mainEvent()
   else if (mode === 'observation') {
     const o = programRecord({ state: 'walled', detail: { walled: { kind: 'weekly' } } }, { now, session_id: 'probe' }).observation
     const small = Buffer.byteLength(JSON.stringify(o))
