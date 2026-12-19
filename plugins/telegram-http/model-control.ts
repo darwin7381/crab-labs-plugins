@@ -1,4 +1,5 @@
 import { ControlWait, WaitButtonUnavailable } from './control-wait.ts'
+import { dateTimeFormat } from './intl-cache.ts'
 import { regionParts, screenActivity, screenFacts, menuOptions, type MenuOption } from './screen-status.ts'
 import type { StopCommand } from './lanes-main.ts'
 import { isClaudeCmd } from './duty-officer.ts'
@@ -37,12 +38,14 @@ export type ObservedModel = Selection & { at: number; source: 'reply' | 'command
 export type SeenModel = { pid: number; started: number | null; model: ObservedModel }
 
 const bare = (v: string) => v.trim().toLowerCase().replace(/\[1m\]$/, '')
-const taipei = (ms: number, o: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei', hourCycle: 'h23', ...o }).format(new Date(ms))
+const taipeiDay = dateTimeFormat('en-CA', { timeZone: 'Asia/Taipei', hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit' })
+const taipeiTime = dateTimeFormat('en-CA', { timeZone: 'Asia/Taipei', hourCycle: 'h23', hour: '2-digit', minute: '2-digit' })
 /** HH:MM in Taipei, with the date when it is not today's. */
 export function whenTaipei(at: number, now = Date.now()): string {
-  const day = (ms: number) => taipei(ms, { year: 'numeric', month: '2-digit', day: '2-digit' })
-  const time = taipei(at, { hour: '2-digit', minute: '2-digit' })
-  return day(at) === day(now) ? time : day(at).slice(5) + ' ' + time
+  const date = new Date(at)
+  const day = taipeiDay.format(date)
+  const time = taipeiTime.format(date)
+  return day === taipeiDay.format(new Date(now)) ? time : day.slice(5) + ' ' + time
 }
 
 /** What the picker says under its heading: the model the main is on and how that is known, and the manifest when it
