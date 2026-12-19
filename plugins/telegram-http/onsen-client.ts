@@ -1475,6 +1475,7 @@ export class OnsenClient {
       if (wait > 0) await new Promise(r => setTimeout(r, wait))
       const left = t0 + ms - Date.now()
       if (left <= 100) break
+      if (n) this.cfg.onRetry?.()
       const r = await this.request('GET', path, undefined, Math.min(3_000, left - 50)).catch(e => ({ status: 0, json: { error: errText(e) } }))
       if (!r) return { fate: 'nocred', why: this.noCredText() }
       if (r.status >= 200 && r.status < 300) return r
@@ -2730,7 +2731,7 @@ export class OnsenActions {
   private byId = new Map<string, ActionHandle>()
   private credWarnAt = 0
   private callErr = ''
-  constructor(readonly o: { req: ActionReq; log: Log; on?: boolean | (() => boolean); takeMode?: Pick<TakeMode, 'active'>; timeoutMs?: number; retryMs?: number[]; keep?: number }) {}
+  constructor(readonly o: { req: ActionReq; log: Log; on?: boolean | (() => boolean); takeMode?: Pick<TakeMode, 'active'>; timeoutMs?: number; retryMs?: number[]; onRetry?: () => void; keep?: number }) {}
   /** making new Actions (ONSEN_ACTIONS); the calls about one that exists go on either way. WO-197 (Chiron mesh 12852): a function is asked each time
    *  (server.ts: a connector's Actions are on whatever ONSEN_ACTIONS says, from the moment it is named) */
   get on(): boolean { const v = this.o.on; return typeof v === 'function' ? v() !== false : v !== false }
@@ -2929,6 +2930,7 @@ export class OnsenActions {
     for (let i = 0; i <= waits.length; i++) {
       if (i) await new Promise(r => { const t = setTimeout(r, waits[i - 1]); (t as any).unref?.() })
       try {
+        if (i) this.o.onRetry?.()
         const r = await this.o.req(method, path, body, this.o.timeoutMs ?? 5000, headers)
         if (!r) {
           if (Date.now() - this.credWarnAt > HOUR) { this.credWarnAt = Date.now(); this.o.log('warn', 'onsen action: no mesh credential; Actions are not reported to Onsen') }

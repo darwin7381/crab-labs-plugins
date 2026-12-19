@@ -230,6 +230,7 @@ const LOG_KEEP = 2                        // keep this many rotated archives
 const LOG_CHECK_EVERY = 200               // size-check cadence (log calls)
 let logCallsSinceCheck = 0
 const heapSpikes = new HeapSpikes()
+const noteOnsenRetry = () => heapSpikes.event('onsenRetry')
 function rotateLogIfNeeded(): void {
   try {
     if (statSync(LOG_FILE).size < LOG_MAX_BYTES) return
@@ -436,7 +437,7 @@ function peerHandoff(member: string): PeerResultHandoff {
 let takeMode: TakeMode | undefined
 const onsen: Onsen.OnsenClient | null = INBOX_ONLY ? null : new Onsen.OnsenClient({ fetch: fleetFetch, fastStatus: process.env.ONSEN_STATUS_FAST !== '0',
   dir: join(STATE_DIR, 'onsen'), base: ONSEN_BASE, agent: ONSEN_AGENT, roamer: ROAMER,
-  onRetry: () => heapSpikes.event('onsenRetry'),
+  onRetry: noteOnsenRetry,
   messageNotice: (key, text) => {
     if (Lanes.LANES_ON) return Lanes.messageNotice(key, text)
     broadcastNotification({ method: 'notifications/claude/channel', params: { content: text, meta: { chat_id: 'onsen', user: 'onsen', no_reply: 'true' } } })
@@ -1874,7 +1875,7 @@ type PermPrompt = { request_id: string; tool_name: string; preview: string; copi
 const permPrompts = new Map<string, PermPrompt>()
 // WO-197 (Chiron mesh 12852, 「不靠第二張名單對齊」): a connector (1.59.0: every Telegram daemon but a roamer) has its Actions on, whatever ONSEN_ACTIONS
 // says: a connector asks people only through Actions. A roamer, as before: ONSEN_ACTIONS
-const onsenActions: Onsen.OnsenActions | null = onsen ? new Onsen.OnsenActions({ req: (m, p, b, t, h) => onsen.request(m, p, b, t, h), log, takeMode,
+const onsenActions: Onsen.OnsenActions | null = onsen ? new Onsen.OnsenActions({ req: (m, p, b, t, h) => onsen.request(m, p, b, t, h), log, takeMode, onRetry: noteOnsenRetry,
   on: () => CONNECTOR || Onsen.actionsOn(process.env, ONSEN_AGENT) }) : null
 // A prompt lives only in this process (Claude Code's channel answer goes to the session that asked): after a restart the channel cannot answer it any
 // more. The open ones' Action ids are kept in a file. The next start keeps them for ONSEN_PERM_RESTART_GRACE_MS (180 s): a duty officer that asks
@@ -6089,7 +6090,7 @@ async function controlPulled(it: PullItem): Promise<HandResult> {
   }
   log('warn', `onsen inbox: item ${it.seq} (action_control) action ${c.action_id} ${c.option_id}: not handed over (${why}); acked, nothing pressed, the Action is cancelled`)
   if (onsenReq) {
-    inboxActions ??= new Onsen.OnsenActions({ req: onsenReq, log })
+    inboxActions ??= new Onsen.OnsenActions({ req: onsenReq, log, onRetry: noteOnsenRetry })
     inboxActions.cancel(inboxActions.adopt(c.action_id, c.version), 'daemon could not apply')
   }
   return 'undelivered'
