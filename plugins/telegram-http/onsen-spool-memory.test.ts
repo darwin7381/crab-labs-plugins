@@ -78,3 +78,16 @@ test('priority reports across windows precede the first status, including retrie
   expect(client.pendingBytes()).toBe(0)
   expect(client.hasItemReports()).toBe(false)
 })
+
+test('an older report can predate the live counter and must not displace a new priority report', async () => {
+  const { client, paths } = offline()
+  writeFileSync(client.spool, JSON.stringify({ k: 'ir', r: report('old') }) + '\n' + status)
+  client.recordItemReport(report('new'))
+  client.cfg.fetch = async url => {
+    const path = new URL(url).pathname
+    paths.push(path)
+    return path.endsWith('/batch') ? new Response(null, { status: 503 }) : Response.json({ data: { state: 'claimed' } })
+  }
+  await client.syncNow(true)
+  expect(paths).toEqual(['/v1/items/old/report', '/v1/items/new/report', '/status/batch'])
+})
