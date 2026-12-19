@@ -13,7 +13,7 @@ function offline() {
   return { client, paths }
 }
 const status = JSON.stringify({ k: 's', r: { state: 'busy', detail: { padding: 'x'.repeat(4000) } } }) + '\n'
-const report = (item_id: string) => ({ item_id, body: { claim_id: 'c', outcome: 'in_session' as const, session_id: 's' } })
+const report = (item_id: string) => ({ item_id, body: { claim_id: 'c', at: '2026-12-18T20:00:00Z', outcome: 'in_session' as const, session_id: 's' } })
 
 // Check work done before the failure, independent of GC timing and allocator reuse.
 async function countDecodes(run: () => Promise<unknown>) {
@@ -49,4 +49,28 @@ test('offline history joins edits across generations without parsing the status 
     expect(client.findInbound('42', '12')?.body).toBe('before')
   })
   expect(rows).toBe(0)
+})
+
+test('priority reports across windows precede the first status, including retries and appends during a PUT', async () => {
+  const { client, paths } = offline()
+  const first = report('first'), last = report('last')
+  client.recordItemReport(first)
+  appendFileSync(client.spool, status.repeat(300))
+  client.recordItemReport(last)
+  client.cfg.fetch = async (url, init) => {
+    const path = new URL(url).pathname
+    paths.push(path)
+    if (path.endsWith('/first/report')) client.recordItemReport(report('new'))
+    if (path.endsWith('/batch')) {
+      if (paths.length === 3) return new Response(null, { status: 503 })
+      return Response.json({ results: JSON.parse(String(init!.body)).items.map(() => ({ id: 1 })) })
+    }
+    return Response.json({ data: { state: 'claimed' } })
+  }
+  await client.syncNow(true)
+  expect(paths).toEqual(['/v1/items/first/report', '/v1/items/last/report', '/status/batch'])
+  await client.syncNow(true)
+  expect(paths.slice(3)).toEqual(['/v1/items/new/report', '/status/batch', '/status/batch'])
+  expect(client.pendingBytes()).toBe(0)
+  expect(client.hasItemReports()).toBe(false)
 })

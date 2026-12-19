@@ -33,6 +33,7 @@ import { serviceJson, responseJson, sendError, warnWrite } from './outbound-log.
 import { serviceFetch, type HttpFetch, type ServiceFetch } from './service-http.ts'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'fs'
+import { fileLines } from './journal-files.ts'
 import { randomUUID } from 'crypto'
 import { basename, join } from 'path'
 import type { Step } from './lanes-boundary.ts'
@@ -1816,8 +1817,7 @@ export class OnsenClient {
   }
   private async pass(): Promise<void> {
     if (this.cfg.canSync?.() === false) return
-    const fifo = this.unsent()
-    const todo = this.itemReports ? [...this.pendingReports(), ...fifo] : fifo
+    const todo = this.unsent()
     if (!todo.length) {
       this.rotateIfDrained()
       if (this.interval) await this.itemWrites.reconcile()
@@ -1832,10 +1832,15 @@ export class OnsenClient {
       this.nextTryAt = Date.now() + 30_000
       return
     }
+    // Prioritize reports ahead of a blocked FIFO, one read window at a time. Stop at
+    // this pass's backlog so new appends during a PUT cannot starve the FIFO.
+    let remaining = this.itemReports
+    const reports = remaining ? this.pendingReports() : null
     let i = 0
     while (i < todo.length) {
       if (this.cfg.canSync?.() === false) return
-      const t = todo[i]!
+      const priority = reports && remaining-- > 0 ? reports.next().value : undefined
+      const t = priority || todo[i]!
       if (!t.line) { this.reject(t.raw.slice(0, 2000), 'unreadable spool line'); this.writeCursor(t.end); i++; continue }
       if (t.line.k === 'l' || t.line.k === 'u') {
         // step 2 (WO-142): a restart line drawn or lifted while Onsen did not answer, in its place in the order
@@ -1911,13 +1916,14 @@ export class OnsenClient {
         this.ok(); i++; continue
       }
       if (t.line.k === 'ir') {
+        if (!priority) i++
         // The FIFO cursor can now pass a report acknowledged ahead of a stuck record.
-        if (t.end <= this.reportedThrough) { this.writeCursor(t.end); i++; continue }
+        if (t.end <= this.reportedThrough) { this.writeCursor(t.end); continue }
         const original = t.line.r
         if (original.body.outcome === 'completed' && this.scheduled[scheduleKey(original.item_id, original.body.claim_id)]?.completion) {
           this.writeCursor(this.readCursor(), t.end)
           this.itemReports = Math.max(0, this.itemReports - 1)
-          i++; continue
+          continue
         }
         // A late receipt can arrive after a completion was queued, including during an earlier FIFO pass.
         const line = this.restoreItemReport(original)
@@ -1926,7 +1932,7 @@ export class OnsenClient {
           this.holdScheduled(scheduleKey(line.item_id, line.body.claim_id), { completion: withResultIds(line, pending) })
           this.writeCursor(this.readCursor(), t.end)
           this.itemReports = Math.max(0, this.itemReports - 1)
-          i++; continue
+          continue
         }
         // A C6 spool may outlive both its local claim and take mode. Migrate its wire body even without a watcher.
         const body = { ...line.body }
@@ -1977,7 +1983,7 @@ export class OnsenClient {
         this.itemAck?.(line, ok, ok ? r.json?.data : undefined)
         this.writeCursor(this.readCursor(), t.end)
         this.itemReports = Math.max(0, this.itemReports - 1)
-        this.ok(); i++; continue
+        this.ok(); continue
       }
       if (t.line.k === 'c') {
         const c = t.line.r
@@ -2239,7 +2245,7 @@ export class OnsenClient {
     for (const p of [this.spoolOld, this.spool]) {
       if (!existsSync(p)) continue
       try {
-        for (const raw of readFileSync(p, 'utf8').split('\n')) {
+        for (const { text: raw } of fileLines(p, true)) {
           if (!raw || !raw.includes(`"client_msg_id":"${want}"`)) continue
           try { const l = JSON.parse(raw); if (l.k === 'm' && l.r?.direction === 'in' && l.r.chat === chat && l.r.client_msg_id === want) hit = l.r } catch {}
         }
@@ -2346,34 +2352,36 @@ export class OnsenClient {
 
   /** the local answer: this daemon's spool (and its previous generation), messages with their edits applied */
   private localHistory(o: { limit: number; since?: string; until?: string; q?: string; id?: string; telegramId?: string; chat?: string; cut?: number; inbound?: Set<string>; via?: 'tool' | 'hook' }, why: string, joey: string): string {
-    const lines: SpoolLine[] = []
+    const msgs = new Map<string, any>()
+    const events: OnsenEvent[] = []
     for (const p of [this.spoolOld, this.spool]) {
       if (!existsSync(p)) continue
-      try { for (const raw of readFileSync(p, 'utf8').split('\n')) { if (!raw) continue; try { lines.push(JSON.parse(raw)) } catch {} } } catch {}
-    }
-    // A reused directory can contain another member's rows with identical Telegram numbers.
-    // Scope both the messages and the edits before joining them.
-    const records = lines.filter(l => (l.k === 'm' || l.k === 'e') && l.r.agent === this.cfg.agent && (!o.chat || l.r.chat === o.chat))
-    const msgs = new Map<string, any>()
-    for (const l of records) {
-      if (l.k === 'm') {
-        const m = l.r
-        msgs.set(m.idem_key, { id: null, at: m.sent_at, direction: m.direction, sender: m.sender, kind: m.kind, body: m.body, client_msg_id: m.client_msg_id ?? null,
-          reply_to_client_msg_id: m.reply_to_client_msg_id ?? null, status: m.status, chat: m.chat, edited: false, events: [] as any[] })
-      }
+      try {
+        for (const { text } of fileLines(p, true)) {
+          // This writer puts k first. Avoid decoding unrelated facts on an extended outage.
+          // Older/reordered JSON still goes through the ordinary kind and identity checks.
+          if (/^\{"k":"(?!m"|e")[a-z]+",/.test(text)) continue
+          let l: SpoolLine
+          try { l = JSON.parse(text) } catch { continue }
+          if ((l?.k !== 'm' && l?.k !== 'e') || l.r?.agent !== this.cfg.agent || (o.chat && l.r.chat !== o.chat)) continue
+          if (l.k === 'e') { events.push(l.r); continue }
+          const m = l.r
+          msgs.set(m.idem_key, { id: null, at: m.sent_at, direction: m.direction, sender: m.sender, kind: m.kind, body: m.body, client_msg_id: m.client_msg_id ?? null,
+            reply_to_client_msg_id: m.reply_to_client_msg_id ?? null, status: m.status, chat: m.chat, edited: false, events: [] as any[] })
+        }
+      } catch {}
     }
     const byTg = new Map<string, any>()
     for (const m of msgs.values()) if (m.client_msg_id) byTg.set(`${m.chat}:${m.client_msg_id}`, m)
-    for (const l of records) {
-      if (l.k !== 'e') continue
-      const m = byTg.get(`${l.r.chat}:${l.r.target_client_msg_id}`)
+    for (const e of events) {
+      const m = byTg.get(`${e.chat}:${e.target_client_msg_id}`)
       if (!m) continue
-      m.events.push({ kind: l.r.kind, actor: l.r.actor, body: l.r.body, data: l.r.data, at: l.r.at })
-      if (l.r.kind === 'retract') {
-        if (l.r.data?.reason === 'misattributed') m.hidden = true
+      m.events.push({ kind: e.kind, actor: e.actor, body: e.body, data: e.data, at: e.at })
+      if (e.kind === 'retract') {
+        if (e.data?.reason === 'misattributed') m.hidden = true
         else m.deleted = true
       }
-      if (l.r.kind === 'edit' && l.r.body != null) { m.body = l.r.body; m.edited = true }
+      if (e.kind === 'edit' && e.body != null) { m.body = e.body; m.edited = true }
     }
     const head = `（${why || 'Onsen 沒回應'}：以下是這個常駐程式本機暫存的紀錄，只有它自己記下的，可能不完整）`
     // step 2 (WO-142): the restart lines this daemon drew (lines.json) apply here as Onsen applies them: only what is after the active line of each chat;
