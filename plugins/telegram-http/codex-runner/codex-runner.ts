@@ -164,6 +164,10 @@ export type Cfg = {
    *  moment it comes (no slot limit), and the Calls of one session still queued when its next run starts run in that run together (a Claude
    *  agent reads every message of its turn at once); its last message is each one's result and reply. Unset or 0: one run per Call */
   mergeCalls?: boolean
+  /** CODEX_RUNNER_WALL_FORWARD=<member> (12-20, Nestor mesh 55423): while the account's usage limit holds, a Call or an alert sent to this
+   *  member is taken and forwarded to that member as a Call (the original recipient, sender and Call named); the original Call's result
+   *  says where it went. The first run after the limit lifts starts with the list of what was forwarded. Unset: they wait in Onsen */
+  wallForward?: string | null
   /** how often the registrations are looked at (CODEX_RUNNER_WAKE_POLL_S, default 3 s) */
   wakePollMs?: number
   log?:(level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
@@ -240,6 +244,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     priority: (env.CODEX_RUNNER_PRIORITY ?? '').trim() === '1',
     wake: (env.CODEX_RUNNER_WAKE ?? '').trim() === '1',
     mergeCalls: (env.CODEX_RUNNER_MERGE_CALLS ?? '').trim() === '1',
+    wallForward: MEMBER_NAME_RE.test((env.CODEX_RUNNER_WALL_FORWARD ?? '').trim()) ? env.CODEX_RUNNER_WALL_FORWARD!.trim() : null,
     wakeBad: /^(0|1)?$/.test((env.CODEX_RUNNER_WAKE ?? '').trim()) ? null : env.CODEX_RUNNER_WAKE!.trim().slice(0, 60),
     wakePollMs: Math.max(1, Math.min(60, Number(env.CODEX_RUNNER_WAKE_POLL_S) || 3)) * 1000,
     priorityBad: /^(0|1)?$/.test((env.CODEX_RUNNER_PRIORITY ?? '').trim()) ? null : env.CODEX_RUNNER_PRIORITY!.trim().slice(0, 60),
@@ -482,6 +487,8 @@ export type Job = {
   parts?: Array<{ id: string; mid: string; at: string; text: string; context?: string[] }>
   /** the job's own prompt before other jobs were merged into its run (restored when the run is stopped by the usage limit) */
   own_text?: string
+  /** this run carries the list of what was forwarded during the usage limit (cleared when it completes) */
+  wall_list?: boolean
   /** WO-237: this job reads the answer to a Call this member made (that Call's id); its reaction goes where that Call was made for */
   answer_to?: string
   /** a schedule's run: the conversation its answer is also written into (CODEX_RUNNER_REPORT_CONVERSATION, set at intake) */
@@ -517,7 +524,9 @@ export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, S
   idle_since: string | null; last_activity_at: string | null
   /** the account's usage limit (12-20 22:59Z: 「You've hit your usage limit … try again at Dec 27th, 2026 8:41 AM」): nothing starts before
    *  walled_until; nothing new is taken; the jobs it stopped wait, not failed */
-  walled_until?: string | null; walled_since?: string | null; walled_note?: string | null } & ItemsState
+  walled_until?: string | null; walled_since?: string | null; walled_note?: string | null
+  /** CODEX_RUNNER_WALL_FORWARD: what was forwarded while walled (listed at the start of the first run after) */
+  wall_forwarded?: Array<{ at: string; from: string; kind: string; call_id: string | null; line: string; to: string; until: string }> } & ItemsState
 const BUSY: ReadonlySet<JobState> = new Set(['starting', 'running', 'finishing'])
 const OPEN: ReadonlySet<JobState> = new Set(['lookup', 'queued', 'starting', 'running', 'finishing'])
 const KEEP_DONE = 200
@@ -1005,6 +1014,7 @@ export class CodexRunner {
     else if (this.cfg.mailBad) this.log('warn', `CODEX_RUNNER_MAIL=${JSON.stringify(this.cfg.mailBad)} is not 1: ignored, a mail is left waiting`)
     if (this.cfg.priority) this.log('info', `priority: a person's message, a Call and a mail run before alerts and schedules (${this.reserved()} slot kept for them); queued alerts of one monitor are merged into the newest (CODEX_RUNNER_PRIORITY=1)`)
     else if (this.cfg.priorityBad) this.log('warn', `CODEX_RUNNER_PRIORITY=${JSON.stringify(this.cfg.priorityBad)} is not 1: ignored, first in, first out`)
+    if (this.cfg.wallForward) this.log('info', `wall forward: while the account's usage limit holds, a Call or an alert sent here goes to ${this.cfg.wallForward} (CODEX_RUNNER_WALL_FORWARD)`)
     if (this.cfg.mergeCalls) this.log('info', `merge calls: a Call is taken the moment it comes; a session's queued Calls run together in its next run, its last message each one's result and reply (CODEX_RUNNER_MERGE_CALLS=1)`)
     if (this.cfg.wake) this.log('info', `wake: codex-wake on every run's PATH; a registered background job wakes its session when it ends, and once at its timeout (CODEX_RUNNER_WAKE=1, looked at every ${(this.cfg.wakePollMs ?? 3000) / 1000} s)`)
     else if (this.cfg.wakeBad) this.log('warn', `CODEX_RUNNER_WAKE=${JSON.stringify(this.cfg.wakeBad)} is not 1: ignored, no codex-wake`)
@@ -1657,7 +1667,10 @@ export class CodexRunner {
         this.log('warn', `item ${row.id} #${row.number}: kind ${row.kind} is not known here: left waiting`)
         return
     }
-    if (this.walled()) return                                       // the usage limit: left waiting in Onsen until it lifts
+    if (this.walled()) {                                            // the usage limit: forwarded (WALL_FORWARD) or left waiting in Onsen until it lifts
+      if (this.cfg.wallForward && (row.kind === 'call' || row.kind === 'alert') && row.call_id) await this.forwardRow(row)
+      return
+    }
     if ((row.kind === 'alert' || row.kind === 'schedule') && this.cfg.priority) {   // PRIORITY: an alert or a schedule's fire waits its turn (takeAlerts)
       this.alertsWaiting.set(row.id, row)
       this.soonAlerts()
@@ -1809,6 +1822,41 @@ export class CodexRunner {
     this.save()
     this.obs.update(this.observation())
     this.later(Math.max(1_000, until - this.now() + 1_000), () => this.pump())
+    if (this.cfg.wallForward) void this.forwardQueued()
+    if (this.take?.canReceive) this.peek?.reset()                  // what waits in Onsen is looked at again (WALL_FORWARD takes it on)
+  }
+  /** CODEX_RUNNER_WALL_FORWARD: one Call or alert, sent to this member while walled, goes to the forward member as a Call; the original's
+   *  result says so and its Item is completed. Not sent (no answer, a refusal): the row goes back to waiting */
+  private async forwardRow(row: InboxItem): Promise<void> {
+    if (!(await this.takeRows([row])).has(row.id)) return
+    const given = this.items.takeGiven(row.id) ?? row
+    const text = String((given.payload ?? {}).text ?? '')
+    if (await this.forwardOne(given.id, given.from, given.kind, given.call_id ?? null, given.created_at ?? this.iso(), text)) return
+    this.items.report(given.id, 'not_taken', { note: 'codex-runner: the forward during the usage limit did not go; waiting again' })
+  }
+  /** send it on and settle the original; false: not sent */
+  private async forwardOne(itemId: string, from: string, kind: string, callId: string | null, at: string, text: string): Promise<boolean> {
+    const to = this.cfg.wallForward!, until = this.state.walled_until ?? ''
+    const body = [`〔轉給你：原收件人 ${this.cfg.agent}，它的 Codex 用量到上限（到 ${until}），這段期間不領件〕`,
+      `原寄件人 ${from}（${kind === 'alert' ? '警報' : '呼叫'}${callId ? ` Call ${callId}` : ''}，${at.slice(0, 16).replace('T', ' ')}Z）`, '', text].join('\n')
+    let r: Answer = null
+    try { r = await this.onsen.req('POST', '/send', { to, kind: 'peer_call', dedupe: `wall-forward:${itemId}`, payload: { text: cut(body, SEND_TEXT_MAX) } }) } catch (e) { this.stats.last_error = String(e) }
+    if (r?.status !== 200) { this.log('warn', `item ${itemId}: forward to ${to}: ${r ? `HTTP ${r.status}` : 'no answer'}; left waiting`); return false }
+    const seq = r.json?.results?.[0]?.seq ?? r.json?.results?.[0]?.call_id ?? ''
+    await this.settleUnrun(itemId, callId, `（codex-runner）${this.cfg.agent} 的 Codex 用量到上限（到 ${until}），這一件轉給 ${to}${seq ? `（#${seq}）` : ''}處理。`,
+      `codex-runner: forwarded to ${to} during the usage limit`)
+    ;(this.state.wall_forwarded ??= []).push({ at: this.iso(), from, kind, call_id: callId, line: cut(text.split('\n').find(l => l.trim()) ?? '', 120), to, until })
+    this.log('info', `item ${itemId}: ${kind}${callId ? ` Call ${callId}` : ''} from ${from} forwarded to ${to} (usage limit)`)
+    this.save()
+    return true
+  }
+  /** CODEX_RUNNER_WALL_FORWARD, when the limit is hit: the Calls and alerts already taken and waiting to start go on too (the member's own wakes,
+   *  schedules and mail stay) */
+  private async forwardQueued(): Promise<void> {
+    for (const x of this.state.jobs.filter(y => y.state === 'queued' && y.item_id && y.call_id && !y.wake && !y.mail && (this.turnKind(y) === 'call' || y.kind === 'alert'))) {
+      if (!(await this.forwardOne(x.item_id!, x.caller ?? '?', x.kind === 'alert' ? 'alert' : 'call', x.call_id ?? null, x.received_at, x.own_text ?? x.text))) continue
+      x.state = 'skipped'; x.why = `用量上限期間轉給 ${this.cfg.wallForward}`; this.changed(x)
+    }
   }
   /** before walled_until nothing starts and nothing new is taken */
   walled(): boolean {
@@ -1954,6 +2002,13 @@ export class CodexRunner {
     j.state = 'starting'
     if (j.source === 'person') this.mergeQueued(j)
     if (this.cfg.mergeCalls && this.turnKind(j)) await this.mergeTurn(j)   // one run reads everything queued for its session
+    if (this.state.wall_forwarded?.length && !this.walled()) {        // WALL_FORWARD: the first run after the limit lifts reads what went elsewhere
+      const w = this.state.wall_forwarded
+      j.own_text ??= j.text
+      j.text = [`〔你的 Codex 用量到上限那段時間（到 ${w[0]!.until}），runner 把 ${w.length} 件轉給 ${w[0]!.to} 處理〕`,
+        ...w.map(f => `- ${f.at.slice(0, 16).replace('T', ' ')}Z ${f.from} 的${f.kind === 'alert' ? '警報' : '呼叫'}${f.call_id ? ` Call ${f.call_id}` : ''}：${f.line}`), '', j.text].join('\n')
+      j.wall_list = true
+    }
     else if (j.wake) this.mergeWakes(j)
     // WO-212: the Item is in the session now (its Call reads running); the messages merged into this run with it
     for (const x of [j, ...(j.merged ?? []).map(id => this.state.jobs.find(y => y.id === id))]) if (x?.item_id) this.items.report(x.item_id, 'in_session', { session_id: 'main' })
@@ -2386,6 +2441,7 @@ export class CodexRunner {
     const ok = !j.timed_out && !j.why && !noLast && (!agy || agy.completed) && (adopted ? ev.completed && !!last : code === 0)
     if (ok) {
       if (this.state.walled_until) { this.log('info', `${j.id}: completed: the usage limit has lifted`); this.state.walled_until = this.state.walled_since = this.state.walled_note = null }
+      if (j.wall_list) this.state.wall_forwarded = []
       j.outcome = 'completed'
       j.result_text = last || '（Codex 沒有留下最後一則訊息）'
       const made = madeBy(j.dir!, j.before ?? {}, j.dev ? 'repo' : undefined)

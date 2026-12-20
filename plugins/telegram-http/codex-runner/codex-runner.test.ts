@@ -2343,6 +2343,39 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     expect(checkObservation(Object.fromEntries(Object.entries(ob).filter(([k]) => k !== 'connector' && k !== 'held_item_ids')) as any)).toEqual([])
   }, 30_000)
 
+  test('CODEX_RUNNER_WALL_FORWARD: while walled, a Call and an alert sent here go to the forward member (original recipient, sender, Call named), the originals settled; the first run after reads the list', async () => {
+    const H = 'codex#t-0a0b0c0d'
+    const { onsen, cfg, codexLog } = take({ max: 2, homeThread: H, priority: true, mergeCalls: true, wallForward: 'nestor' })
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_WALL_FORWARD: 'nestor' }).wallForward).toBe('nestor')
+    onsen.mode = 'take'
+    onsen.call('861', 'nestor', 8610); onsen.call('862', 'sandwich-duke', 8620); onsen.call('863', 'alert-dispatcher', null)
+    const c1 = onsen.addItem('call', { text: '撞額度那一件\nLIMIT', msg_id: 8610 }, { from: 'nestor', call_id: '861' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => !!r.state.walled_until, 10_000, 'the wall')
+    const c2 = onsen.addItem('call', { text: '公爵的急事', msg_id: 8620 }, { from: 'sandwich-duke', call_id: '862' })
+    const a1 = onsen.addItem('alert', { text: alert(601, 'gm', 'n', 'c') }, { from: 'alert-dispatcher', call_id: '863' })
+    await until(() => settled(onsen, c2)() && settled(onsen, a1)(), 10_000, 'both forwarded and settled')
+    const fw = onsen.sends.filter(x => x.to === 'nestor')
+    expect(fw).toHaveLength(3)                                                  // the held Call too (its own job was waiting for the limit)
+    const t = fw.map(x => String(x.payload.text)).join('\n----\n')
+    expect(t).toContain('原收件人 codex'); expect(t).toContain('原寄件人 sandwich-duke（呼叫 Call 862'); expect(t).toContain('公爵的急事')
+    expect(t).toContain('alert 601'); expect(t).toContain('原寄件人 nestor（呼叫 Call 861')
+    expect(onsen.resultPuts.find(p => p.call === '862')!.body.result.body.text).toContain('轉給 nestor')
+    expect(settled(onsen, c1)()).toBe(true)
+    expect(r.state.wall_forwarded).toHaveLength(3)
+    // the limit lifts: the next Call runs, starting with the list; the list is cleared after it completes
+    r.state.walled_until = new Date(Date.now() - 1000).toISOString()
+    onsen.call('864', 'nestor', 8640)
+    const c3 = onsen.addItem('call', { text: '額度回來了', msg_id: 8640 }, { from: 'nestor', call_id: '864' })
+    await until(() => settled(onsen, c3)(), 15_000, 'the next Call done')
+    const last = codexLog().filter((x: any) => x.ev === 'start').at(-1)
+    expect(last.text).toContain('runner 把 3 件轉給 nestor 處理')
+    expect(last.text).toContain('sandwich-duke 的呼叫 Call 862')
+    expect(r.state.wall_forwarded).toEqual([])
+    expect(r.state.walled_until).toBeNull()
+  }, 40_000)
+
   test('alerts already queued when the switch came on: one monitor\'s older ones are merged, never run; unset keeps first in, first out', async () => {
     const H = 'codex#t-0a0b0c0d'
     const { onsen, cfg, codexLog } = take({ max: 1, homeThread: H })
