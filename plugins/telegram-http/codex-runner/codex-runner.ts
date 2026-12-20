@@ -1702,6 +1702,7 @@ export class CodexRunner {
       const batch = rows.slice(0, 100)
       for (const r of batch) this.alertsWaiting.delete(r.id)
       const given = await this.takeRows(batch)
+      for (const r of batch) if (!given.has(r.id)) this.alertsWaiting.set(r.id, r)   // not taken now (a report waiting): taken later
       const prior = this.alertNewest.get(key)
       const lead = batch.find(r => given.has(r.id) && (!prior || seq(r) > prior.seq))
       const into = lead ? { seq: seq(lead), call_id: lead.call_id ?? null } : prior
@@ -1830,12 +1831,81 @@ export class CodexRunner {
     for (const x of more) { x.state = 'skipped'; x.why = `併入 ${j.id}`; x.merged_into = j.id; x.started_at = this.iso(); this.changed(x) }
     this.log('info', `${j.id}: ${more.length} queued Call(s) of this session join this run: ${more.map(x => `${x.id} (${x.caller}${x.call_id ? ` Call ${x.call_id}` : ''})`).join(', ')}`)
   }
+  /** CODEX_RUNNER_MERGE_CALLS=1: what a job is in a run that reads everything queued for its session; null: it runs on its own (a person's
+   *  message, a mail, a #dev item) */
+  private turnKind(x: Job): 'call' | 'wake' | 'schedule' | 'alert' | null {
+    if (x.wake) return 'wake'
+    if (x.source !== 'call' || x.mail || devAsk(x.text)) return null
+    return x.kind === 'scheduled' ? 'schedule' : x.kind === 'alert' ? 'alert' : 'call'
+  }
+  /** CODEX_RUNNER_MERGE_CALLS=1 with PRIORITY: the alerts and schedule fires waiting in Onsen for this run's session are taken now (one
+   *  monitor's or one schedule's newest; the older ones completed with the runner note) so this run reads them too (12-20 22:0xZ: 43 fires
+   *  and 82 alerts waited five hours behind Calls and wakes) */
+  private async pullLow(j: Job): Promise<void> {
+    if (!this.cfg.priority || !this.alertsWaiting.size || !this.take?.canReceive) return
+    const keyOf = (r: InboxItem): string | null => {
+      const th = threadOf({ payload: r.payload, refs: Object.fromEntries((r.refs ?? []).map(x => [x.kind, x.value])) }) ?? this.cfg.homeThread ?? null
+      return th ? `t:${th}` : null
+    }
+    const batch = [...this.alertsWaiting.values()].filter(r => keyOf(r) === j.key).sort((a, b) => Number(b.id) - Number(a.id)).slice(0, 100)
+    if (!batch.length) return
+    // nothing is taken while a report waits (the run that just ended reports its Item first): wait for that, a few seconds at most
+    for (let k = 0; k < 30 && this.items.blocked() && !this.stopped; k++) await new Promise(res => setTimeout(res, 100))
+    for (const r of batch) this.alertsWaiting.delete(r.id)
+    const given = await this.takeRows(batch)
+    for (const r of batch) if (!given.has(r.id)) this.alertsWaiting.set(r.id, r)   // not taken now: still waiting, taken later
+    const groups = new Map<string, InboxItem[]>()
+    for (const r of batch) if (given.has(r.id)) { const k = lowKey(r); const g = groups.get(k); if (g) g.push(r); else groups.set(k, [r]) }
+    let merged = 0
+    for (const [k, rs] of groups) {
+      const prior = this.alertNewest.get(k)
+      const lead = rs.find(r => !prior || Number(r.id) > prior.seq)          // rs is newest first
+      const into = lead ? { seq: Number(lead.id), call_id: lead.call_id ?? null } : prior
+      if (lead && !k.startsWith('item:')) this.alertNewest.set(k, into!)
+      for (const r of rs) {
+        const g = this.items.takeGiven(r.id) ?? r
+        if (r === lead) { await this.takeWork(g); continue }
+        merged++
+        await this.mergeAlert(g.id, g.call_id ?? null, into?.call_id ?? null, k.startsWith('schedule:'))
+      }
+    }
+    this.log('info', `${j.id}: ${given.size} waiting alert(s)/schedule fire(s) of this session taken into this run (${groups.size} monitor(s)/schedule(s), ${merged} older merged)`)
+  }
+  /** CODEX_RUNNER_MERGE_CALLS=1: this run reads everything queued for its session (a Claude agent reads every input of its turn at once):
+   *  Calls, the member's own wakes, schedule fires, alerts, in that order, each its own section. Its last message is each Call's and each
+   *  fire's result (and each caller's reply); alerts and wakes are answered to no one */
+  private async mergeTurn(j: Job): Promise<void> {
+    await this.pullLow(j)
+    if (this.cfg.priority) this.collapseQueuedAlerts()
+    const more = this.state.jobs.filter(x => x !== j && x.key === j.key && x.state === 'queued' && this.turnKind(x))
+    if (!more.length) return
+    const kinds = ['call', 'wake', 'schedule', 'alert'] as const
+    const all = [j, ...more]
+    const sorted = kinds.flatMap(k => all.filter(x => this.turnKind(x) === k))
+    const strip = (t: string) => t.endsWith(WAKE_FOOTER) ? t.slice(0, -WAKE_FOOTER.length).trimEnd() : t
+    const section = (x: Job): string => {
+      const k = this.turnKind(x)
+      if (k === 'wake') return strip(x.text)
+      const label = k === 'schedule' ? `排程${x.schedule ? ` ${x.schedule}` : ''}` : k === 'alert' ? '警報' : (x.caller ?? '?')
+      return `── ${label}（${x.call_id ? `Call ${x.call_id}，` : ''}${x.received_at.slice(11, 16)}Z）──\n${x.text}`
+    }
+    const has = (k: string) => sorted.some(x => this.turnKind(x) === k)
+    const callers = [...new Set(sorted.filter(x => this.turnKind(x) === 'call').map(x => x.caller))]
+    const foot = has('call') || has('schedule')
+      ? `這一跑的最後一段話，會當成上面每一${has('call') ? '通呼叫' : ''}${has('call') && has('schedule') ? '和每一' : ''}${has('schedule') ? '次排程' : ''}的結果${callers.length ? `，也回給 ${callers.join('、')}` : ''}，所以要逐一回應。`
+        + `${has('alert') ? '警報不用回，照它指的地方處理。' : ''}${has('wake') ? '背景工作的通知沒有人在等回覆。' : ''}`
+      : `${has('alert') ? '警報不用回，照它指的地方處理。' : ''}${WAKE_FOOTER}`
+    j.text = [`〔這一跑一起處理 ${sorted.length} 件：呼叫、背景工作、排程、警報照這個順序〕`, ...sorted.map(section), foot].join('\n\n')
+    j.merged = [...(j.merged ?? []), ...more.map(x => x.id)]
+    for (const x of more) { x.state = 'skipped'; x.why = `併入 ${j.id}`; x.merged_into = j.id; x.started_at = this.iso(); this.changed(x) }
+    this.log('info', `${j.id}: ${more.length} queued job(s) of this session join this run: ${more.map(x => `${x.id} (${this.turnKind(x)}${x.call_id ? ` Call ${x.call_id}` : ''})`).join(', ')}`)
+  }
   /** accept → folder and attachments → running → codex */
   private async begin(j: Job): Promise<void> {
     j.state = 'starting'
     if (j.source === 'person') this.mergeQueued(j)
-    if (j.wake) this.mergeWakes(j)
-    if (this.cfg.mergeCalls && this.mergeable(j)) this.mergeCalls(j)
+    if (this.cfg.mergeCalls && this.turnKind(j)) await this.mergeTurn(j)   // one run reads everything queued for its session
+    else if (j.wake) this.mergeWakes(j)
     // WO-212: the Item is in the session now (its Call reads running); the messages merged into this run with it
     for (const x of [j, ...(j.merged ?? []).map(id => this.state.jobs.find(y => y.id === id))]) if (x?.item_id) this.items.report(x.item_id, 'in_session', { session_id: 'main' })
     this.openSpan(j)
@@ -2322,7 +2392,7 @@ export class CodexRunner {
       }
       // the files
       const ids: string[] = []
-      const noUploads = (j.source === 'person' && this.textOnly(j.conversation_id)) || !!j.mail || !!j.wake   // WO-240: a mail's reply carries no files; a wake answers no one
+      const noUploads = (j.source === 'person' && this.textOnly(j.conversation_id)) || !!j.mail || (!!j.wake && !j.merged?.length)   // WO-240: a mail's reply carries no files; a wake alone answers no one
       for (const rel of noUploads ? [] : (j.files ?? [])) {
         if (!j.uploads[rel]) {
           const name = rel === `last-${j.n}.txt` ? `${this.cfg.engine}-answer-${j.n}.md` : basename(rel)

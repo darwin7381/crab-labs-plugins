@@ -2291,6 +2291,32 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     expect(existsSync(join(dir, 'done', 'cancel-1-nestor.json'))).toBe(true)
   }, 40_000)
 
+  test('MERGE_CALLS with PRIORITY: the next run also reads the alerts and schedule fires waiting for its session (one monitor\'s newest, each schedule), after the Calls; each fire gets the result; nothing waits behind', async () => {
+    const H = 'codex#t-0a0b0c0d'
+    const { onsen, cfg, codexLog } = take({ max: 2, homeThread: H, priority: true, mergeCalls: true })
+    onsen.mode = 'take'
+    for (const c of ['841', '842', '843', '844', '845', '846']) onsen.call(c, ['841', '846'].includes(c) ? 'nestor' : c.startsWith('84') && Number(c) <= 843 ? 'alert-dispatcher' : 'scheduler', null)
+    const c1 = onsen.addItem('call', { text: 'SLEEP:2 在跑', msg_id: 8410 }, { from: 'nestor', call_id: '841' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => starts(codexLog).length === 1, 10_000, 'the first running')
+    const a1 = onsen.addItem('alert', { text: alert(501, 'gm', 'n1', 'c1') }, { from: 'alert-dispatcher', call_id: '842' })
+    const a2 = onsen.addItem('alert', { text: alert(502, 'gm', 'n1', 'c2') }, { from: 'alert-dispatcher', call_id: '843' })
+    const s1 = onsen.addItem('schedule', { text: '排程 900 的事', run_id: 'r9' }, { from: 'scheduler', call_id: '844', refs: [{ kind: 'schedule', value: '900' }] })
+    const s2 = onsen.addItem('schedule', { text: '排程 901 的事', run_id: 'r10' }, { from: 'scheduler', call_id: '845', refs: [{ kind: 'schedule', value: '901' }] })
+    const c2 = onsen.addItem('call', { text: '新的令', msg_id: 8460 }, { from: 'nestor', call_id: '846' })
+    await until(() => [c1, a1, a2, s1, s2, c2].every(id => settled(onsen, id)()), 25_000, 'all settled')
+    const ran = starts(codexLog).map((x: any) => String(x.text ?? ''))
+    expect(ran).toHaveLength(2)                                                  // everything waiting went into the second run
+    const t = ran[1]
+    for (const w of ['新的令', '排程 900 的事', '排程 901 的事', 'alert 502']) expect(t).toContain(w)
+    expect(t).not.toContain('alert 501')                                        // the monitor's older alert merged, not read
+    expect(t.indexOf('新的令')).toBeLessThan(t.indexOf('排程 900'))              // Calls first
+    expect(t.indexOf('排程 901')).toBeLessThan(t.indexOf('alert 502'))           // schedules before alerts
+    expect(onsen.resultPuts.find(p => p.call === '842')!.body.result.body.text).toContain('Call 843')
+    for (const c of ['844', '845', '846']) expect(onsen.resultPuts.find(p => p.call === c)).toBeTruthy()
+  }, 40_000)
+
   test('alerts already queued when the switch came on: one monitor\'s older ones are merged, never run; unset keeps first in, first out', async () => {
     const H = 'codex#t-0a0b0c0d'
     const { onsen, cfg, codexLog } = take({ max: 1, homeThread: H })
