@@ -489,6 +489,8 @@ export type Job = {
    *  whose outcome was not known (no answer, 5xx, a restart), so the next attempt first asks Onsen whether it is there */
   mail?: { id: string; from?: string; title?: string; ticket?: string | null; reply_id?: string; reply_refused?: string; declined?: boolean
     reply_tries?: number }
+  /** CODEX_RUNNER_PRIORITY=1: the schedule a scheduled run belongs to (refs.schedule): its older fires still queued are merged into the newest */
+  schedule?: string
   /** CODEX_RUNNER_WAKE=1: this run is the member woken by its own registration (codex-wake): which one, and done or overdue */
   wake?: { id: string; label: string; what: 'done' | 'overdue' }
   updated_at?: string; first_started_at?: string
@@ -615,8 +617,15 @@ export function alertKey(text: unknown): string | null {
   const m = /【警報\s*([^】]*)】\s*alert\s+\d+\s*[：:]\s*(.+?)\s+\/\s+(.+?)\s+\/\s/.exec(String(text ?? ''))
   return m ? `${m[1]!.trim()}|${m[2]!.trim()}|${m[3]!.trim()}` : null
 }
-const ALERT_MERGED = (into: string | null | undefined): string =>
-  `（codex-runner）這一則沒有單獨跑：同一監控較新的警報${into ? `（Call ${into}）` : ''}會處理，這一則併進那一則。`
+const ALERT_MERGED = (into: string | null | undefined, schedule = false): string => schedule
+  ? `（codex-runner）這一輪沒有單獨跑：同一個排程較新的一輪${into ? `（Call ${into}）` : ''}會跑，這一輪併進那一輪。`
+  : `（codex-runner）這一則沒有單獨跑：同一監控較新的警報${into ? `（Call ${into}）` : ''}會處理，這一則併進那一則。`
+/** CODEX_RUNNER_PRIORITY=1: what an alert or a schedule's fire is merged by: the monitor (alertKey), or the schedule (refs.schedule); else its own */
+export function lowKey(r: { id: string; kind: string; payload?: Record<string, any>; refs?: Array<{ kind: string; value: string }> | null }): string {
+  if (r.kind === 'alert') return alertKey(r.payload?.text) ?? `item:${r.id}`
+  const s = (r.refs ?? []).find(x => x.kind === 'schedule')?.value
+  return s != null && String(s).trim() ? `schedule:${String(s).trim()}` : `item:${r.id}`
+}
 const ago = (fromIso: string, now: number): string => {
   const s = Math.max(0, Math.round((now - Date.parse(fromIso)) / 1000))
   return s < 120 ? `${s} 秒` : s < 7200 ? `${Math.round(s / 60)} 分` : `${(s / 3600).toFixed(1)} 小時`
@@ -1213,6 +1222,7 @@ export class CodexRunner {
     const { thread, home, t } = this.sessionThread(it as any)
     const j: Job = { id: `j${++this.state.seq}`, source: 'call', key: `t:${t}`, thread: t, thread_given: !!thread, text: String(p.text ?? ''), attachments: atts,
       state: callId || followUp ? 'queued' : 'lookup', received_at: this.iso(), call_id: callId, number: n, caller: it.sender, kind: it.kind ?? 'peer_call',
+      ...(it.refs?.schedule != null && String(it.refs.schedule).trim() ? { schedule: String(it.refs.schedule).trim() } : {}),
       no_reply: (it as any).no_reply === true || p.no_reply === true, hop: Number.isInteger(p.hop) && p.hop > 0 ? p.hop : 0 }
     if (!callId && !followUp) j.lookup_at = this.iso(this.now() + this.cfg.lookupDelayMs)
     if (this.cfg.reportConversation && (it.sender === 'scheduler' || it.refs?.schedule != null)) j.report_to = this.cfg.reportConversation
@@ -1574,7 +1584,7 @@ export class CodexRunner {
         this.log('warn', `item ${row.id} #${row.number}: kind ${row.kind} is not known here: left waiting`)
         return
     }
-    if (row.kind === 'alert' && this.cfg.priority) {               // PRIORITY: an alert waits until nothing else waits to start
+    if ((row.kind === 'alert' || row.kind === 'schedule') && this.cfg.priority) {   // PRIORITY: an alert or a schedule's fire waits its turn (takeAlerts)
       this.alertsWaiting.set(row.id, row)
       this.soonAlerts()
       return
@@ -1620,12 +1630,12 @@ export class CodexRunner {
    *  Calls' result a runner note naming the Call they were merged into. Monitors in the order their oldest alert came */
   private async takeAlerts(): Promise<void> {
     if (this.stopped || this.alertTaking || !this.alertsWaiting.size || !this.take?.canReceive) return
-    if (this.openSlots() <= this.reserved() || this.state.jobs.some(j => j.kind === 'alert' && j.state === 'queued')) return
+    if (this.openSlots() <= this.reserved() || this.state.jobs.some(j => (j.kind === 'alert' || j.kind === 'scheduled') && j.state === 'queued')) return
     this.alertTaking = true
     try {
       const groups = new Map<string, InboxItem[]>()
       for (const r of this.alertsWaiting.values()) {
-        const k = alertKey(r.payload?.text) ?? `item:${r.id}`
+        const k = lowKey(r)
         const g = groups.get(k)
         if (g) g.push(r); else groups.set(k, [r])
       }
@@ -1646,10 +1656,10 @@ export class CodexRunner {
         const g = this.items.takeGiven(r.id) ?? r
         if (r === lead) { await this.takeWork(g); continue }
         merged++
-        await this.mergeAlert(g.id, g.call_id ?? null, into?.call_id ?? null)
-        this.log('info', `item ${g.id} #${g.number}: alert ${g.call_id ? `Call ${g.call_id} ` : ''}merged into ${into?.call_id ? `Call ${into.call_id}` : 'the newer one'} (${key}): completed, no run`)
+        await this.mergeAlert(g.id, g.call_id ?? null, into?.call_id ?? null, key.startsWith('schedule:'))
+        this.log('info', `item ${g.id} #${g.number}: ${g.kind} ${g.call_id ? `Call ${g.call_id} ` : ''}merged into ${into?.call_id ? `Call ${into.call_id}` : 'the newer one'} (${key}): completed, no run`)
       }
-      if (given.size) this.log('info', `priority: alerts of ${key}: ${given.size} taken, ${lead ? `Call ${lead.call_id ?? lead.id} runs` : 'none runs (older than the one taken before)'}, ${merged} merged`)
+      if (given.size) this.log('info', `priority: ${key.startsWith('schedule:') ? 'fires' : 'alerts'} of ${key}: ${given.size} taken, ${lead ? `Call ${lead.call_id ?? lead.id} runs` : 'none runs (older than the one taken before)'}, ${merged} merged`)
     } catch (e) {
       this.log('warn', `priority: taking alerts: ${e instanceof Error ? e.message : e}`)
     } finally {
@@ -1659,10 +1669,10 @@ export class CodexRunner {
     this.soonAlerts(1_000)
   }
   /** an alert that will not run: its Call's result says why (result only, the take way), then its Item completed. Never failed */
-  private async mergeAlert(itemId: string, callId: string | null, into: string | null): Promise<void> {
+  private async mergeAlert(itemId: string, callId: string | null, into: string | null, schedule = false): Promise<void> {
     if (callId) for (let k = 0; k < 3; k++) {
       let r: Answer = null
-      try { r = await this.onsen.req('PUT', `/v1/calls/${encodeURIComponent(callId)}/state`, { result: { body: { format: 'markdown', text: ALERT_MERGED(into) } } }) } catch (e) { this.stats.last_error = String(e) }
+      try { r = await this.onsen.req('PUT', `/v1/calls/${encodeURIComponent(callId)}/state`, { result: { body: { format: 'markdown', text: ALERT_MERGED(into, schedule) } } }) } catch (e) { this.stats.last_error = String(e) }
       if (r && r.status < 500) {
         if (r.status !== 200) this.log('warn', `alert Call ${callId}: its merged note not taken (HTTP ${r.status}); completed anyway`)
         break
@@ -1670,14 +1680,14 @@ export class CodexRunner {
       await new Promise(res => setTimeout(res, Math.min(this.cfg.retryMs, 2_000)))
     }
     this.stats.ignored++
-    this.items.report(itemId, 'completed', { note: 'codex-runner: merged into a newer alert of the same monitor (CODEX_RUNNER_PRIORITY)' })
+    this.items.report(itemId, 'completed', { note: `codex-runner: merged into a newer ${schedule ? 'fire of the same schedule' : 'alert of the same monitor'} (CODEX_RUNNER_PRIORITY)` })
   }
   /** CODEX_RUNNER_PRIORITY=1: alert jobs already taken and still queued (taken before the switch, or in one take): one monitor's older ones
    *  are merged into its newest, never run */
   private collapseQueuedAlerts(): void {
     const byKey = new Map<string, Job[]>()
-    for (const j of this.state.jobs) if (j.kind === 'alert' && j.state === 'queued') {
-      const k = alertKey(j.text)
+    for (const j of this.state.jobs) if ((j.kind === 'alert' || j.kind === 'scheduled') && j.state === 'queued') {
+      const k = j.kind === 'alert' ? alertKey(j.text) : j.schedule ? `schedule:${j.schedule}` : null
       if (!k) continue
       const g = byKey.get(k)
       if (g) g.push(j); else byKey.set(k, [j])
@@ -1688,11 +1698,11 @@ export class CodexRunner {
       if (!this.alertNewest.has(k) && Number.isFinite(n)) this.alertNewest.set(k, { seq: n, call_id: lead.call_id ?? null })
       for (const j of js.slice(0, -1)) {
         j.state = 'skipped'
-        j.why = ALERT_MERGED(lead.call_id)
-        this.log('info', `${j.id}: alert Call ${j.call_id ?? '?'} merged into ${lead.id} (Call ${lead.call_id ?? '?'}, ${k}): no run`)
+        j.why = ALERT_MERGED(lead.call_id, k.startsWith('schedule:'))
+        this.log('info', `${j.id}: ${j.kind} Call ${j.call_id ?? '?'} merged into ${lead.id} (Call ${lead.call_id ?? '?'}, ${k}): no run`)
         this.changed(j)
         void (async () => {
-          if (j.item_id) await this.mergeAlert(j.item_id, j.call_id ?? null, lead.call_id ?? null)
+          if (j.item_id) await this.mergeAlert(j.item_id, j.call_id ?? null, lead.call_id ?? null, k.startsWith('schedule:'))
           this.changed(j)
         })()
       }

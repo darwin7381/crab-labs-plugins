@@ -2218,6 +2218,28 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     expect(r.state.jobs.map(j => j.item_id)).toEqual([c1, a3, b1])
   }, 40_000)
 
+  test('schedule fires wait with alerts behind a Call; two fires of one schedule: only the newer runs, the older completed with a runner note; another schedule after', async () => {
+    const H = 'codex#t-0a0b0c0d'
+    const { onsen, cfg, codexLog } = take({ max: 2, homeThread: H, priority: true })
+    onsen.mode = 'take'
+    for (const c of ['601', '602', '603']) onsen.call(c, 'scheduler', null)
+    onsen.call('610', 'nestor', 6100)
+    const s1 = onsen.addItem('schedule', { text: 'SLEEP:0.3 排程 695 第一輪', run_id: 'r1' }, { from: 'scheduler', call_id: '601', refs: [{ kind: 'schedule', value: '695' }, { kind: 'run', value: 'r1' }] })
+    const s2 = onsen.addItem('schedule', { text: 'SLEEP:0.3 排程 695 第二輪', run_id: 'r2' }, { from: 'scheduler', call_id: '602', refs: [{ kind: 'schedule', value: '695' }, { kind: 'run', value: 'r2' }] })
+    const s3 = onsen.addItem('schedule', { text: 'SLEEP:0.3 排程 702', run_id: 'r3' }, { from: 'scheduler', call_id: '603', refs: [{ kind: 'schedule', value: '702' }, { kind: 'run', value: 'r3' }] })
+    const c1 = onsen.addItem('call', { text: 'SLEEP:0.3 Nestor 的呼叫', msg_id: 6100 }, { from: 'nestor', call_id: '610' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => [s1, s2, s3, c1].every(id => settled(onsen, id)()), 25_000, 'all settled')
+    const ran = starts(codexLog).map((x: any) => String(x.text ?? ''))
+    expect(ran).toHaveLength(3)
+    expect(ran[0]).toContain('Nestor 的呼叫')
+    expect(ran[1]).toContain('排程 695 第二輪')
+    expect(ran[2]).toContain('排程 702')
+    expect(onsen.reportsOf(s1)).toEqual(['completed'])
+    expect(onsen.resultPuts.find(p => p.call === '601')!.body.result.body.text).toContain('同一個排程較新的一輪（Call 602）')
+  }, 40_000)
+
   test('alerts already queued when the switch came on: one monitor\'s older ones are merged, never run; unset keeps first in, first out', async () => {
     const H = 'codex#t-0a0b0c0d'
     const { onsen, cfg, codexLog } = take({ max: 1, homeThread: H })
