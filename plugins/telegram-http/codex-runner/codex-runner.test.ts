@@ -18,7 +18,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { CodexRunner, MAIL_PROTOCOL, cleanConfig, codexHomeReady, configFromEnv, declinesReply, lastUsed, madeBy, mailPrompt, procsUnder, readEvents, reposUnder, safeName, setupCodexHome, snapshot, socketsUnder, tmuxLabel, tmuxShim, unsavedWork, type Cfg } from './codex-runner.ts'
+import { CodexRunner, MAIL_PROTOCOL, alertKey, cleanConfig, codexHomeReady, configFromEnv, declinesReply, lastUsed, madeBy, mailPrompt, procsUnder, readEvents, reposUnder, safeName, setupCodexHome, snapshot, socketsUnder, tmuxLabel, tmuxShim, unsavedWork, type Cfg } from './codex-runner.ts'
 import { checkObservation } from '../test-fixtures/status-v1-check.ts'
 
 const FAKE = join(import.meta.dir, 'fake-codex.ts')
@@ -2122,6 +2122,72 @@ describe('WO-212: take (Items)', () => {
     expect(r.state.jobs[0]).toMatchObject({ state: 'skipped', item_id: id })
     expect(starts(codexLog)).toHaveLength(0)
   }, 20_000)
+})
+
+describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s Calls waited ~70 min behind one alert a minute)', () => {
+  const take = (over: Partial<Cfg> = {}) => setup({ take: true, takeRecheckMs: 150, ...over })
+  const settled = (o: FakeOnsen, id: string) => () => ['completed', 'cancelled'].includes(o.items.get(id)?.state)
+  const starts = (log: () => any[]) => log().filter(x => x.ev === 'start')
+  const alert = (id: number, source: string, node: string, chart: string) =>
+    `【警報 warning】alert ${id}：${source} / ${node} / ${chart} = 1\nC-151 Gate mover ALERT 2026-12-20T15:21:0${id % 10}Z SLEEP:0.5\n接收人：astra-master`
+
+  test('the setting and the monitor key: 1 is on, unset and 0 off, anything else off (named); severity, source and node, not the id, chart or times', () => {
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_PRIORITY: '1' }).priority).toBe(true)
+    expect(configFromEnv({ HOME: '/x' }).priority).toBe(false)
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_PRIORITY: '0' })).toMatchObject({ priority: false, priorityBad: null })
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_PRIORITY: 'yes' })).toMatchObject({ priority: false, priorityBad: 'yes' })
+    expect(alertKey(alert(23466, 'astra-master-gate-mover', 'gen-base-use1-1', 'gate_mover_1311068_0_407240')))
+      .toBe(alertKey(alert(23469, 'astra-master-gate-mover', 'gen-base-use1-1', 'gate_mover_1311068_0_409541')))
+    expect(alertKey(alert(1, 'a', 'n1', 'c'))).not.toBe(alertKey(alert(1, 'a', 'n2', 'c')))
+    expect(alertKey('提醒\n【警報 critical】alert 7：src / node / chart = 9')).toBe('critical|src|node')
+    expect(alertKey('沒有警報那一行')).toBeNull()
+  })
+
+  test('a Call that came after three alerts of one monitor runs first; then only the newest of them runs, the older two are completed with a runner note and no run; another monitor\'s alert after it', async () => {
+    const H = 'codex#t-0a0b0c0d'
+    const { onsen, cfg, codexLog } = take({ max: 2, homeThread: H, priority: true })
+    onsen.mode = 'take'
+    for (const c of ['801', '802', '803', '804']) onsen.call(c, 'alert-dispatcher', null)
+    onsen.call('810', 'nestor', 8100)
+    const a1 = onsen.addItem('alert', { text: alert(101, 'astra-gm', 'gen-1', 'c_1') }, { from: 'alert-dispatcher', call_id: '801' })
+    const a2 = onsen.addItem('alert', { text: alert(102, 'astra-gm', 'gen-1', 'c_2') }, { from: 'alert-dispatcher', call_id: '802' })
+    const a3 = onsen.addItem('alert', { text: alert(103, 'astra-gm', 'gen-1', 'c_3') }, { from: 'alert-dispatcher', call_id: '803' })
+    const c1 = onsen.addItem('call', { text: 'SLEEP:0.5 真錢線的故障，先看這個', msg_id: 8100 }, { from: 'nestor', call_id: '810' })
+    const b1 = onsen.addItem('alert', { text: alert(201, 'other-mon', 'gen-2', 'x') }, { from: 'alert-dispatcher', call_id: '804' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => [a1, a2, a3, c1, b1].every(id => settled(onsen, id)()), 25_000, 'all settled')
+    const ran = starts(codexLog).map((x: any) => String(x.text ?? x.prompt ?? ''))
+    expect(ran).toHaveLength(3)
+    expect(ran[0]).toContain('真錢線')                                           // the Call first
+    expect(ran[1]).toContain('alert 103')                                        // the newest of the monitor, not 101 or 102
+    expect(ran[2]).toContain('alert 201')
+    expect(ran.join('\n')).not.toContain('alert 101')
+    expect(ran.join('\n')).not.toContain('alert 102')
+    for (const [id, call] of [[a1, '801'], [a2, '802']] as const) {
+      expect(onsen.reportsOf(id)).toEqual(['completed'])                         // never failed, never in a session
+      const put = onsen.resultPuts.find(p => p.call === call)!
+      expect(put.body.result.body.text).toContain('Call 803')
+      expect(put.body.result.outcome).toBeUndefined()
+    }
+    expect(r.state.jobs.map(j => j.item_id)).toEqual([c1, a3, b1])
+  }, 40_000)
+
+  test('alerts already queued when the switch came on: one monitor\'s older ones are merged, never run; unset keeps first in, first out', async () => {
+    const H = 'codex#t-0a0b0c0d'
+    const { onsen, cfg, codexLog } = take({ max: 1, homeThread: H })
+    onsen.mode = 'take'
+    for (const c of ['901', '902']) onsen.call(c, 'alert-dispatcher', null)
+    onsen.call('910', 'nestor', 9100)
+    const a1 = onsen.addItem('alert', { text: alert(301, 'gm', 'n', 'c1') }, { from: 'alert-dispatcher', call_id: '901' })
+    const c1 = onsen.addItem('call', { text: 'SLEEP:0.3 呼叫', msg_id: 9100 }, { from: 'nestor', call_id: '910' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => settled(onsen, a1)() && settled(onsen, c1)(), 15_000, 'both')
+    const ran = starts(codexLog).map((x: any) => String(x.text ?? x.prompt ?? ''))
+    expect(ran[0]).toContain('alert 301')                                        // off: first in, first out, as before
+    expect(ran[1]).toContain('呼叫')
+  }, 30_000)
 })
 
 describe('WO-240: a mail on take (CODEX_RUNNER_MAIL=1; Joey TG mnemosyne:302: the runner never writes a reply on the model\'s behalf)', () => {
