@@ -160,6 +160,10 @@ export type Cfg = {
    *  at a clock minute it guessed. Unset or 0: off */
   wake?: boolean
   wakeBad?: string | null
+  /** CODEX_RUNNER_MERGE_CALLS=1 (12-20 20:2xZ, Nestor mesh 55218: his Calls waited in Onsen behind one 30-minute run each): a Call is taken the
+   *  moment it comes (no slot limit), and the Calls of one session still queued when its next run starts run in that run together (a Claude
+   *  agent reads every message of its turn at once); its last message is each one's result and reply. Unset or 0: one run per Call */
+  mergeCalls?: boolean
   /** how often the registrations are looked at (CODEX_RUNNER_WAKE_POLL_S, default 3 s) */
   wakePollMs?: number
   log?:(level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
@@ -235,6 +239,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     mailBad: /^(0|1)?$/.test((env.CODEX_RUNNER_MAIL ?? '').trim()) ? null : env.CODEX_RUNNER_MAIL!.trim().slice(0, 60),
     priority: (env.CODEX_RUNNER_PRIORITY ?? '').trim() === '1',
     wake: (env.CODEX_RUNNER_WAKE ?? '').trim() === '1',
+    mergeCalls: (env.CODEX_RUNNER_MERGE_CALLS ?? '').trim() === '1',
     wakeBad: /^(0|1)?$/.test((env.CODEX_RUNNER_WAKE ?? '').trim()) ? null : env.CODEX_RUNNER_WAKE!.trim().slice(0, 60),
     wakePollMs: Math.max(1, Math.min(60, Number(env.CODEX_RUNNER_WAKE_POLL_S) || 3)) * 1000,
     priorityBad: /^(0|1)?$/.test((env.CODEX_RUNNER_PRIORITY ?? '').trim()) ? null : env.CODEX_RUNNER_PRIORITY!.trim().slice(0, 60),
@@ -986,6 +991,7 @@ export class CodexRunner {
     else if (this.cfg.mailBad) this.log('warn', `CODEX_RUNNER_MAIL=${JSON.stringify(this.cfg.mailBad)} is not 1: ignored, a mail is left waiting`)
     if (this.cfg.priority) this.log('info', `priority: a person's message, a Call and a mail run before alerts and schedules (${this.reserved()} slot kept for them); queued alerts of one monitor are merged into the newest (CODEX_RUNNER_PRIORITY=1)`)
     else if (this.cfg.priorityBad) this.log('warn', `CODEX_RUNNER_PRIORITY=${JSON.stringify(this.cfg.priorityBad)} is not 1: ignored, first in, first out`)
+    if (this.cfg.mergeCalls) this.log('info', `merge calls: a Call is taken the moment it comes; a session's queued Calls run together in its next run, its last message each one's result and reply (CODEX_RUNNER_MERGE_CALLS=1)`)
     if (this.cfg.wake) this.log('info', `wake: codex-wake on every run's PATH; a registered background job wakes its session when it ends, and once at its timeout (CODEX_RUNNER_WAKE=1, looked at every ${(this.cfg.wakePollMs ?? 3000) / 1000} s)`)
     else if (this.cfg.wakeBad) this.log('warn', `CODEX_RUNNER_WAKE=${JSON.stringify(this.cfg.wakeBad)} is not 1: ignored, no codex-wake`)
     const notReady = codexHomeReady(this.cfg)
@@ -1608,7 +1614,8 @@ export class CodexRunner {
     if (row.kind === 'message' || row.kind === 'control') {
       if (row.edit_of_item_id) return this.settleRow(row, 'completed', `person_edit of message ${p.message_id ?? '?'} (item ${row.edit_of_item_id})`)
       if (p.form_id != null && p.say !== true) return this.settleRow(row, 'completed', `form ${p.form_id}: a form answer, not a message`)
-    } else if ((this.cfg.priority && row.kind !== 'schedule' && row.kind !== 'alert' ? this.highSlots() : this.openSlots()) <= (row.kind === 'schedule' ? this.reserved() : 0)) return   // stays waiting (queued in Onsen) until a job ends (after() looks again)
+    } else if (!(this.cfg.mergeCalls && row.kind === 'call')
+      && (this.cfg.priority && row.kind !== 'schedule' && row.kind !== 'alert' ? this.highSlots() : this.openSlots()) <= (row.kind === 'schedule' ? this.reserved() : 0)) return   // stays waiting (queued in Onsen) until a job ends (after() looks again)
     if (!(await this.takeRows([row])).has(row.id)) return
     await this.takeWork(this.items.takeGiven(row.id) ?? row)
   }
@@ -1770,11 +1777,28 @@ export class CodexRunner {
     for (const x of more) { x.state = 'skipped'; x.why = `併進 ${j.id}（同一段 session 的叫醒一起跑）`; this.changed(x) }
     this.log('info', `${j.id}: ${more.length} more wake(s) of this session join this run: ${more.map(x => x.id).join(', ')}`)
   }
+  /** CODEX_RUNNER_MERGE_CALLS=1: a Call that can share a run: an agent's Call or follow-up (not a #dev item, a mail, a wake, an alert or a schedule) */
+  private mergeable(x: Job): boolean {
+    return x.source === 'call' && !x.wake && !x.mail && x.kind !== 'alert' && x.kind !== 'scheduled' && !devAsk(x.text)
+  }
+  /** CODEX_RUNNER_MERGE_CALLS=1: the Calls of this session still queued join this run, in the order they came, each its own section; each is
+   *  answered with this run's last message (report: its result, its reply, its Item) */
+  private mergeCalls(j: Job): void {
+    const more = this.state.jobs.filter(x => x !== j && x.key === j.key && x.state === 'queued' && this.mergeable(x))
+    if (!more.length) return
+    const head = (x: Job) => `── ${x.caller ?? '?'}${x.call_id ? `（Call ${x.call_id}` : '（'}，${x.received_at.slice(11, 16)}Z）──`
+    j.text = [`〔這一跑一起處理 ${more.length + 1} 件，照到的順序〕`, ...[j, ...more].map(x => `${head(x)}\n${x.text}`),
+      `這一跑的最後一段話，會當成上面每一件的結果和回覆，送給每一位找你的人（${[...new Set([j, ...more].map(x => x.caller))].join('、')}），所以要逐一回應每一件。`].join('\n\n')
+    j.merged = [...(j.merged ?? []), ...more.map(x => x.id)]
+    for (const x of more) { x.state = 'skipped'; x.why = `併入 ${j.id}`; x.merged_into = j.id; x.started_at = this.iso(); this.changed(x) }
+    this.log('info', `${j.id}: ${more.length} queued Call(s) of this session join this run: ${more.map(x => `${x.id} (${x.caller}${x.call_id ? ` Call ${x.call_id}` : ''})`).join(', ')}`)
+  }
   /** accept → folder and attachments → running → codex */
   private async begin(j: Job): Promise<void> {
     j.state = 'starting'
     if (j.source === 'person') this.mergeQueued(j)
     if (j.wake) this.mergeWakes(j)
+    if (this.cfg.mergeCalls && this.mergeable(j)) this.mergeCalls(j)
     // WO-212: the Item is in the session now (its Call reads running); the messages merged into this run with it
     for (const x of [j, ...(j.merged ?? []).map(id => this.state.jobs.find(y => y.id === id))]) if (x?.item_id) this.items.report(x.item_id, 'in_session', { session_id: 'main' })
     this.openSpan(j)
@@ -2277,43 +2301,16 @@ export class CodexRunner {
       if (retry) return
       const fileLines = (j.files ?? []).filter(r => j.uploads![r] && j.uploads![r] !== '-')
       if (j.source === 'call') {
-        if (!j.steps.state && j.call_id) {
-          const st = j.outcome === 'completed' ? 'completed' : 'failed'
-          const body = this.resultBody(j, RESULT_MAX)
-          let r = await this.put(j, st, { body: { format: 'markdown', text: body }, ...(ids.length ? { attachment_file_ids: ids } : {}) })
-          if (r === 'invalid' && ids.length) {                // its files refused (swept after a long outage): the words still land
-            r = await this.put(j, st, { body: { format: 'markdown', text: cut(`${this.resultBody(j, RESULT_MAX - 120)}\n\n（${ids.length} 個檔案沒能附上；在 Mac mini 的 ${j.dir}）`, RESULT_MAX) } })
-          }
-          if (r === 'invalid') {                              // still refused: a short body, so the Call ends; the full answer goes in the reply
-            r = await this.put(j, st, { body: { format: 'markdown', text: this.resultBody(j, 1500) } })
-          }
-          if (r === 'retry') return void (retry = true)
-          if (r === 'gone') { j.steps.reply = true; this.log('warn', `${j.id}: the Call took no ${st} (over, or not ours): no reply sent`) }
-          else if (r === 'invalid') this.log('warn', `${j.id}: the Call refused its ${st} three times (see the lines above); the answer still goes back as a reply`)
-          j.steps.state = true; this.save()
-        }
-        if (!j.steps.reply) {
-          // always: the incoming no_reply says the caller owes Codex no answer, not that Codex's answer to this work is kept back (Chiron 08:49Z)
-          if (j.kind === 'peer_call' && this.replyNumber(j) != null) {
-            const r = await this.reply(j, ids, fileLines)
-            if (r === 'retry') return void (retry = true)
-          }
-          j.steps.reply = true; this.save()
-        }
-        if (j.answer_to && j.conversation_id && !j.steps.answer) {     // WO-237: the Call answered one made for a person: the reaction goes to them too
-          const r = await this.answerNew(j, ids)
-          if (r === 'retry') return void (retry = true)
-          j.steps.answer = true; this.save()
-        }
-        if (j.report_to && !j.steps.report) {                        // a schedule's run: its answer also goes to the person it reports to
-          const r = await this.reportInto(j, ids)
-          if (r === 'retry') return void (retry = true)
-          j.steps.report = true; this.save()
-        }
-        if (j.mail && !j.steps.mail) {                               // WO-240: the reply the run wrote (or none), then the mail checked off
-          const r = await this.finishMail(j)
-          if (r === 'retry') return void (retry = true)
-          j.steps.mail = true; this.save()
+        if (await this.callSteps(j, ids, fileLines)) return void (retry = true)
+        for (const id of j.merged ?? []) {                          // MERGE_CALLS: each Call this run answered
+          const x = this.state.jobs.find(y => y.id === id)
+          if (!x || x.state === 'done' || x.state === 'failed') continue
+          Object.assign(x, { outcome: j.outcome, result_text: j.result_text, files: j.files, skipped_files: j.skipped_files, uploads: j.uploads, dir: j.dir, n: j.n, ended_at: j.ended_at })
+          x.steps ??= {}
+          if (await this.callSteps(x, ids, fileLines)) return void (retry = true)
+          x.state = j.outcome === 'completed' ? 'done' : 'failed'
+          this.itemDone(x)
+          this.changed(x)
         }
       } else {
         if (!j.steps.facts_before) { if (!(await this.facts(j, ['delivered', 'in_session', 'seen']))) return void (retry = true); j.steps.facts_before = true }
@@ -2341,6 +2338,50 @@ export class CodexRunner {
       this.reporting.delete(j.id)
       if (retry) { this.stats.reports_retried++; this.save(); this.later(this.cfg.retryMs, () => void this.report(j)) }
     }
+  }
+  /** the end of one Call's work (its own run, or a run it was merged into): its result, its reply, the person it answers for, the person a
+   *  schedule reports to, its mail; each step once (j.steps). true: something did not land yet (asked again later) */
+  private async callSteps(j: Job, ids: string[], fileLines: string[]): Promise<boolean> {
+    j.steps ??= {}
+    if (!j.steps.state && j.call_id) {
+      const st = j.outcome === 'completed' ? 'completed' : 'failed'
+      const body = this.resultBody(j, RESULT_MAX)
+      let r = await this.put(j, st, { body: { format: 'markdown', text: body }, ...(ids.length ? { attachment_file_ids: ids } : {}) })
+      if (r === 'invalid' && ids.length) {                // its files refused (swept after a long outage): the words still land
+        r = await this.put(j, st, { body: { format: 'markdown', text: cut(`${this.resultBody(j, RESULT_MAX - 120)}\n\n（${ids.length} 個檔案沒能附上；在 Mac mini 的 ${j.dir}）`, RESULT_MAX) } })
+      }
+      if (r === 'invalid') {                              // still refused: a short body, so the Call ends; the full answer goes in the reply
+        r = await this.put(j, st, { body: { format: 'markdown', text: this.resultBody(j, 1500) } })
+      }
+      if (r === 'retry') return true
+      if (r === 'gone') { j.steps.reply = true; this.log('warn', `${j.id}: the Call took no ${st} (over, or not ours): no reply sent`) }
+      else if (r === 'invalid') this.log('warn', `${j.id}: the Call refused its ${st} three times (see the lines above); the answer still goes back as a reply`)
+      j.steps.state = true; this.save()
+    }
+    if (!j.steps.reply) {
+      // always: the incoming no_reply says the caller owes Codex no answer, not that Codex's answer to this work is kept back (Chiron 08:49Z)
+      if (j.kind === 'peer_call' && this.replyNumber(j) != null) {
+        const r = await this.reply(j, ids, fileLines)
+        if (r === 'retry') return true
+      }
+      j.steps.reply = true; this.save()
+    }
+    if (j.answer_to && j.conversation_id && !j.steps.answer) {     // WO-237: the Call answered one made for a person: the reaction goes to them too
+      const r = await this.answerNew(j, ids)
+      if (r === 'retry') return true
+      j.steps.answer = true; this.save()
+    }
+    if (j.report_to && !j.steps.report) {                        // a schedule's run: its answer also goes to the person it reports to
+      const r = await this.reportInto(j, ids)
+      if (r === 'retry') return true
+      j.steps.report = true; this.save()
+    }
+    if (j.mail && !j.steps.mail) {                               // WO-240: the reply the run wrote (or none), then the mail checked off
+      const r = await this.finishMail(j)
+      if (r === 'retry') return true
+      j.steps.mail = true; this.save()
+    }
+    return false
   }
   /** the job left the busy set: the turn ends when nothing else is busy; the next ones start */
   private after(j: Job): void {

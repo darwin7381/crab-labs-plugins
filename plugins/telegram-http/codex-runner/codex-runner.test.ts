@@ -2240,6 +2240,30 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     expect(onsen.resultPuts.find(p => p.call === '601')!.body.result.body.text).toContain('同一個排程較新的一輪（Call 602）')
   }, 40_000)
 
+  test('CODEX_RUNNER_MERGE_CALLS=1: Calls that come in while the session runs are taken at once (no slot limit) and run together in its next run; each gets that run\'s answer as its result and reply, its Item completed', async () => {
+    const H = 'codex#t-0a0b0c0d'
+    const { onsen, cfg, codexLog } = take({ max: 1, homeThread: H, priority: true, mergeCalls: true })
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_MERGE_CALLS: '1' }).mergeCalls).toBe(true)
+    onsen.mode = 'take'
+    onsen.call('821', 'nestor', 8210); onsen.call('822', 'nestor', 8220); onsen.call('823', 'sandwich-duke', 8230)
+    const c1 = onsen.addItem('call', { text: 'SLEEP:2 第一件', msg_id: 8210 }, { from: 'nestor', call_id: '821' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => starts(codexLog).length === 1, 10_000, 'the first Call running')
+    const c2 = onsen.addItem('call', { text: '放行令 55199', msg_id: 8220 }, { from: 'nestor', call_id: '822' })
+    const c3 = onsen.addItem('call', { text: '公爵的問題', msg_id: 8230 }, { from: 'sandwich-duke', call_id: '823' })
+    await until(() => onsen.items.get(c2)?.state === 'claimed' && onsen.items.get(c3)?.state === 'claimed', 3_000, 'both taken while the first runs (max 1)')
+    await until(() => [c1, c2, c3].every(id => settled(onsen, id)()), 20_000, 'all three settled')
+    const ran = starts(codexLog).map((x: any) => String(x.text ?? ''))
+    expect(ran).toHaveLength(2)                                                 // two runs, not three
+    for (const w of ['〔這一跑一起處理 2 件', 'Call 822', '放行令 55199', 'Call 823', '公爵的問題', 'nestor、sandwich-duke']) expect(ran[1]).toContain(w)
+    const body = (call: string) => onsen.resultPuts.find(p => p.call === call)?.body.result.body.text
+    expect(body('822')).toBeTruthy()
+    expect(body('823')).toBe(body('822'))                                       // the same answer, each its own result
+    expect(onsen.sends.map(x => x.to).sort()).toEqual(['nestor', 'nestor', 'sandwich-duke'])
+    for (const id of [c2, c3]) expect(onsen.reportsOf(id)).toEqual(['in_session', 'completed'])
+  }, 40_000)
+
   test('alerts already queued when the switch came on: one monitor\'s older ones are merged, never run; unset keeps first in, first out', async () => {
     const H = 'codex#t-0a0b0c0d'
     const { onsen, cfg, codexLog } = take({ max: 1, homeThread: H })
