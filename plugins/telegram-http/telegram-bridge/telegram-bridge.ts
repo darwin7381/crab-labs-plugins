@@ -222,6 +222,7 @@ export class Bridge {
         continue
       }
       if (have) {
+        have.daemon = w.daemon
         if (have.tokenMtime !== tok.mtime) {
           const was = have.botId
           have.setToken(tok)
@@ -238,6 +239,7 @@ export class Bridge {
       const a = new Agent(m, w.stateDir, w.source, tok, { bridgeDir: this.cfg.stateDir, tgOptions: { ...this.cfg.tg, fetch: this.deps.fetch, log: this.logf }, log: (l, msg) => this.log(l, msg), now: this.deps.now,
         pinCheckMs: this.cfg.pinCheckMs, pinMinEditMs: this.cfg.pinMinEditMs })
       a.accepted = this.state.data.accepted.includes(m)
+      a.daemon = w.daemon
       a.displayName = this.known?.get(m) ?? null
       this.agents.set(m, a)
       this.endpointsDirty = true

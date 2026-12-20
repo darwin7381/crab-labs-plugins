@@ -8,6 +8,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFi
 import { join } from 'node:path'
 import { PendingTracker, SEEN_EMOJI, SeenReactor, SinceTracker, StatusPin, formatStatusLine, pendingLine, statusLine, tpe } from '../onsen-visible.ts'
 import { countdownStatus, isCountdownJob } from '../lanes-countdown.ts'
+import type { Found } from './agents.ts'
 import { readAccess, type Access } from './tg-access.ts'
 import { Tg, type TgOptions } from './tg.ts'
 
@@ -20,6 +21,7 @@ export class Agent {
   botId: string
   username = ''
   displayName: string | null = null
+  daemon: Found['daemon'] = null
   /** Onsen's endpoint list: 'ok' it took this member from us; 'conflict' another bridge carries it (`holder`); 'error' see lastError */
   state: EndpointState = 'error'
   holder: string | null = null

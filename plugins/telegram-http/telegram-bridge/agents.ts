@@ -113,7 +113,8 @@ export function unitEnv(text: string, home: string, into: Record<string, string>
   return into
 }
 
-export type Found = { member: string; stateDir: string; source: string; roamerPort?: number }
+/** A state-dir mapping alone says nothing about the runner's engine or its commands. */
+export type Found = { member: string; stateDir: string; source: string; daemon: 'claude' | 'roamer' | null; roamerPort?: number }
 
 /** the Telegram daemons installed on this machine: member → its state dir (see the header); `dupes`: members two units claim (not carried) */
 export function discover(home: string, platform: string) {
@@ -150,7 +151,8 @@ export function discover(home: string, platform: string) {
     const had = found.get(member)
     if (had && realDir(had.stateDir) !== realDir(sd)) { dupes.add(member); continue }
     if (had?.roamerPort !== undefined && !roamer) continue
-    found.set(member, { member, stateDir: sd, source: u.source, ...(roamer ? { roamerPort: Number(u.env.TELEGRAM_HTTP_PORT) || 0 } : {}) })
+    found.set(member, { member, stateDir: sd, source: u.source, daemon: roamer ? 'roamer' : 'claude',
+      ...(roamer ? { roamerPort: Number(u.env.TELEGRAM_HTTP_PORT) || 0 } : {}) })
   }
   for (const d of dupes) found.delete(d)
   for (const [m, f] of found) {
@@ -165,9 +167,11 @@ export function carried(s: Settings, d: ReturnType<typeof discover>): Map<string
   const out = new Map<string, Found>()
   const want = (m: string) => s.list === '*' || s.list.has(m)
   for (const [m, dir] of s.dirs) if (want(m)) {
-    const owner = d.roamerDirs.get(realDir(dir))
-    if (owner !== undefined && (owner !== m || !d.found.has(m))) continue
-    out.set(m, { ...d.found.get(m), member: m, stateDir: dir, source: 'ONSEN_BRIDGE_STATE_DIRS' })
+    const path = realDir(dir), owner = d.roamerDirs.get(path), local = d.found.get(m)
+    if (owner !== undefined && (owner !== m || !local)) continue
+    // Keep the roamer ownership check even on an override. Its commands only apply to the daemon's own access.json.
+    const daemon = local && realDir(local.stateDir) === path ? local.daemon : null
+    out.set(m, { ...local, member: m, stateDir: dir, source: 'ONSEN_BRIDGE_STATE_DIRS', daemon })
   }
   for (const [m, f] of d.found) if (want(m) && !out.has(m)) out.set(m, f)
   return [...out.keys()].sort().reduce((acc, k) => acc.set(k, out.get(k)!), new Map<string, Found>())

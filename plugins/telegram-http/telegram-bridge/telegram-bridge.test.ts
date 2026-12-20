@@ -116,8 +116,11 @@ describe('which agents', () => {
     const c = carried(s, d)
     expect([...c.keys()]).toEqual(['alpha', 'codex'])                 // beta mapped but not listed: not carried
     expect(c.get('codex')!.source).toBe('ONSEN_BRIDGE_STATE_DIRS')
+    expect(c.get('codex')!.daemon).toBeNull()
+    expect(c.get('alpha')!.daemon).toBe('claude')
+    expect(carried({ ...s, dirs: new Map([['alpha', sd('alpha')]]) }, d).get('alpha')!.daemon).toBe('claude')
     expect([...carried({ ...s, list: '*' }, d).keys()]).toEqual(['alpha', 'beta', 'codex', 'roamer-x'])
-    expect(carried({ ...s, list: '*' }, d).get('beta')!.stateDir).toBe('/elsewhere')   // the map wins over discovery
+    expect(carried({ ...s, list: '*' }, d).get('beta')).toMatchObject({ stateDir: '/elsewhere', daemon: null })
   })
   test('systemd units and drop-ins; two units for one member: neither', () => {
     const h = join(root, 'linuxhome'), u = join(h, '.config', 'systemd', 'user')
