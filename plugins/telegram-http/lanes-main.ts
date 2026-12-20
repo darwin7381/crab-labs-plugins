@@ -15,14 +15,14 @@
  *     and the turn goes on under the same prompt_id. So a Stop leaves the gen idle with `stopped_prompt`,
  *     and any later hook event of that prompt in that gen re-opens the turn: M2 back to in_turn, the items done at that Stop back to bound
  *     (reason turn_continued). They end at the turn's next Stop like any bound item. An idle main is offered one item (it opens the turn); a busy main is never pushed to: its hook
- *     pulls queued items at the next tool boundary (PostToolUse) or at Stop, and they are bound to that prompt at that moment.
+ *     pulls queued items at the next verified main tool boundary (PostToolUse) or at Stop, and they are bound to that prompt at that moment.
  *     WO-177 一: WHETHER the main can take an item now is the status record's (canTake: its member state is idle); M2 says only HOW (offer to an idle gen,
  *     pull into a turn) and keeps the turn's edges. Held items stay queued and are offered the moment the record turns idle.
  * One writer: the tg daemon. Information (the digest) is never offered alone: it rides the next offer or pull.
  */
 import { COUNTDOWN_MAX_MINUTES, countdownEnabled, type Countdown } from './lanes-countdown.ts'
 import { alertKinds, callKinds, canWait, deadlineWindowStart, idleDelay, personOrHalt, renderGroups, sameMatter, waitForStop, waitLimit, wakeCounts, type Handoff, type WakeCounts } from './lanes-attention.ts'
-import { turnAppend, turnMark } from './lanes-turn-transcript.ts'
+import { checkMainTool, turnAppend, turnMark } from './lanes-turn-transcript.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
 import type { Selection } from './lanes-queries.ts'
 import type { Journal, Row } from './lanes-state.ts'
@@ -171,6 +171,7 @@ export type MainEnv = {
 
 export type MainEvent = {
   event: string; session_id?: string; prompt_id?: string; pid?: number; transcript_path?: string; source?: string
+  tool_use_id?: string; has_agent_id?: boolean; has_agent_type?: boolean
   /** Delivery ids outside the text of a task notification, when the prompt contains one. */
   channel_dids?: string[]
   stop_hook_active?: boolean; task_list_id?: string
@@ -1183,7 +1184,19 @@ export function createMain(E: MainEnv) {
     }
     return received
   }
-  async function pull(g: Row, prompt: string, mb: DeliveryInfo | null = null, only?: Set<string>, closing = false): Promise<Row[]> {
+  function logPull(b: MainEvent, check: string, blocked: boolean): void {
+    const id = typeof b.tool_use_id === 'string' && b.tool_use_id.slice(0, 12).replace(/[^a-zA-Z0-9_-]/g, '?') || '-'
+    E.log(blocked ? 'warn' : 'info', `lanes: pull ${blocked ? 'BLOCKED ' : ''}event=${b.event} tool_use_id=${id} agent_id=${!!b.has_agent_id} agent_type=${!!b.has_agent_type} check=${check}`)
+  }
+  async function pull(g: Row, prompt: string, b: MainEvent, only?: Set<string>): Promise<Row[]> {
+    const closing = b.event === 'Stop'
+    if (!only && !pullable(g, closing)) return []
+    const check = b.event === 'PostToolUse' ? checkMainTool(g.transcript_path, g.session_id, prompt, b.tool_use_id) : 'not_required'
+    const blocked = check !== 'main' && check !== 'not_required'
+    logPull(b, check, blocked)
+    if (blocked) return []
+    const mp = only ? null : deliveryInfo()
+    const mb = mp ? await mp : null
     const wall = wallDelivery(g)
     if (currentGen() !== g || g.prompt_id !== prompt || g.state !== 'in_turn') return []
     let got = items(r => (!only || only.has(r.id)) && queuedForPull(r, g, closing) && wallAllows(r, wall))     // WO-201: a failed turn's item waits for its retry time
@@ -1745,8 +1758,11 @@ export function createMain(E: MainEnv) {
     // before the daemon answered, or the daemon restarted under it) was never the main again until its TUI restarted: every later event was "not the
     // main" and its hand-overs piled up unread. With no live gen, any hook event of the registered session (main-expected) adopts it, as its
     // SessionStart would have; the event is then handled as usual. A different session id, or a live gen of another process, is not adopted.
+    // An unmarked child can supply its own transcript on both tool hooks, even during adoption.
+    // Never let the call being checked choose the file that proves it belongs to the main.
+    const transcript = ev === 'PreToolUse' || ev === 'PostToolUse' ? undefined : b.transcript_path
     if (!g && pid && E.expectedSession().includes(String(b.session_id ?? ''))) {
-      const r = sessionStart({ ...b, source: 'adopt' }, pid)
+      const r = sessionStart({ ...b, transcript_path: transcript, source: 'adopt' }, pid)
       if (r.accepted !== false) { E.log('info', `lanes: main adopted on ${ev} (no SessionStart reached this daemon) session=${b.session_id} pid=${pid}`); g = currentGen() }
     }
     if (!g || !pid || Number(g.pid) !== pid) return {}                       // not the main: nothing of it is tracked
@@ -1774,12 +1790,15 @@ export function createMain(E: MainEnv) {
         if (g.wall_since) tellJoey('剛才疑似卡死的主線有回應了，目前仍受模型使用限制，還不能繼續。', 'main-stuck-wall')
       } else tellJoey('主線又有動靜了（hook 事件恢復），疑似卡死解除。', 'main-unstuck')
     }
-    if (b.sub) return {}                                                    // in an open turn: a sign of life (and the all-clear), nothing else
+    if (b.sub) {
+      if (ev === 'PostToolUse' && pullable(g)) logPull(b, 'subagent', true)
+      return {}
+    }
     if (b.prompt_id) { if (seenPrompts.size > 2000) seenPrompts.clear(); seenPrompts.add(String(b.prompt_id)) }   // 1.59.38: this daemon watched this turn run
     const cursor = cursors.get(g) ?? startCursor(g, g.interrupted_uuid)
-    if (b.transcript_path && b.transcript_path !== g.transcript_path) {
-      cursor.turn_mark = turnMark(b.transcript_path)
-      setMain(g, g.state as MainPhase, { transcript_path: b.transcript_path, turn_mark: cursor.turn_mark })
+    if (transcript && transcript !== g.transcript_path) {
+      cursor.turn_mark = turnMark(transcript)
+      setMain(g, g.state as MainPhase, { transcript_path: transcript, turn_mark: cursor.turn_mark })
     }
     const p = String(b.prompt_id ?? '')
     if (p && ev !== 'SessionEnd' && g.interrupted_prompt === p) reopen(g, p, ev, turnMark(g.transcript_path))
@@ -1815,7 +1834,7 @@ export function createMain(E: MainEnv) {
           const riders = g.interrupted_prompt && ids.size ? new Set(unsettled(g, g.interrupted_prompt).map(r => r.id)) : null
           beginTurn(g, p, ids, b.source)
           if (toClaim.length !== late.length) await pump('resume-ready')
-          if (riders?.size) got = await pull(g, p, null, riders)
+          if (riders?.size) got = await pull(g, p, b, riders)
         }
         // lanes-golive (Chiron line8-delivery-20261122: on --resume a SessionStart hook's context reached the conversation in 25 of 334 resumes; startup, clear
         // and compact do get it): the main-only rules go with the session's first prompt (a typed one, or a delivered item's) when its SessionStart could
@@ -1852,8 +1871,7 @@ export function createMain(E: MainEnv) {
         { const list = calls.get(p) ?? calls.set(p, []).get(p)!; list.push({ name: n, input: b.tool_input ?? {}, result: String(b.tool_response ?? ''), error: !!b.tool_error }); if (list.length > 40) list.shift() }
         setTurn(J().get('main', g.id)!, 'in_turn', { tool_open: null }); openTools.delete(g.id)
         try { E.toolDone?.(n, b.tool_input ?? {}, String(b.tool_response ?? ''), !!b.tool_error, b.tool_exit_code) } catch (e) { E.log('error', `lanes: toolDone ${n}: ${e}`) }
-        const mp = pullable(g) ? deliveryInfo() : null                                       // WO-181: only when something is pulled now
-        const got = await pull(J().get('main', g.id)!, p, mp ? await mp : null)
+        const got = await pull(J().get('main', g.id)!, p, b)
         const hint = n === 'Bash' ? E.crawlHint?.(b.tool_input?.command) : ''
         const additionalContext = [got.length ? renderPulled(got) : '', hint].filter(Boolean).join('\n')
         return withRestartNote(additionalContext ? { additionalContext } : {}, b)
@@ -1872,8 +1890,7 @@ export function createMain(E: MainEnv) {
         const session = b.session_id || g.session_id
         if (b.phase !== 'final') {
           if (p) {
-            const mp = pullable(g, true) ? deliveryInfo() : null
-            const got = await pull(J().get('main', g.id)!, p, mp ? await mp : null, undefined, true)
+            const got = await pull(J().get('main', g.id)!, p, b)
             if (currentGen() !== g || g.state !== 'in_turn' || g.prompt_id !== p) return {}
             if (got.length) {
               return { block: '這一輪先不要結束。' + renderPulled(got) }
