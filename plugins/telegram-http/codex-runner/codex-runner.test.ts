@@ -930,8 +930,52 @@ describe('Codex\'s own home (Chiron 08:49Z note 2)', () => {
     expect(existsSync(join(cfg.codexHome!, 'sessions', '2026', '11', '26', 'rollout-2026-11-26T08-00-00-sess-zzz.jsonl'))).toBe(false)
     expect(codexHomeReady(cfg)).toBeNull()
     const again = setupCodexHome(cfg)                                          // a second run keeps everything
-    expect(again.filter(l => l.startsWith('kept'))).toHaveLength(3)
+    expect(again.filter(l => l.startsWith('kept'))).toHaveLength(5)             // config, auth.json, auth.lock, .codex-root, AGENTS.md (WO-243)
     expect(configFromEnv({ HOME: d, CODEX_RUNNER_CODEX_HOME: 'inherit' })).toMatchObject({ codexHome: null, childHome: null })
+  })
+
+  test('WO-243 --setup: the member root is Codex\'s project root, its AGENTS.md the fleet\'s rules; an old config gets only what is missing; --force keeps the member\'s tables; nothing with off', () => {
+    const d = mkdtempSync(join(tmpdir(), 'codex-runner-world-'))
+    tmps.push(d)
+    const personal = join(d, 'personal'), rules = join(d, '.claude', 'CLAUDE.md')
+    mkdirSync(personal, { recursive: true }); mkdirSync(join(d, '.claude'), { recursive: true })
+    writeFileSync(join(personal, 'auth.json'), '{}', { mode: 0o600 }); writeFileSync(rules, '# 艦隊規則\n')
+    const cfg: Cfg = { ...configFromEnv({ HOME: d, CODEX_RUNNER_AUTH_FROM: personal, CODEX_RUNNER_ROOT: join(d, 'astra') }) }
+    expect(cfg.fleetRules).toBe(rules)
+    setupCodexHome(cfg)
+    const root = join(d, 'astra')
+    expect(existsSync(join(root, '.codex-root'))).toBe(true)
+    expect(readlinkSync(join(root, 'AGENTS.md'))).toBe(rules)
+    const conf = () => readFileSync(join(cfg.codexHome!, 'config.toml'), 'utf8')
+    for (const yes of ['project_root_markers = [".codex-root"]', 'project_doc_max_bytes = 131072', `[projects."${root}"]`, 'trust_level = "trusted"']) expect(conf()).toContain(yes)
+    expect(conf().indexOf('project_root_markers')).toBeLessThan(conf().indexOf('[features]'))   // top level, before any table
+    // an older home: its config has none of it; --setup adds only that and keeps every other line
+    const old = ['model = "gpt-6.3-astra"', '', '[features]', 'plugins = false', '', '# 這位要網路', '[sandbox_workspace_write]', 'network_access = true', ''].join('\n')
+    writeFileSync(join(cfg.codexHome!, 'config.toml'), old)
+    const out = setupCodexHome(cfg)
+    expect(out.join('\n')).toContain('added to')
+    for (const l of old.split('\n').filter(Boolean)) expect(conf()).toContain(l)
+    expect(conf()).toContain('project_root_markers'); expect(conf()).toContain(`[projects."${root}"]`)
+    const once = conf()
+    setupCodexHome(cfg)
+    expect(conf()).toBe(once)                                                   // nothing added twice
+    // --force: the personal setup goes, the member's own tables and the three stay
+    writeFileSync(join(cfg.codexHome!, 'config.toml'), old + '[mcp_servers.x]\ncommand = "y"\n')
+    setupCodexHome(cfg, { force: true })
+    expect(conf()).not.toContain('mcp_servers')
+    for (const yes of ['# 這位要網路', '[sandbox_workspace_write]', 'network_access = true', 'project_root_markers', `[projects."${root}"]`]) expect(conf()).toContain(yes)
+    expect(conf().split(`[projects."${root}"]`)).toHaveLength(2)                // once
+    // a root AGENTS.md that is a file of its own is left alone
+    rmSync(join(root, 'AGENTS.md')); writeFileSync(join(root, 'AGENTS.md'), 'mine')
+    expect(setupCodexHome(cfg).join('\n')).toContain('left ' + join(root, 'AGENTS.md'))
+    expect(readFileSync(join(root, 'AGENTS.md'), 'utf8')).toBe('mine')
+    // off: none of it
+    const d2 = mkdtempSync(join(tmpdir(), 'codex-runner-world-off-'))
+    tmps.push(d2)
+    const cfg2: Cfg = { ...configFromEnv({ HOME: d2, CODEX_RUNNER_AUTH_FROM: personal, CODEX_RUNNER_FLEET_RULES: 'off' }) }
+    setupCodexHome(cfg2)
+    expect(existsSync(join(cfg2.root, '.codex-root'))).toBe(false)
+    expect(readFileSync(join(cfg2.codexHome!, 'config.toml'), 'utf8')).not.toContain('project_root_markers')
   })
 
   test('takes_work is declared at start; a member not there yet is asked again', async () => {

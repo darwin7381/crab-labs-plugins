@@ -134,11 +134,12 @@ The member runs with a Codex home of its own, not the Mac's personal one (Chiron
 - `config.toml` keeps only the personal `model` and `model_reasoning_effort` lines. It has no MCP servers and no plugins, and it turns off apps, hooks, memories, browser and computer use, and the bundled skills. Image generation stays on.
 - The login is the personal home's `auth.json`, through a symlink, and `auth.lock` is linked too. That way there is one login and one refresh token. Codex writes a refreshed token through the link (`resolve_auth_file`) and takes the same lock. A copy would be a second holder of the same refresh token, and when either side refreshed, the other would be logged out.
 - The child's environment has none of the runner's settings (`CODEX_RUNNER_*`, `ONSEN_*`).
+- **The fleet's rules (WO-243, Joey TG mnemosyne:334).** Every Claude member reads the fleet's rules (`~/.claude/CLAUDE.md`) each turn; a Codex member reads them too. The member root (`CODEX_RUNNER_ROOT`) is made Codex's project root: `--setup` writes the marker `<root>/.codex-root`, links `<root>/AGENTS.md` to the rules file (one source: a change is read by the next run), and puts `project_root_markers = [".codex-root"]`, `project_doc_max_bytes = 131072` (the rules are over Codex's default 32 KiB) and `[projects."<root>"] trust_level = "trusted"` in `config.toml`. Codex then reads the root's `AGENTS.md` (the fleet's rules) in every run folder under the root, and its home's `AGENTS.md` (the member's persona) as before. Without `--force`, an existing `config.toml` gets only the lines it is missing. With `--force` it is written again, and the member's own `[sandbox_workspace_write]` and `[projects."…"]` tables (with the comment lines above them) are kept. A root `AGENTS.md` that is a file of its own is left alone. `CODEX_RUNNER_FLEET_RULES` names another rules file; `off` writes none of this. Agy reads `GEMINI.md` instead and is not changed here.
 - If the home is missing, each item fails with a note that names `--setup`. It never falls back to the personal setup. `CODEX_RUNNER_CODEX_HOME=inherit` opts back into the inherited home on purpose.
 - `--setup` makes it once and is safe to run again:
 
   ```sh
-  bun codex-runner.ts --setup          # writes config.toml, links auth.json and auth.lock, copies the runner's session rollouts, says "ready"
+  bun codex-runner.ts --setup          # writes config.toml, links auth.json and auth.lock, the root's .codex-root and AGENTS.md (WO-243), copies the runner's session rollouts
   bun codex-runner.ts --setup --force  # writes config.toml again, replaces a non-link auth.json
   ```
 
@@ -195,6 +196,7 @@ bun codex-runner.ts --profile       # once: display name Codex, role 外部模�
 | `CODEX_RUNNER_CODEX_HOME` | `<root>/.codex-home` | Codex's own home (`CODEX_HOME` for the child); `inherit`: the inherited one |
 | `CODEX_RUNNER_CHILD_HOME` | `<codex home>/home` | the child's `HOME` |
 | `CODEX_RUNNER_AUTH_FROM` | `~/.codex` | `--setup`: the personal home whose `auth.json` is linked and whose sessions are carried over |
+| `CODEX_RUNNER_FLEET_RULES` | `~/.claude/CLAUDE.md` | `--setup`: the fleet's rules, linked as `<root>/AGENTS.md` (WO-243, above); `off`: no link, no marker, no project keys |
 | `CODEX_RUNNER_TMUX` | the first of `/opt/homebrew/bin/tmux`, `/usr/local/bin/tmux`, `/usr/bin/tmux` | the real tmux behind the per-job shim (below); none found: no shim |
 | `CODEX_RUNNER_KEEP_H` | `24` | hours a finished folder stays unused before the sweep removes it (`0`/`off`: never) |
 | `CODEX_RUNNER_SWEEP_S` | `3600` | how often the sweep looks |

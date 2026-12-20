@@ -105,6 +105,9 @@ export type Cfg = {
   codexHome: string | null; childHome: string | null
   /** --setup: the personal Codex home whose login (auth.json) is linked */
   authFrom: string
+  /** WO-243 (Joey TG mnemosyne:334): the fleet's rules every Claude member reads each turn, linked as <root>/AGENTS.md so Codex reads them too
+   *  (CODEX_RUNNER_FLEET_RULES, default ~/.claude/CLAUDE.md; off: none) */
+  fleetRules?: string | null
   /** the runner's own model and reasoning effort (CODEX_RUNNER_MODEL / CODEX_RUNNER_EFFORT), given to every run; null: Codex's own home's
    *  config.toml decides. Never the personal config's (Chiron mesh 13227; Joey TG chiron:2884 「開發任務你多分一些給 codex 的頂級模型」) */
   model: string | null; effort: string | null
@@ -215,6 +218,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     killGraceMs: num(env.CODEX_RUNNER_KILL_GRACE_S, 10) * 1000, waitS: num(env.CODEX_RUNNER_WAIT_S, 25),
     maxFiles: 20, maxFileBytes: 25 * 1024 * 1024, lookupDelayMs: 35_000, retryMs: 15_000, adoptPollMs: 2_000,
     ...(engine === 'agy' ? { codexHome: null, childHome: null } : codexHomes(env, root)), authFrom: env.CODEX_RUNNER_AUTH_FROM || join(home, '.codex'),
+    fleetRules: (env.CODEX_RUNNER_FLEET_RULES ?? '').trim() === 'off' ? null : ((env.CODEX_RUNNER_FLEET_RULES ?? '').trim() || join(home, '.claude', 'CLAUDE.md')),
     devTimeoutMs: num(env.CODEX_RUNNER_DEV_TIMEOUT_S, 3600) * 1000,
     devRepos: devRepos(env.CODEX_RUNNER_DEV_REPOS, home),
     devPg: (env.CODEX_RUNNER_DEV_PG || 'postgresql://postgres@127.0.0.1:55432').trim(),
@@ -252,16 +256,68 @@ function codexHomes(env: NodeJS.ProcessEnv, root: string): { codexHome: string |
 // ------------------------------------------------------------------ Codex's own home (--setup)
 /** the config.toml of Codex's own home: nothing of the Mac's personal setup. Its model: the runner's own (CODEX_RUNNER_MODEL / _EFFORT), else what
  *  this home's config.toml already says (`current`); never the personal config's (Chiron mesh 13227) */
-export function cleanConfig(current: string, own: { model?: string | null; effort?: string | null } = {}): string {
+export function cleanConfig(current: string, own: { model?: string | null; effort?: string | null; root?: string | null } = {}): string {
   const line = (k: string, v: string | null | undefined): string[] => v ? [`${k} = "${v}"`] : []
   const keep = own.model || own.effort
     ? [...line('model', own.model), ...line('model_reasoning_effort', own.effort)]
     : current.split('\n').filter(l => /^\s*(model|model_reasoning_effort)\s*=\s*"[^"\n]*"\s*$/.test(l)).map(l => l.trim())
-  return ['# codex-runner: the Onsen member codex runs with this Codex home, not the Mac\'s personal one (WO-184 part 2, Chiron 08:49Z note 2).',
-    '# No MCP servers, no plugins, no apps, no skills, no hooks, no memories, no browser or computer use, no personal instructions (no AGENTS.md).',
+  const tables = memberTables(current)
+  const base = ['# codex-runner: the Onsen member runs with this Codex home, not the Mac\'s personal one (WO-184 part 2, Chiron 08:49Z note 2).',
+    '# No MCP servers, no plugins, no apps, no skills, no hooks, no memories, no browser or computer use. Its persona is this home\'s AGENTS.md;',
+    '# the fleet\'s rules are <member root>/AGENTS.md (WO-243). --setup --force keeps the member\'s [sandbox_workspace_write] and [projects."…"].',
     ...(keep.length ? ['# the model: the runner\'s own (CODEX_RUNNER_MODEL / CODEX_RUNNER_EFFORT; every run is also given them), never the personal config\'s', ...keep] : []),
+    ...(own.root ? ['', ...WORLD_KEYS] : []),
     '', '[features]', 'image_generation = true', 'plugins = false', 'apps = false', 'hooks = false', 'memories = false', 'browser_use = false',
-    'computer_use = false', 'in_app_browser = false', '', '[skills.bundled]', 'enabled = false', ''].join('\n')
+    'computer_use = false', 'in_app_browser = false', '', '[skills.bundled]', 'enabled = false', '', ...tables].join('\n')
+  return own.root ? worldConfig(base, own.root).text : base
+}
+/** WO-243: the top-level keys that make the member's root a Codex project root (its AGENTS.md, the fleet's rules, is read) */
+const WORLD_KEYS = ['# the fleet\'s rules (WO-243, Joey TG mnemosyne:334): the member root is the project root (marker .codex-root); its AGENTS.md links to',
+  '# the same rules every Claude member reads each turn; the persona stays in this home\'s AGENTS.md',
+  'project_root_markers = [".codex-root"]', 'project_doc_max_bytes = 131072']
+const tomlKey = (k: string): string => `"${k.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+/** the member's own tables kept by --force: [sandbox_workspace_write] and every [projects."…"], with the comment lines right above them */
+export function memberTables(current: string): string[] {
+  const lines = current.split('\n'), out: string[] = []
+  let take = false
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i]!
+    const h = /^\s*\[([^\]]+)\]\s*$/.exec(l)
+    if (h) {
+      take = /^(sandbox_workspace_write|projects\.".*")$/.test(h[1]!.trim())
+      if (take) {
+        let k = i
+        while (k > 0 && /^\s*#/.test(lines[k - 1]!)) k--
+        out.push(...lines.slice(k, i))
+      }
+    }
+    if (take) out.push(l)
+  }
+  while (out.length && !out.at(-1)!.trim()) out.pop()
+  return out.length ? [...out, ''] : []
+}
+/** WO-243: what config.toml needs for the fleet's rules to be read: the two top-level keys (before the first table) and the root trusted.
+ *  Only what is missing is added; nothing else changes */
+export function worldConfig(text: string, root: string): { text: string; added: string[] } {
+  const added: string[] = []
+  let lines = text.split('\n')
+  const firstTable = (): number => { const i = lines.findIndex(l => /^\s*\[/.test(l)); return i < 0 ? lines.length : i }
+  const top = (): string[] => lines.slice(0, firstTable())
+  const want: Array<[string, string]> = [['project_root_markers', 'project_root_markers = [".codex-root"]'], ['project_doc_max_bytes', 'project_doc_max_bytes = 131072']]
+  const missing = want.filter(([k]) => !top().some(l => new RegExp(`^\\s*${k}\\s*=`).test(l)))
+  if (missing.length) {
+    const at = firstTable()
+    const block = missing.length === want.length ? WORLD_KEYS : missing.map(([, v]) => v)
+    lines = [...lines.slice(0, at), ...block, '', ...lines.slice(at)]
+    added.push(...missing.map(([k]) => k))
+  }
+  const header = `[projects.${tomlKey(root)}]`
+  if (!lines.some(l => l.trim() === header)) {
+    while (lines.length && !lines.at(-1)!.trim()) lines.pop()
+    lines.push('', header, 'trust_level = "trusted"', '')
+    added.push(`projects."${root}" trusted`)
+  }
+  return { text: lines.join('\n'), added }
 }
 /** make (or check) Codex's own home: the folders, config.toml, auth.json and auth.lock linked to the personal home's (the login is never read or
  *  printed here), and the rollouts of the sessions the runner already has, so they resume. Returns the lines to print. */
@@ -270,12 +326,33 @@ export function setupCodexHome(cfg: Cfg, o: { force?: boolean } = {}): string[] 
   const out: string[] = []
   for (const d of [cfg.codexHome, cfg.childHome]) mkdirSync(d, { recursive: true, mode: 0o700 })
   const conf = join(cfg.codexHome, 'config.toml')
+  const root = cfg.fleetRules ? cfg.root.replace(/\/+$/, '') : null          // WO-243: the fleet's rules read from the member root
   if (!existsSync(conf) || o.force) {
     let current = ''
     try { current = readFileSync(conf, 'utf8') } catch {}
-    writeFileSync(conf, cleanConfig(current, { model: cfg.model, effort: cfg.effort }), { mode: 0o600 })
+    writeFileSync(conf, cleanConfig(current, { model: cfg.model, effort: cfg.effort, root }), { mode: 0o600 })
     out.push(`wrote ${conf}`)
-  } else out.push(`kept ${conf} (--force writes it again)`)
+  } else {
+    const w = root ? worldConfig(readFileSync(conf, 'utf8'), root) : { text: '', added: [] as string[] }
+    if (w.added.length) { writeFileSync(conf, w.text, { mode: 0o600 }); out.push(`added to ${conf}: ${w.added.join(', ')} (the rest kept; --force writes it again)`) }
+    else out.push(`kept ${conf} (--force writes it again)`)
+  }
+  if (root && cfg.fleetRules) {                                       // WO-243: <root>/.codex-root and <root>/AGENTS.md → the fleet's rules
+    mkdirSync(root, { recursive: true, mode: 0o700 })
+    const marker = join(root, '.codex-root')
+    if (existsSync(marker)) out.push(`kept ${marker}`)
+    else { writeFileSync(marker, '', { mode: 0o644 }); out.push(`wrote ${marker} (the member root is Codex's project root)`) }
+    const link = join(root, 'AGENTS.md')
+    let st: ReturnType<typeof lstatSync> | null = null
+    try { st = lstatSync(link) } catch {}
+    if (st?.isSymbolicLink() && readlinkSync(link) === cfg.fleetRules) out.push(`kept ${link} -> ${cfg.fleetRules}`)
+    else if (st) out.push(`left ${link}: it is there and not a link to ${cfg.fleetRules} (move it away, then --setup again)`)
+    else {
+      if (!existsSync(cfg.fleetRules)) out.push(`no ${cfg.fleetRules}: ${link} links to it all the same (read once it is there)`)
+      symlinkSync(cfg.fleetRules, link)
+      out.push(`linked ${link} -> ${cfg.fleetRules} (the fleet's rules, read by every run)`)
+    }
+  }
   for (const f of ['auth.json', 'auth.lock']) {
     const link = join(cfg.codexHome, f), target = join(cfg.authFrom, f)
     let st: ReturnType<typeof lstatSync> | null = null
