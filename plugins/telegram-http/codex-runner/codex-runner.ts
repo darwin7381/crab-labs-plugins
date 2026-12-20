@@ -642,9 +642,9 @@ export function wakePrompt(r: WakeReg, what: 'done' | 'overdue', o: { exit?: str
     : [`〔背景工作逾時〕${r.label}（登記 ${r.id}）`, how,
       `登記於 ${r.registered_at}，期限 ${r.deadline} 到了還沒結束（${r.kind === 'file' ? '檔案還沒出現' : `pid ${r.pid} 還在`}）。它結束時 runner 會再叫你一次；要停就自己停掉它，再 \`codex-wake cancel ${r.id}\`。`,
       ...(r.log ? [`紀錄：${r.log}`] : [])]
-  return [...head, '',
-    'runner 在你用 codex-wake 登記的背景工作有了結果時叫醒你。沒有人在等這一跑的回覆，最後一段話不會送給任何人；接著做下一步，要讓誰知道就用你平常寄東西的方法。'].join('\n')
+  return [...head, '', WAKE_FOOTER].join('\n')
 }
+export const WAKE_FOOTER = 'runner 在你用 codex-wake 登記的背景工作有了結果時叫醒你。沒有人在等這一跑的回覆，最後一段話不會送給任何人；接著做下一步，要讓誰知道就用你平常寄東西的方法。'
 /** a key as a folder name */
 const folderOf = (s: string): string => s.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'conversation'
 const tail = (s: string, lines: number, chars: number): string => { const t = s.split('\n').slice(-lines).join('\n'); return t.length > chars ? '…' + t.slice(-chars) : t }
@@ -1743,10 +1743,21 @@ export class CodexRunner {
     this.state.idle_since = this.iso()
   }
 
+  /** CODEX_RUNNER_WAKE=1: every wake of this session still queued joins this run (a Claude agent reads the notifications that came in during its
+   *  turn at once): one run, each ended or overdue job its own section, in the order they came */
+  private mergeWakes(j: Job): void {
+    const more = this.state.jobs.filter(x => x !== j && x.wake && x.key === j.key && x.state === 'queued')
+    if (!more.length) return
+    const body = (t: string) => t.endsWith(WAKE_FOOTER) ? t.slice(0, -WAKE_FOOTER.length).trimEnd() : t
+    j.text = [...[j, ...more].map(x => body(x.text)), WAKE_FOOTER].join('\n\n')
+    for (const x of more) { x.state = 'skipped'; x.why = `併進 ${j.id}（同一段 session 的叫醒一起跑）`; this.changed(x) }
+    this.log('info', `${j.id}: ${more.length} more wake(s) of this session join this run: ${more.map(x => x.id).join(', ')}`)
+  }
   /** accept → folder and attachments → running → codex */
   private async begin(j: Job): Promise<void> {
     j.state = 'starting'
     if (j.source === 'person') this.mergeQueued(j)
+    if (j.wake) this.mergeWakes(j)
     // WO-212: the Item is in the session now (its Call reads running); the messages merged into this run with it
     for (const x of [j, ...(j.merged ?? []).map(id => this.state.jobs.find(y => y.id === id))]) if (x?.item_id) this.items.report(x.item_id, 'in_session', { session_id: 'main' })
     this.openSpan(j)

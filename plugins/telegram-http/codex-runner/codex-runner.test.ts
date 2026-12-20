@@ -2311,6 +2311,30 @@ describe('CODEX_RUNNER_WAKE=1 (12-21, Nestor mesh 55048; Joey TG nestor:17576/17
     expect(readFileSync(join(dir, 'bg.out'), 'utf8').trim()).toBe('done')        // not reaped at the run's end
   }, 40_000)
 
+  test('wakes that came in while the session was busy run together: one run, each job its own section', async () => {
+    const H = 'codex#t-0a0b0c0d'
+    const { onsen, cfg, codexLog } = take({ homeThread: H, wake: true, wakePollMs: 100 })
+    onsen.mode = 'take'
+    onsen.call('703', 'nestor', 7030)
+    const c1 = onsen.addItem('call', { text: 'SLEEP:2 一件長的', msg_id: 7030 }, { from: 'nestor', call_id: '703' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => starts(codexLog).length === 1, 10_000, 'the Call running')
+    const wd = join(cfg.stateDir, 'wake'), now = Date.now()
+    for (const n of [1, 2, 3]) {
+      const f = join(wd, `done-${n}`)
+      writeFileSync(f, 'ok')
+      writeReg(wd, { id: `w-merge-${n}`, label: `job ${n}`, kind: 'file', file: f, session: `t:${H}`, registered_at: new Date(now - 1000 * n).toISOString(), deadline: new Date(now + 3600_000).toISOString() })
+    }
+    await until(() => ['completed'].includes(onsen.items.get(c1)?.state) && starts(codexLog).length === 2, 15_000, 'one wake run')
+    await Bun.sleep(800)
+    const runs = starts(codexLog)
+    expect(runs).toHaveLength(2)
+    for (const n of [1, 2, 3]) expect(runs[1].text).toContain(`〔背景工作結束〕job ${n}`)
+    expect(runs[1].text.split('runner 在你用 codex-wake').length).toBe(2)          // the closing line once
+    expect(r.state.jobs.filter(j => j.kind === 'wake').map(j => j.state).sort()).toEqual(['done', 'skipped', 'skipped'])
+  }, 40_000)
+
   test('a registration of a session wakes that session: overdue once at its timeout, done once when it ends; the woken runs resume it and send nothing to anyone', async () => {
     const H = 'codex#t-0a0b0c0d'
     const { onsen, cfg, codexLog } = take({ homeThread: H, wake: true, wakePollMs: 100 })
