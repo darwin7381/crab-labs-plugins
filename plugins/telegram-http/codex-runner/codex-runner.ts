@@ -491,7 +491,7 @@ export function contextOf(p: Record<string, any>): string[] {
 /** WO-240: what the runner tells a mail run about the protocol (Joey TG mnemosyne:302: the runner never writes a reply on the model's behalf;
  *  whether to reply, and what, is the model's own decision) */
 export const MAIL_PROTOCOL = 'runner 已經替你打開這封信（寄件人看到已讀），跑完替你勾掉。照信處理。要不要回寄件人由你決定：要回，這一跑最後一段話就是回信，'
-  + 'runner 原文寄回這封信；不用回，最後一段的第一行只寫「不回信」（後面可寫原因），runner 不寄任何東西。不要用別的方法另外回這封信。'
+  + 'runner 原文寄回這封信（最多 3500 字，超過 Onsen 不收）；不用回，最後一段的第一行只寫「不回信」（後面可寫原因），runner 不寄任何東西。不要用別的方法另外回這封信。'
 /** WO-240: a mail as the run reads it (GET /mail/<id>'s fields; ticket: the number of its board ticket, if any; replyPolicy: v1's
  *  reply_policy, null when v1 did not answer: then no_reply decides). Facts and the protocol only: no reply text */
 export function mailPrompt(m: { id: string | number; from: string; title: string; ask?: string | null; body: string; deadline?: string | null
@@ -1498,7 +1498,8 @@ export class CodexRunner {
           }
         } catch {}
         const body = String(d.body ?? '')
-        if (!v1ok) ticket = /WO-(\d+)/i.exec(String(d.title ?? ''))?.[1] ?? /WO-(\d+)/i.exec(body.split('\n').find(l => l.trim()) ?? '')?.[1] ?? null
+        // v1's ticket ref first; else (v1 not read, or no ref) WO-<n> in the title, then in the body's first line ([board][WO-n])
+        ticket ??= /WO-(\d+)/i.exec(String(d.title ?? ''))?.[1] ?? /WO-(\d+)/i.exec(body.split('\n').find(l => l.trim()) ?? '')?.[1] ?? null
         Object.assign(m, { from: String(d.from ?? j.caller ?? ''), title: String(d.title ?? ''), ticket })
         j.text = mailPrompt({ id: m.id, from: m.from!, title: m.title!, ask: d.ask, body, deadline: d.deadline, reply_to_id: d.reply_to_id, no_reply: d.no_reply === true },
           { ticket, replyPolicy })
