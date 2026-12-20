@@ -11,6 +11,7 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync
 import { join } from 'node:path'
 
 export const PAIRING_TTL_MS = 30 * 60 * 1000
+const MAX_PENDING = 3
 export type PendingEntry = { senderId: string; chatId: string; createdAt: number; expiresAt: number; replies: number }
 export type GroupPolicy = { requireMention: boolean; allowFrom: string[] }
 export type Access = {
@@ -85,7 +86,7 @@ export function gate(stateDir: string, m: GateMsg, now = Date.now()): GateResult
         return { action: 'pair', code, isResend: true, expiresAt: p.expiresAt }
       }
     }
-    if (Object.keys(access.pending).length >= 3) return { action: 'drop', why: 'pairing: 3 pending' }
+    if (Object.keys(access.pending).length >= MAX_PENDING) return { action: 'drop', why: `pairing: ${MAX_PENDING} pending` }
     const code = randomBytes(3).toString('hex')
     const expiresAt = now + PAIRING_TTL_MS
     access.pending[code] = { senderId, chatId: String(m.chat!.id), createdAt: now, expiresAt, replies: 1 }
@@ -107,16 +108,21 @@ export function pairingText(r: { code: string; isResend: boolean; expiresAt: num
   return `${r.isResend ? 'Still pending' : 'Pairing required'} — run in Claude Code:\n\n/telegram:access pair ${r.code}\n\n(code expires in ~${pairingRemainingMin(r.expiresAt, now)} min)`
 }
 
-/** server.ts dmCommandGate: a bot command in a DM, no pairing side effects: allowed or not */
-export function dmCommandGate(stateDir: string, m: GateMsg, now = Date.now()): { access: Access; senderId: string } | null {
+export type DmCommandAccess = 'allowed' | 'pair' | 'pending' | 'full'
+
+/** /start and /help can explain the next step without issuing or resending a code. null keeps the bot silent. */
+export function dmCommandGate(stateDir: string, m: GateMsg, now = Date.now()): DmCommandAccess | null {
   if (m.chat?.type !== 'private' || !m.from) return null
   const access = readAccess(stateDir)
   if (!access) return null
   if (pruneExpired(access, now)) saveAccess(stateDir, access)
   if (access.dmPolicy === 'disabled') return null
   const senderId = String(m.from.id)
-  if (access.dmPolicy === 'allowlist' && !access.allowFrom.includes(senderId)) return null
-  return { access, senderId }
+  if (access.allowFrom.includes(senderId)) return 'allowed'
+  if (access.dmPolicy !== 'pairing') return null
+  const pending = Object.values(access.pending)
+  if (pending.some(p => p.senderId === senderId)) return 'pending'
+  return pending.length >= MAX_PENDING ? 'full' : 'pair'
 }
 
 /** may this person act in this chat (an edit, a reaction, a button): a DM of someone on allowFrom, or an allowlisted group whose policy admits them

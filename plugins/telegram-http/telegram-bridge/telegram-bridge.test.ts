@@ -258,7 +258,7 @@ describe('the bridge, end to end against the fakes', () => {
   test('/start answered here; /status written as a command; a stranger gets a pairing code and nothing is written', async () => {
     const before = onsen.messages.length
     tg.text(TOK.alpha, JOEY, '/start')
-    await until(() => tg.sentTo(TOK.alpha, String(JOEY)).some(s => s.text === '（系統）這個 bot 連到 Onsen 成員 Alpha 號。直接傳訊息，會送進它在 Onsen 的對話。'), 3000, '/start answer')
+    await until(() => tg.sentTo(TOK.alpha, String(JOEY)).some(s => s.text === '（系統）這個 bot 會把你的訊息交給 Onsen 成員 Alpha 號。'), 3000, '/start answer')
     const sid = tg.text(TOK.alpha, JOEY, '/status')
     await until(() => onsen.messages.some(m => m.client_msg_id === String(sid)), 3000, '/status written')
     expect(onsen.messages.find(m => m.client_msg_id === String(sid)).kind).toBe('command')

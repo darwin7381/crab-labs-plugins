@@ -13,7 +13,7 @@
 //             連上會自動補交，不用重傳。」 (once per message, remembered across restarts). Nothing is dropped and nothing written twice (the idem_key).
 //   refused   403 not_allowed (unknown_identity before Onsen 0.35.1): not tried again, nothing answered, done. 400: not tried again; in a DM one reply
 //             saying it was not handed over.
-//   local     /start and /help in a DM: the bridge answers (the daemon's text). Group commands need a bot target.
+//   local     /start and /help in a DM: the bridge answers for this member and sender. Group commands need a bot target.
 //             A button: an Action's option → POST /v1/bridge/actions/<id>/resolve; 「不要顯示這則」 under the pinned status → dismissed here.
 import { inChat } from '../outbound-log.ts'
 import { expandHiddenEntities, telegramCommand } from '../entities.ts'
@@ -25,7 +25,7 @@ import { chatWrite, isGroup, membership, membershipWrite, messageKey, telegramMe
 import { errCode, errSaid, retryable, type Answer, type OnsenClient } from './onsen.ts'
 import { SEND_NOW } from '../control-wait.ts'
 import type { KeyRec, StateStore } from './state.ts'
-import { approvals, dmCommandGate, doneApproval, gate, mayAct, pairingText, PAIRED_TEXT } from './tg-access.ts'
+import { approvals, dmCommandGate, doneApproval, gate, mayAct, pairingText, PAIRED_TEXT, type DmCommandAccess } from './tg-access.ts'
 import { displayName, mediaKindLabel, metaExcerpt, safeName } from './tg-format.ts'
 import { errText, TgError } from './tg.ts'
 
@@ -33,10 +33,24 @@ type Log = (level: 'info' | 'warn' | 'error', msg: string) => void
 export const ALLOWED_UPDATES = ['message', 'edited_message', 'callback_query', 'message_reaction', 'my_chat_member']
 export const SORRY_MS = 15_000
 export const sorryText = (name: string): string => `Onsen 現在連不上，這一則還沒交給 ${name}；連上會自動補交，不用重傳。`
-// WO-236 (Mnemosyne): the bridge carries Claude and Codex members alike; the Claude Code pairing text was wrong for both and for Joey. A plain
-// line of the system's, about the bot, never in the member's voice (Joey TG mnemosyne:302: no program-written replies as the member)
-export const startText = (name: string): string => `（系統）這個 bot 連到 Onsen 成員 ${name}。直接傳訊息，會送進它在 Onsen 的對話。`
-export const helpText = (name: string): string => `（系統）這裡傳的文字、照片和檔案會送給 Onsen 成員 ${name}，它的回覆從這裡回來。/status 看它現在的狀態。`
+
+/** WO-236: speak as the system. Only a matching daemon gives us evidence for Claude Code commands. */
+function dmCommandText(a: Agent, cmd: 'start' | 'help', access: DmCommandAccess): string {
+  const name = a.name()
+  if (access !== 'allowed') {
+    if (!a.daemon) return `（系統）請先聯絡管理員開通權限，訊息才會送給 Onsen 成員 ${name}。`
+    const intro = `（系統）配對後，訊息才會送給 Onsen 成員 ${name}。`
+    if (access === 'full') return intro + '目前配對名額已滿，請稍後再試。'
+    const first = access === 'pending' ? '' : '先傳一句話取得配對碼，再'
+    return intro + first + '請管理員在 Claude Code 執行 /telegram:access pair <配對碼>。'
+  }
+  if (a.daemon === 'roamer') return cmd === 'start'
+    ? `（系統）Onsen 成員 ${name} 會把訊息轉交給你用 /roam 選的對話。`
+    : `（系統）訊息由 Onsen 成員 ${name} 轉送。用 /roam 切換對話，用 /roam_status 查看目前的對話。`
+  if (cmd === 'start') return `（系統）這個 bot 會把你的訊息交給 Onsen 成員 ${name}。`
+  const help = `（系統）你可以傳文字、照片和檔案給 Onsen 成員 ${name}，回覆也會顯示在這裡。`
+  return a.daemon ? help + '用 /status 查看狀態。' : help
+}
 
 type Entry = { u: any; id: number; done: boolean; kind: 'write' | 'local'; arrivedAt: number; cache: Record<string, any>; tries: number; nextAt: number }
 
@@ -321,8 +335,8 @@ export class Poller {
     // has it again (pinAllowed still asks allowFrom)
     if (m.chat?.type === 'private') a.chatAlive(String(m.chat.id))
     if (m.chat?.type === 'private' && (cmd === 'start' || cmd === 'help')) {
-      // the bridge answers these two itself, in a DM, to whoever the daemon answered (no pairing side effects); never written (as the daemon)
-      if (dmCommandGate(a.stateDir, m)) await this.send(String(m.chat.id), cmd === 'start' ? startText(a.displayName || a.member) : helpText(a.displayName || a.member))
+      const access = dmCommandGate(a.stateDir, m, this.now())
+      if (access) await this.send(String(m.chat.id), dmCommandText(a, cmd, access))
       e.done = true; return
     }
     const g = gate(a.stateDir, m)
