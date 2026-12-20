@@ -147,8 +147,8 @@ export type Cfg = {
   /** CODEX_RUNNER_MAIL was set to something other than 0 or 1 (named once at start; off) */
   mailBad?: string | null
   /** CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor's Calls waited ~70 min behind one alert a minute): a person's message,
-   *  an agent's Call, a schedule and a mail run before alerts; an alert is taken only when nothing else waits to start; queued alerts of one
-   *  monitor are merged into the newest (the older ones not run, completed with a runner note). Unset or 0: first in, first out, as before */
+   *  an agent's Call and a mail run before alerts and schedules (one slot kept for them); queued alerts of one monitor are merged into the
+   *  newest (the older ones not run, completed with a runner note). Unset or 0: first in, first out, as before */
   priority?: boolean
   priorityBad?: string | null
   log?:(level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
@@ -866,7 +866,7 @@ export class CodexRunner {
     if (this.cfg.mail) this.log('info', `mail: a mail Item is work as a Call is: opened when its job starts, the run's last message sent back as the reply unless it begins 不回信, then checked off (CODEX_RUNNER_MAIL=1)`
       + (this.cfg.take ? '' : `; ${this.cfg.agent} is not on take (ONSEN_TAKE unset): a mail bell on the pull is acked and left, as before`))
     else if (this.cfg.mailBad) this.log('warn', `CODEX_RUNNER_MAIL=${JSON.stringify(this.cfg.mailBad)} is not 1: ignored, a mail is left waiting`)
-    if (this.cfg.priority) this.log('info', `priority: a person's message, a Call, a schedule and a mail run before alerts; an alert is taken only when nothing else waits to start; queued alerts of one monitor are merged into the newest (CODEX_RUNNER_PRIORITY=1)`)
+    if (this.cfg.priority) this.log('info', `priority: a person's message, a Call and a mail run before alerts and schedules (${this.reserved()} slot kept for them); queued alerts of one monitor are merged into the newest (CODEX_RUNNER_PRIORITY=1)`)
     else if (this.cfg.priorityBad) this.log('warn', `CODEX_RUNNER_PRIORITY=${JSON.stringify(this.cfg.priorityBad)} is not 1: ignored, first in, first out`)
     const notReady = codexHomeReady(this.cfg)
     if (notReady) this.log('error', `${notReady}: every item fails with this note until it is there`)
@@ -1334,6 +1334,9 @@ export class CodexRunner {
   }
   /** jobs that hold a slot: the Calls taken but not started count, so a Call is taken only when it can start (queued stays Onsen's waiting) */
   private openSlots(): number { return this.cfg.max - this.state.jobs.filter(j => OPEN.has(j.state)).length }
+  /** CODEX_RUNNER_PRIORITY=1: the slots an alert or a schedule may not take (one, when there is more than one): a person's message, a Call or a
+   *  mail that comes in always finds a slot, and runs as soon as the job in its session ends */
+  private reserved(): number { return this.cfg.priority && this.cfg.max > 1 ? 1 : 0 }
   /** take these rows now (ItemReceiver: POST …/items/take with item_ids, an Idempotency-Key); the ids given */
   private async takeRows(rows: InboxItem[]): Promise<Set<string>> {
     if (!this.receiver) return new Set()
@@ -1398,7 +1401,7 @@ export class CodexRunner {
     if (row.kind === 'message' || row.kind === 'control') {
       if (row.edit_of_item_id) return this.settleRow(row, 'completed', `person_edit of message ${p.message_id ?? '?'} (item ${row.edit_of_item_id})`)
       if (p.form_id != null && p.say !== true) return this.settleRow(row, 'completed', `form ${p.form_id}: a form answer, not a message`)
-    } else if (this.openSlots() <= 0) return   // stays waiting (queued in Onsen) until a job ends (after() looks again)
+    } else if (this.openSlots() <= (row.kind === 'schedule' ? this.reserved() : 0)) return   // stays waiting (queued in Onsen) until a job ends (after() looks again)
     if (!(await this.takeRows([row])).has(row.id)) return
     await this.takeWork(this.items.takeGiven(row.id) ?? row)
   }
@@ -1431,12 +1434,12 @@ export class CodexRunner {
     if (!this.cfg.priority || this.alertTimer || this.stopped || !this.alertsWaiting.size) return
     this.alertTimer = setTimeout(() => { this.alertTimer = null; void this.takeAlerts() }, ms)
   }
-  /** CODEX_RUNNER_PRIORITY=1: take one monitor's waiting alerts, only when a slot is free and no job waits to start (everything else went
-   *  first). Its newest runs; the older ones (and any older than the newest one taken before) are taken and completed with no run, their
+  /** CODEX_RUNNER_PRIORITY=1: take one monitor's waiting alerts, only when a slot beyond the reserved one is free and no alert is queued
+   *  already. Its newest runs; the older ones (and any older than the newest one taken before) are taken and completed with no run, their
    *  Calls' result a runner note naming the Call they were merged into. Monitors in the order their oldest alert came */
   private async takeAlerts(): Promise<void> {
     if (this.stopped || this.alertTaking || !this.alertsWaiting.size || !this.take?.canReceive) return
-    if (this.openSlots() <= 0 || this.state.jobs.some(j => j.state === 'queued' || j.state === 'lookup')) return
+    if (this.openSlots() <= this.reserved() || this.state.jobs.some(j => j.kind === 'alert' && j.state === 'queued')) return
     this.alertTaking = true
     try {
       const groups = new Map<string, InboxItem[]>()
@@ -1523,8 +1526,10 @@ export class CodexRunner {
     const busy = this.busy()
     const keys = new Set(busy.map(j => j.key))
     let free = this.cfg.max - busy.length
-    // PRIORITY: everything else before an alert (each group in the order it came)
-    const order = this.cfg.priority ? [...this.state.jobs.filter(j => j.kind !== 'alert'), ...this.state.jobs.filter(j => j.kind === 'alert')] : this.state.jobs
+    // PRIORITY: a person's message, a Call, a mail before alerts and schedules (each group in the order it came; a schedule is not starved by
+    // alerts, nor an alert by schedules)
+    const low = (j: Job) => j.kind === 'alert' || j.kind === 'scheduled'
+    const order = this.cfg.priority ? [...this.state.jobs.filter(j => !low(j)), ...this.state.jobs.filter(low)] : this.state.jobs
     for (const j of order) {
       if (free <= 0) break
       if (j.state !== 'queued' || keys.has(j.key)) continue
