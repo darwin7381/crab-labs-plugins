@@ -96,3 +96,19 @@ test('a pending sender can finish pairing even when all three slots are full', a
   expect(await commands(bots[0]!, 77, 'pairing', pending)).toEqual([finish, finish])
   expect(await commands(bots[0]!, 80, 'pairing', pending)).toEqual([wait, wait])
 })
+
+test('a runner with pairing enabled never directs the sender to Claude Code on a normal DM or approval', async () => {
+  const b = bots.find(b => b.member === 'kot-astra')!
+  writeFileSync(join(b.dir, 'access.json'), JSON.stringify({ dmPolicy: 'pairing', allowFrom: [] }))
+  for (let i = 0; i < 3; i++) tg.text(b.token, 88, '你好')
+  await until(() => tg.unconfirmed(b.token) === 0, 3000, 'runner pairing')
+  const sent = tg.sentTo(b.token, '88').map(s => s.text)
+  expect(sent).toHaveLength(2)
+  expect(sent[0]).toMatch(/^（系統）你的配對碼是 [a-f0-9]{6}（約 30 分鐘後失效）。請聯絡管理員開通權限。$/)
+  expect(sent[1]).toBe(sent[0])
+  mkdirSync(join(b.dir, 'approved'))
+  writeFileSync(join(b.dir, 'approved', '88'), '88')
+  await bridge.pollers.get(b.member)!.approvals()
+  expect(tg.sentTo(b.token, '88').at(-1)?.text).toBe('（系統）現在可以傳訊息給 Onsen 成員 kot-astra 了。')
+  expect(requests).not.toHaveBeenCalled()
+})

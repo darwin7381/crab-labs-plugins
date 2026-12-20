@@ -103,9 +103,11 @@ export function gate(stateDir: string, m: GateMsg, now = Date.now()): GateResult
   return { action: 'drop', why: `chat type ${chatType}` }
 }
 
-/** the pairing reply (server.ts handleInbound, the `pair` branch) */
-export function pairingText(r: { code: string; isResend: boolean; expiresAt: number }, now = Date.now()): string {
-  return `${r.isResend ? 'Still pending' : 'Pairing required'} — run in Claude Code:\n\n/telegram:access pair ${r.code}\n\n(code expires in ~${pairingRemainingMin(r.expiresAt, now)} min)`
+/** The bridge can issue a code even for a mapped bot with no Claude Code session to approve it. */
+export function pairingText(r: { code: string; isResend: boolean; expiresAt: number }, now: number, hasDaemon: boolean): string {
+  const minutes = pairingRemainingMin(r.expiresAt, now)
+  if (!hasDaemon) return `（系統）你的配對碼是 ${r.code}（約 ${minutes} 分鐘後失效）。請聯絡管理員開通權限。`
+  return `${r.isResend ? 'Still pending' : 'Pairing required'} — run in Claude Code:\n\n/telegram:access pair ${r.code}\n\n(code expires in ~${minutes} min)`
 }
 
 export type DmCommandAccess = 'allowed' | 'pair' | 'pending' | 'full'
@@ -136,8 +138,7 @@ export function mayAct(a: Access, chat: { id: number | string; type?: string } |
   return af.length === 0 || af.includes(userId)
 }
 
-/** /telegram:access drops <state dir>/approved/<sender id> when it pairs someone: the sender ids waiting for their confirmation (the caller sends
- *  "Paired! Say hi to Claude." and calls doneApproval, sent or not, as the daemon does) */
+/** /telegram:access drops <state dir>/approved/<sender id> when it pairs someone. The caller clears each marker after attempting confirmation. */
 export function approvals(stateDir: string): string[] {
   try { return readdirSync(join(stateDir, 'approved')).filter(n => /^-?\d+$/.test(n)) } catch { return [] }
 }

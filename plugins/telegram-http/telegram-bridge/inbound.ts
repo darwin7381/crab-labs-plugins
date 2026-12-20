@@ -343,7 +343,7 @@ export class Poller {
     if (g.action === 'drop') { if (process.env.TELEGRAM_BRIDGE_DEBUG) this.d.log('info', `${a.member}: update ${e.id} dropped by the gate`); e.done = true; return }
     if (g.action === 'pair') {
       a.stats.pairing++
-      await this.send(String(m.chat.id), pairingText(g, this.now()))
+      await this.send(String(m.chat.id), pairingText(g, this.now(), !!a.daemon))
       e.done = true; return
     }
     if (m.voice == null && m.audio == null && m.text == null && m.caption == null && !m.rich_message && !m.photo && !m.document && !m.video && !m.animation
@@ -599,10 +599,10 @@ export class Poller {
     await answer(ans.status === 409 ? (k.option === SEND_NOW ? '已經處理' : '已經有人回答了，或它已經不在了') : ans.status === 403 ? '你不能回答這一件' : retryable(ans) ? 'Onsen 連不上，沒有送出；稍後再按一次' : `沒有送出（${code || ans.status}）`)
   }
 
-  /** /telegram:access paired someone: "Paired! Say hi to Claude." (server.ts checkApprovals) */
+  /** Confirm a pairing in this bot's DM (server.ts checkApprovals). */
   async approvals(): Promise<void> {
     for (const id of approvals(this.a.stateDir)) {
-      await this.send(id, PAIRED_TEXT)
+      await this.send(id, this.a.daemon ? PAIRED_TEXT : `（系統）現在可以傳訊息給 Onsen 成員 ${this.a.name()} 了。`)
       doneApproval(this.a.stateDir, id)
     }
   }

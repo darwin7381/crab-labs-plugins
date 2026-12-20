@@ -39,7 +39,7 @@ The bridge registers as the extension `telegram-bridge-<machine>`, kind `bridge`
 
 - **Polling.** `getUpdates` with `allowed_updates` `message, edited_message, callback_query, message_reaction, my_chat_member`.
 - **Confirming.** An update is confirmed to Telegram (the next offset passes it) only once it is done. The first update not done holds the offset, so a restart gets it again.
-- **Gate.** That agent's `access.json`, ported from `server.ts`: DM allowlist, pairing codes (written into `access.json` as before; `approved/<id>` → "Paired! Say hi to Claude."), group allowlists and allowed senders. A corrupt `access.json` refuses everything for that bot; it is not moved aside.
+- **Gate.** Each bot's `access.json` controls DMs, pairing, groups and allowed senders. A corrupt file refuses everything for that bot. With `dmPolicy: "pairing"`, a stranger's ordinary DM can generate a code even for a mapped bot. The bridge saves it in `access.json` and watches `approved/<id>` for confirmation. A bot without a matching local daemon directs the sender to its administrator.
 - **Mentions.** Each incoming message carries the Telegram accounts mentioned in its text, caption or rich text, including the target of a bot command. Each entry is an `@username`, or a decimal Telegram user ID for a text mention without a username. A configured `mentionPatterns` match in the text or caption adds that bot’s Telegram username. Onsen maps accounts to members and merges new mentions on duplicate writes.
 - **A message.**
   1. Its file is fetched from Telegram (≤ 20 MB) and stored with `POST /v1/files`.
@@ -58,7 +58,9 @@ The bridge registers as the extension `telegram-bridge-<machine>`, kind `bridge`
 - **Refused for good.**
   - 403 `not_allowed` (the account is an agent or a system member), or `unknown_identity` (before Onsen 0.35.1; a stranger in a group becomes a guest). The update is done, nothing is answered, and one log line is written.
   - 400. The update isn't tried again; in a DM, one reply says it wasn't handed over.
-- **Commands.** The bridge answers `/start` and `/help` in a DM and forwards other DM commands to Onsen. In groups, a bare command is ordinary text. The connector runs `/command@bot` only for its owner and its own bot username.
+- **Commands.** In DMs the bridge answers `/start` and `/help` locally using the member's display name or member ID. It checks `allowFrom` on each request. In pairing mode, strangers get the next step without generating or resending a code. Allowlist mode stays silent for strangers and disabled mode stays silent for everyone. Other authorized DM commands go to Onsen. In groups, a bare command is ordinary text. The connector runs `/command@bot` only for its owner and its own bot username.
+  - The bridge advertises Claude Code commands only when discovery finds a Telegram daemon for the same member and real state directory. A roamer gets its own conversation selection commands.
+  - `ONSEN_BRIDGE_STATE_DIRS` can map any member. The mapping carries no engine information. Codex and agy runners without a matching daemon share the same guidance.
 - **Buttons.**
   - An Action's option (`oa:<key>`) calls `POST /v1/bridge/actions/<id>/resolve`, and the toast says the result.
   - 「不要顯示這則」 under the pinned status stops it in that chat.
