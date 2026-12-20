@@ -47,7 +47,7 @@
 //             with doing {kind: tool, tool: "codex exec"} while any item is being worked on, else idle; offline at a clean stop.
 //   restart   a run the state file says is running: its process still alive → followed to its end; gone → completed when its events show the turn
 //             completed and the last message is there, else failed with a note. Reports a restart interrupted are sent again (each is idempotent).
-//   scope     never starts anything on its own, reads its mailbox only with CODEX_RUNNER_MAIL=1 (a mail Item on take, above), never posts on the
+//   scope     never starts anything on its own (CODEX_RUNNER_WAKE=1: its own registered background work ending wakes the session that registered it), reads its mailbox only with CODEX_RUNNER_MAIL=1 (a mail Item on take, above), never posts on the
 //             wall; the credential goes only to Onsen and is never logged.
 //   answers   every item it runs gets its answer back to the caller (Chiron WO-184 08:49Z: a reply_to follow-up's answer reached no one): the incoming
 //             no_reply means the caller owes Codex no answer, never that Codex's answer is kept back. With Onsen 0.29.2 Codex takes work
@@ -58,6 +58,7 @@
 //
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
 import { agyArgv, readAgyEvents } from './agy.ts'
+import { readRegs, writeReg, type WakeReg } from './codex-wake.ts'
 import { serviceJson, warnWrite } from '../outbound-log.ts'
 import { serviceFetch, stderrLog, type HttpLog } from '../service-http.ts'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
@@ -151,6 +152,13 @@ export type Cfg = {
    *  newest (the older ones not run, completed with a runner note). Unset or 0: first in, first out, as before */
   priority?: boolean
   priorityBad?: string | null
+  /** CODEX_RUNNER_WAKE=1 (12-21, Nestor mesh 55048; Joey TG nestor:17576/17580, the human-time-estimate fault): the member registers its
+   *  background work with `codex-wake` and its session is woken the moment it ends (and once more if it outlives its timeout), instead of
+   *  at a clock minute it guessed. Unset or 0: off */
+  wake?: boolean
+  wakeBad?: string | null
+  /** how often the registrations are looked at (CODEX_RUNNER_WAKE_POLL_S, default 3 s) */
+  wakePollMs?: number
   log?:(level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
 }
 /** the #dev repo shortcuts: name → local path (Chiron mesh 13257: a shortcut, never a list that refuses the others) */
@@ -222,6 +230,9 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     mail: (env.CODEX_RUNNER_MAIL ?? '').trim() === '1',
     mailBad: /^(0|1)?$/.test((env.CODEX_RUNNER_MAIL ?? '').trim()) ? null : env.CODEX_RUNNER_MAIL!.trim().slice(0, 60),
     priority: (env.CODEX_RUNNER_PRIORITY ?? '').trim() === '1',
+    wake: (env.CODEX_RUNNER_WAKE ?? '').trim() === '1',
+    wakeBad: /^(0|1)?$/.test((env.CODEX_RUNNER_WAKE ?? '').trim()) ? null : env.CODEX_RUNNER_WAKE!.trim().slice(0, 60),
+    wakePollMs: Math.max(1, Math.min(60, Number(env.CODEX_RUNNER_WAKE_POLL_S) || 3)) * 1000,
     priorityBad: /^(0|1)?$/.test((env.CODEX_RUNNER_PRIORITY ?? '').trim()) ? null : env.CODEX_RUNNER_PRIORITY!.trim().slice(0, 60),
     tmuxBin: tmuxBinOf(env), tmuxRoot: ((env.CODEX_RUNNER_TMUX_ROOT ?? '').trim() || '/tmp').replace(/\/+$/, '') || '/tmp',
     model: /^[A-Za-z0-9._:-]{1,80}$/.test((env.CODEX_RUNNER_MODEL ?? '').trim()) ? env.CODEX_RUNNER_MODEL!.trim() : null,
@@ -401,6 +412,8 @@ export type Job = {
    *  whose outcome was not known (no answer, 5xx, a restart), so the next attempt first asks Onsen whether it is there */
   mail?: { id: string; from?: string; title?: string; ticket?: string | null; reply_id?: string; reply_refused?: string; declined?: boolean
     reply_tries?: number }
+  /** CODEX_RUNNER_WAKE=1: this run is the member woken by its own registration (codex-wake): which one, and done or overdue */
+  wake?: { id: string; label: string; what: 'done' | 'overdue' }
   updated_at?: string; first_started_at?: string
   before?: Record<string, string>
   outcome?: 'completed' | 'failed'; result_text?: string; files?: string[]; skipped_files?: string[]
@@ -527,6 +540,25 @@ export function alertKey(text: unknown): string | null {
 }
 const ALERT_MERGED = (into: string | null | undefined): string =>
   `（codex-runner）這一則沒有單獨跑：同一監控較新的警報${into ? `（Call ${into}）` : ''}會處理，這一則併進那一則。`
+const ago = (fromIso: string, now: number): string => {
+  const s = Math.max(0, Math.round((now - Date.parse(fromIso)) / 1000))
+  return s < 120 ? `${s} 秒` : s < 7200 ? `${Math.round(s / 60)} 分` : `${(s / 3600).toFixed(1)} 小時`
+}
+/** CODEX_RUNNER_WAKE=1: what a woken run reads. Facts only (what ended, how, where its output is); the runner writes no answer to anyone */
+export function wakePrompt(r: WakeReg, what: 'done' | 'overdue', o: { exit?: string | null; tail?: string; now: number }): string {
+  const how = r.kind === 'run' ? `指令：${r.cmd}（pid ${r.pid}，在 ${r.cwd}）` : r.kind === 'file' ? `等的檔：${r.file}` : `等的程序：pid ${r.pid}`
+  const head = what === 'done'
+    ? [`〔背景工作結束〕${r.label}（登記 ${r.id}）`, how,
+      r.kind === 'run' ? `結束碼：${o.exit ?? '不知道（程序沒留下結束碼就不在了）'}` : r.kind === 'file' ? `檔案出現了：${r.file}` : `pid ${r.pid} 已經結束（這樣看不到結束碼）`,
+      `登記於 ${r.registered_at}，${ago(r.registered_at, o.now)}後結束。`,
+      ...(r.log ? [`紀錄：${r.log}${o.tail ? '（最後幾行在下面）' : ''}`] : []),
+      ...(o.tail ? ['```', o.tail, '```'] : [])]
+    : [`〔背景工作逾時〕${r.label}（登記 ${r.id}）`, how,
+      `登記於 ${r.registered_at}，期限 ${r.deadline} 到了還沒結束（${r.kind === 'file' ? '檔案還沒出現' : `pid ${r.pid} 還在`}）。它結束時 runner 會再叫你一次；要停就自己停掉它，再 \`codex-wake cancel ${r.id}\`。`,
+      ...(r.log ? [`紀錄：${r.log}`] : [])]
+  return [...head, '',
+    'runner 在你用 codex-wake 登記的背景工作有了結果時叫醒你。沒有人在等這一跑的回覆，最後一段話不會送給任何人；接著做下一步，要讓誰知道就用你平常寄東西的方法。'].join('\n')
+}
 /** a key as a folder name */
 const folderOf = (s: string): string => s.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'conversation'
 const tail = (s: string, lines: number, chars: number): string => { const t = s.split('\n').slice(-lines).join('\n'); return t.length > chars ? '…' + t.slice(-chars) : t }
@@ -868,11 +900,14 @@ export class CodexRunner {
     else if (this.cfg.mailBad) this.log('warn', `CODEX_RUNNER_MAIL=${JSON.stringify(this.cfg.mailBad)} is not 1: ignored, a mail is left waiting`)
     if (this.cfg.priority) this.log('info', `priority: a person's message, a Call and a mail run before alerts and schedules (${this.reserved()} slot kept for them); queued alerts of one monitor are merged into the newest (CODEX_RUNNER_PRIORITY=1)`)
     else if (this.cfg.priorityBad) this.log('warn', `CODEX_RUNNER_PRIORITY=${JSON.stringify(this.cfg.priorityBad)} is not 1: ignored, first in, first out`)
+    if (this.cfg.wake) this.log('info', `wake: codex-wake on every run's PATH; a registered background job wakes its session when it ends, and once at its timeout (CODEX_RUNNER_WAKE=1, looked at every ${(this.cfg.wakePollMs ?? 3000) / 1000} s)`)
+    else if (this.cfg.wakeBad) this.log('warn', `CODEX_RUNNER_WAKE=${JSON.stringify(this.cfg.wakeBad)} is not 1: ignored, no codex-wake`)
     const notReady = codexHomeReady(this.cfg)
     if (notReady) this.log('error', `${notReady}: every item fails with this note until it is there`)
     else if (this.cfg.engine === 'agy') this.log('info', `Agy runs with the inherited home and ${this.cfg.sandbox === 'danger-full-access' ? '--dangerously-skip-permissions' : '--sandbox --mode auto'}`)
     else this.log('info', this.cfg.codexHome ? `Codex runs with its own home ${this.cfg.codexHome} (HOME ${this.cfg.childHome})` : 'Codex runs with the inherited home (CODEX_RUNNER_CODEX_HOME=inherit)')
     this.installTmuxShim()
+    if (this.cfg.wake) this.installWake()
     this.recover()
     if (this.take) {
       // WO-212: Onsen says which path this member is on (the daemons' probe); the pull starts only on its explicit pull answer
@@ -887,6 +922,65 @@ export class CodexRunner {
     this.pump()
     this.later(1_000, () => void this.declareWork(0))
     if (this.cfg.keepMs > 0) this.later(60_000, () => void this.sweepLoop())
+    if (this.cfg.wake) this.later(this.cfg.wakePollMs ?? 3000, () => this.wakeLoop())
+  }
+  // ---------------------------------------------------------------- CODEX_RUNNER_WAKE=1: woken when background work ends
+  /** <stateDir>/wake: pending/ (what is waited for), fired/ (what woke a session), runs/ (codex-wake run's logs and exit codes) */
+  wakeDir(): string { return join(this.cfg.stateDir, 'wake') }
+  /** <stateDir>/bin/codex-wake (on every run's PATH): this checkout's codex-wake.ts under this runner's own bun */
+  private installWake(): void {
+    try {
+      const bin = join(this.cfg.stateDir, 'bin'), f = join(bin, 'codex-wake'), tmp = f + '.tmp'
+      mkdirSync(bin, { recursive: true, mode: 0o700 })
+      for (const d of ['pending', 'fired', 'runs']) mkdirSync(join(this.wakeDir(), d), { recursive: true, mode: 0o700 })
+      const q = (x: string) => `'${x.replace(/'/g, `'\\''`)}'`
+      writeFileSync(tmp, `#!/bin/sh\n# codex-runner CODEX_RUNNER_WAKE=1: written at every start\nexec ${q(process.execPath)} ${q(join(import.meta.dir, 'codex-wake.ts'))} "$@"\n`, { mode: 0o755 })
+      renameSync(tmp, f)
+      this.shimDir ??= bin
+    } catch (e) { this.log('error', `codex-wake not installed (${e}): nothing can be registered`) }
+  }
+  /** the pids of the process groups codex-wake run started and still waits for: the stray reaper leaves them alone */
+  private wakeGroups(): Set<number> {
+    if (!this.cfg.wake) return new Set()
+    return new Set(readRegs(this.wakeDir()).filter(r => r.kind === 'run' && Number.isInteger(r.pid)).map(r => r.pid!))
+  }
+  private wakeLoop(): void {
+    try { this.wakeTick() } catch (e) { this.log('warn', `wake: ${e instanceof Error ? e.message : e}`) }
+    this.later(this.cfg.wakePollMs ?? 3000, () => this.wakeLoop())
+  }
+  /** every registration: ended → its session woken once (done), the registration moved to fired/; past its timeout and not said yet →
+   *  woken once (overdue), still waited for */
+  wakeTick(): void {
+    const now = this.now()
+    for (const r of readRegs(this.wakeDir())) {
+      const alive = (pid?: number): boolean => { if (!pid) return false; try { process.kill(pid, 0); return true } catch (e: any) { return e?.code === 'EPERM' } }
+      let done = false, exit: string | null = null
+      if (r.kind === 'file') done = !!r.file && existsSync(r.file)
+      else if (r.kind === 'pid') done = !alive(r.pid)
+      else {
+        try { exit = readFileSync(r.exit_file!, 'utf8').trim() || null; done = true } catch {}
+        if (!done && !alive(r.pid)) done = true                      // gone without its exit code (killed): woken all the same
+      }
+      if (done) {
+        let tail = ''
+        if (r.log) try { const t = readFileSync(r.log, 'utf8'); tail = t.split('\n').slice(-21).join('\n').trim(); if (tail.length > 2000) tail = '…' + tail.slice(-2000) } catch {}
+        this.wakeJob(r, 'done', wakePrompt(r, 'done', { exit, tail, now }))
+        try { renameSync(join(this.wakeDir(), 'pending', `${r.id}.json`), join(this.wakeDir(), 'fired', `${r.id}.json`)) } catch {}
+      } else if (!r.overdue_fired && Date.parse(r.deadline) <= now) {
+        this.wakeJob(r, 'overdue', wakePrompt(r, 'overdue', { now }))
+        writeReg(this.wakeDir(), { ...r, overdue_fired: new Date(now).toISOString() })
+      }
+    }
+  }
+  /** a run of the session that registered (its key), started by the runner itself: no Onsen item, no Call, no answer sent anywhere */
+  private wakeJob(r: WakeReg, what: 'done' | 'overdue', text: string): void {
+    const thread = r.session.startsWith('t:') ? r.session.slice(2) : null
+    const j: Job = { id: `j${++this.state.seq}`, source: 'call', kind: 'wake', key: r.session, thread, thread_given: !!thread, text, attachments: [],
+      state: 'queued', received_at: this.iso(), call_id: null, number: null, caller: this.cfg.agent, wake: { id: r.id, label: r.label, what } }
+    this.state.jobs.push(j)
+    this.log('info', `${j.id}: wake (${what}) ${r.id} 「${r.label}」 → session ${r.session}${this.state.sessions[r.session] ? '' : ' (not known here: a new one)'}`)
+    this.changed(j)
+    this.pump()
   }
   private async sweepLoop(): Promise<void> {
     try { await this.sweepFolders() } catch (e) { this.log('warn', `folder sweep: ${e}`) }
@@ -934,11 +1028,21 @@ export class CodexRunner {
     if (!d) return
     const next = (): boolean => this.state.jobs.some(o => o !== j && o.dir === d && o.state === 'running')
     if (next()) return
-    const pids = procsUnder(d)
+    const keep = this.wakeGroups()                                // CODEX_RUNNER_WAKE: codex-wake run's groups are waited for, not strays
+    const free = (ps: number[]): number[] => {
+      if (!keep.size || !ps.length) return ps
+      const pg = new Map<number, number>()
+      for (const line of (spawnSync('ps', ['-axo', 'pid=,pgid='], { encoding: 'utf8', timeout: 10_000 }).stdout ?? '').split('\n')) {
+        const m = /^\s*(\d+)\s+(\d+)/.exec(line)
+        if (m) pg.set(Number(m[1]), Number(m[2]))
+      }
+      return ps.filter(p => !keep.has(pg.get(p) ?? -1))
+    }
+    const pids = free(procsUnder(d))
     if (!pids.length) return
     for (const p of pids) try { process.kill(p, 'SIGTERM') } catch {}
     this.log('warn', `${j.id}: ${pids.length} process(es) outlived it in ${d}: SIGTERM ${pids.join(', ')}`)
-    this.later(this.cfg.killGraceMs, () => { if (!next()) for (const p of procsUnder(d)) try { process.kill(p, 'SIGKILL') } catch {} })
+    this.later(this.cfg.killGraceMs, () => { if (!next()) for (const p of free(procsUnder(d))) try { process.kill(p, 'SIGKILL') } catch {} })
   }
   /** Onsen 0.29.2: codex takes work (members.takes_work), so a reply to its answer is a Call of its own. Declared once at start (its first status
    *  report makes the member: a 404 is asked again); an Onsen that does not know the field (400) is told once: follow-ups are then taken without a
@@ -1741,7 +1845,7 @@ export class CodexRunner {
     let c = this.state.sessions[j.key]
     if (c) return c
     let cid: string | null = j.source === 'person' && j.conversation_id ? j.conversation_id : null
-    if (!cid && !j.mail) try {                                      // a mail (WO-240) has no Onsen conversation: its folder is mail-<sender>/…
+    if (!cid && !j.mail && !j.wake) try {                                      // a mail (WO-240) has no Onsen conversation: its folder is mail-<sender>/…
       const r = j.source !== 'call' ? (j.message_id ? await this.onsen.req('GET', `/v1/messages/${encodeURIComponent(j.message_id)}`) : null)
         : j.call_id ? await this.onsen.req('GET', `/v1/calls/${encodeURIComponent(j.call_id)}`)
           : await this.onsen.req('GET', `/v1/calls?caller=${encodeURIComponent(j.caller ?? '')}&recipient=${encodeURIComponent(this.cfg.agent)}&limit=1`)
@@ -1749,7 +1853,7 @@ export class CodexRunner {
       if (typeof v === 'string' && v || typeof v === 'number') cid = String(v)
     } catch {}
     const dm = j.source !== 'call'
-    const top = folderOf(cid ?? (dm ? `dm-${j.chat}` : j.mail ? `mail-${j.caller}` : `call-${j.caller}`))
+    const top = folderOf(cid ?? (dm ? `dm-${j.chat}` : j.mail ? `mail-${j.caller}` : j.wake ? 'wake' : `call-${j.caller}`))
     const sub = dm ? 'dm' : j.thread_given || (j.thread && j.thread === this.cfg.homeThread) ? folderOf(j.thread!)
       : folderOf(j.call_id ? `call-${j.call_id}` : j.mail ? `mail-${j.mail.id}` : j.id)
     const dir = join(this.cfg.root, top, sub)
@@ -1830,6 +1934,7 @@ export class CodexRunner {
       env.TMUX_TMPDIR = dir
       env.TMPDIR = join(dir, 'tmp')
       env.CODEX_RUNNER_TMUX_LABEL = label
+      if (this.cfg.wake) { env.CODEX_WAKE_DIR = this.wakeDir(); env.CODEX_WAKE_SESSION = j.key }   // codex-wake: where, and which session
       if (this.shimDir) env.PATH = `${this.shimDir}:${env.PATH || '/usr/bin:/bin'}`
     }
     return env
@@ -2041,7 +2146,7 @@ export class CodexRunner {
       }
       // the files
       const ids: string[] = []
-      const noUploads = (j.source === 'person' && this.textOnly(j.conversation_id)) || !!j.mail     // WO-240: a mail's reply carries no files
+      const noUploads = (j.source === 'person' && this.textOnly(j.conversation_id)) || !!j.mail || !!j.wake   // WO-240: a mail's reply carries no files; a wake answers no one
       for (const rel of noUploads ? [] : (j.files ?? [])) {
         if (!j.uploads[rel]) {
           const name = rel === `last-${j.n}.txt` ? `${this.cfg.engine}-answer-${j.n}.md` : basename(rel)

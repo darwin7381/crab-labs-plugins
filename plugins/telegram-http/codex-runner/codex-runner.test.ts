@@ -20,6 +20,7 @@ import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { CodexRunner, MAIL_PROTOCOL, alertKey, cleanConfig, codexHomeReady, configFromEnv, declinesReply, lastUsed, madeBy, mailPrompt, procsUnder, readEvents, reposUnder, safeName, setupCodexHome, snapshot, socketsUnder, tmuxLabel, tmuxShim, unsavedWork, type Cfg } from './codex-runner.ts'
 import { checkObservation } from '../test-fixtures/status-v1-check.ts'
+import { readRegs, writeReg, parseDuration } from './codex-wake.ts'
 
 const FAKE = join(import.meta.dir, 'fake-codex.ts')
 const TOKEN = 'mesh_test_codex_runner'
@@ -2188,6 +2189,92 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     expect(ran[0]).toContain('alert 301')                                        // off: first in, first out, as before
     expect(ran[1]).toContain('呼叫')
   }, 30_000)
+})
+
+describe('CODEX_RUNNER_WAKE=1 (12-21, Nestor mesh 55048; Joey TG nestor:17576/17580): woken when background work ends, not at a guessed minute', () => {
+  const take = (over: Partial<Cfg> = {}) => setup({ take: true, takeRecheckMs: 150, ...over })
+  const starts = (log: () => any[]) => log().filter(x => x.ev === 'start')
+
+  test('the setting; durations', () => {
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_WAKE: '1' }).wake).toBe(true)
+    expect(configFromEnv({ HOME: '/x' }).wake).toBe(false)
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_WAKE: 'on' })).toMatchObject({ wake: false, wakeBad: 'on' })
+    expect([parseDuration('90s'), parseDuration('15m'), parseDuration('2h'), parseDuration('30'), parseDuration('48h'), parseDuration('soon')]).toEqual([90, 900, 7200, 30, 86400, null])
+  })
+
+  test('codex-wake: run starts the command in its own process group, its output and exit code kept; watch wants an absolute file or a pid; list; cancel; nothing without the runner\'s settings', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cw-'))
+    const env = { ...process.env, CODEX_WAKE_DIR: dir, CODEX_WAKE_SESSION: 't:codex#t-0a0b0c0d' }
+    const cli = (e: Record<string, string | undefined>, ...a: string[]) => spawnSync(process.execPath, [join(import.meta.dir, 'codex-wake.ts'), ...a], { env: e as any, encoding: 'utf8' })
+    const r1 = cli(env, 'run', '--label', 'build', '--timeout', '10m', '--', 'echo hi from the job; sleep 0.4; exit 3')
+    expect(r1.status).toBe(0)
+    const [reg] = readRegs(dir)
+    expect(reg).toMatchObject({ label: 'build', kind: 'run', session: 't:codex#t-0a0b0c0d' })
+    const pg = spawnSync('ps', ['-o', 'pgid=', '-p', String(reg!.pid)], { encoding: 'utf8' }).stdout.trim()
+    expect(Number(pg)).toBe(reg!.pid)                                           // its own process group: the run's end does not end it
+    await until(() => existsSync(reg!.exit_file!), 5_000, 'the exit file')
+    expect(readFileSync(reg!.exit_file!, 'utf8').trim()).toBe('3')
+    expect(readFileSync(reg!.log!, 'utf8')).toContain('hi from the job')
+    expect(cli(env, 'watch', '--file', 'relative/done').status).toBe(2)
+    expect(cli(env, 'watch', '--label', 'dc2', '--file', join(dir, 'done.flag')).status).toBe(0)
+    expect(cli(env, 'watch', '--pid', String(process.pid)).status).toBe(0)
+    expect(readRegs(dir).map(r => r.kind)).toEqual(['run', 'file', 'pid'])
+    expect(cli(env, 'list').stdout).toContain('dc2')
+    expect(cli(env, 'cancel', readRegs(dir)[2]!.id).status).toBe(0)
+    expect(readRegs(dir)).toHaveLength(2)
+    expect(cli({ ...process.env, CODEX_WAKE_DIR: undefined }, 'list').status).toBe(2)
+    expect(cli({ ...env, CODEX_WAKE_SESSION: undefined }, 'watch', '--pid', '123').status).toBe(2)
+  })
+
+  test('codex-wake run inside a run: the run ends, the stray reaper leaves the job alone (its command names the folder), and the session is woken with exit code 0', async () => {
+    const H = 'codex#t-0a0b0c0d'
+    const { onsen, cfg, codexLog } = take({ homeThread: H, wake: true, wakePollMs: 100, killGraceMs: 200 })   // the reaper looks 1.2 s after the run
+    onsen.mode = 'take'
+    onsen.call('702', 'nestor', 7020)
+    onsen.addItem('call', { text: 'WAKERUN:4 背景跑一支', msg_id: 7020 }, { from: 'nestor', call_id: '702' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => starts(codexLog).length === 2, 15_000, 'the wake after the background job')
+    const wr = codexLog().find(x => x.ev === 'wakerun')
+    expect(wr.status).toBe(0)
+    const woke = starts(codexLog)[1]
+    expect(woke.text).toContain('〔背景工作結束〕bg')
+    expect(woke.text).toContain('結束碼：0')
+    expect(woke.resume).toBeTruthy()
+    const dir = r.state.jobs[0]!.dir!
+    expect(readFileSync(join(dir, 'bg.out'), 'utf8').trim()).toBe('done')        // not reaped at the run's end
+  }, 40_000)
+
+  test('a registration of a session wakes that session: overdue once at its timeout, done once when it ends; the woken runs resume it and send nothing to anyone', async () => {
+    const H = 'codex#t-0a0b0c0d'
+    const { onsen, cfg, codexLog } = take({ homeThread: H, wake: true, wakePollMs: 100 })
+    onsen.mode = 'take'
+    onsen.call('701', 'nestor', 7010)
+    const c1 = onsen.addItem('call', { text: '開一支背景工作', msg_id: 7010 }, { from: 'nestor', call_id: '701' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => ['completed'].includes(onsen.items.get(c1)?.state), 10_000, 'the Call')
+    const sends = onsen.sends.length, records = onsen.records.length, puts = onsen.resultPuts.length
+    const wd = join(cfg.stateDir, 'wake'), flag = join(wd, 'job.done')
+    expect(existsSync(join(cfg.stateDir, 'bin', 'codex-wake'))).toBe(true)
+    const now = Date.now()
+    writeReg(wd, { id: 'w-test-1', label: 'replay 1311068', kind: 'file', file: flag, session: `t:${H}`,
+      registered_at: new Date(now - 60_000).toISOString(), deadline: new Date(now - 1_000).toISOString() })
+    await until(() => starts(codexLog).length === 2, 10_000, 'the overdue wake')
+    await Bun.sleep(600)
+    expect(starts(codexLog)).toHaveLength(2)                                    // overdue once, not every look
+    writeFileSync(flag, 'ok')
+    await until(() => starts(codexLog).length === 3, 10_000, 'the done wake')
+    const [, over, done] = starts(codexLog)
+    expect(over.text).toContain('〔背景工作逾時〕replay 1311068')
+    expect(done.text).toContain('〔背景工作結束〕replay 1311068')
+    expect(done.text).toContain('沒有人在等這一跑的回覆')
+    expect(over.resume).toBeTruthy(); expect(done.resume).toBeTruthy()          // the session that registered
+    await until(() => r.state.jobs.filter(j => j.kind === 'wake').every(j => j.state === 'done'), 10_000, 'both woken runs done')
+    expect(readRegs(wd)).toHaveLength(0)
+    expect(existsSync(join(wd, 'fired', 'w-test-1.json'))).toBe(true)
+    expect([onsen.sends.length, onsen.records.length, onsen.resultPuts.length]).toEqual([sends, records, puts])   // no answer anywhere
+  }, 40_000)
 })
 
 describe('WO-240: a mail on take (CODEX_RUNNER_MAIL=1; Joey TG mnemosyne:302: the runner never writes a reply on the model\'s behalf)', () => {
