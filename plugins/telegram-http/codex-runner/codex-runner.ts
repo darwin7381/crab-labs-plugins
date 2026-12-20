@@ -1015,6 +1015,39 @@ export class CodexRunner {
     this.later(1_000, () => void this.declareWork(0))
     if (this.cfg.keepMs > 0) this.later(60_000, () => void this.sweepLoop())
     if (this.cfg.wake) this.later(this.cfg.wakePollMs ?? 3000, () => this.wakeLoop())
+    this.later(2_000, () => this.controlLoop())
+  }
+  // ---------------------------------------------------------------- the operator's cancel (--cancel-queued)
+  /** <stateDir>/control/cancel-*.json, written by `--cancel-queued <sender>` (12-20, Nestor mesh 55222: his queued Calls carried orders he
+   *  had since replaced on the board): every job of that sender not started yet is not run; its Call's result says so (a runner note) and its
+   *  Item is completed. The file moves to control/done/ */
+  private controlLoop(): void {
+    try { this.controlTick() } catch (e) { this.log('warn', `control: ${e instanceof Error ? e.message : e}`) }
+    this.later(2_000, () => this.controlLoop())
+  }
+  controlTick(): void {
+    const dir = join(this.cfg.stateDir, 'control')
+    let names: string[] = []
+    try { names = readdirSync(dir).filter(n => /^cancel-.*\.json$/.test(n)).sort() } catch { return }
+    for (const n of names) {
+      let req: { from?: string; note?: string; at?: string } = {}
+      try { req = JSON.parse(readFileSync(join(dir, n), 'utf8')) } catch {}
+      const from = String(req.from ?? '').trim()
+      const hit = from ? this.state.jobs.filter(j => (j.state === 'queued' || j.state === 'lookup') && j.source === 'call' && !j.wake && j.caller === from) : []
+      const text = `（codex-runner）這一件沒有跑：${from} 在 ${req.at ?? this.iso()} 要求作廢還沒開始的呼叫${req.note ? `（${String(req.note).slice(0, 300)}）` : ''}。`
+      for (const j of hit) {
+        j.state = 'skipped'; j.why = text
+        this.log('info', `${j.id}: cancelled before it started (${from}${j.call_id ? `, Call ${j.call_id}` : ''})`)
+        this.changed(j)
+        void (async () => {
+          if (j.item_id) await this.settleUnrun(j.item_id, j.call_id ?? null, text, 'codex-runner: cancelled by its sender before it started')
+          this.changed(j)
+        })()
+      }
+      this.log('info', `control ${n}: ${hit.length} queued job(s) of ${from || '?'} cancelled: ${hit.map(j => j.id).join(', ') || 'none'}`)
+      try { mkdirSync(join(dir, 'done'), { recursive: true, mode: 0o700 }); renameSync(join(dir, n), join(dir, 'done', n)) } catch {}
+    }
+    if (names.length) this.pump()
   }
   // ---------------------------------------------------------------- CODEX_RUNNER_WAKE=1: woken when background work ends
   /** <stateDir>/wake: pending/ (what is waited for), fired/ (what woke a session), runs/ (codex-wake run's logs and exit codes) */
@@ -1693,17 +1726,21 @@ export class CodexRunner {
   }
   /** an alert that will not run: its Call's result says why (result only, the take way), then its Item completed. Never failed */
   private async mergeAlert(itemId: string, callId: string | null, into: string | null, schedule = false): Promise<void> {
+    await this.settleUnrun(itemId, callId, ALERT_MERGED(into, schedule), `codex-runner: merged into a newer ${schedule ? 'fire of the same schedule' : 'alert of the same monitor'} (CODEX_RUNNER_PRIORITY)`)
+  }
+  /** a taken item that will not run: its Call's result is the runner's note (result only, the take way), then its Item completed. Never failed */
+  private async settleUnrun(itemId: string, callId: string | null, text: string, note: string): Promise<void> {
     if (callId) for (let k = 0; k < 3; k++) {
       let r: Answer = null
-      try { r = await this.onsen.req('PUT', `/v1/calls/${encodeURIComponent(callId)}/state`, { result: { body: { format: 'markdown', text: ALERT_MERGED(into, schedule) } } }) } catch (e) { this.stats.last_error = String(e) }
+      try { r = await this.onsen.req('PUT', `/v1/calls/${encodeURIComponent(callId)}/state`, { result: { body: { format: 'markdown', text } } }) } catch (e) { this.stats.last_error = String(e) }
       if (r && r.status < 500) {
-        if (r.status !== 200) this.log('warn', `alert Call ${callId}: its merged note not taken (HTTP ${r.status}); completed anyway`)
+        if (r.status !== 200) this.log('warn', `Call ${callId}: its note not taken (HTTP ${r.status}); completed anyway`)
         break
       }
       await new Promise(res => setTimeout(res, Math.min(this.cfg.retryMs, 2_000)))
     }
     this.stats.ignored++
-    this.items.report(itemId, 'completed', { note: `codex-runner: merged into a newer ${schedule ? 'fire of the same schedule' : 'alert of the same monitor'} (CODEX_RUNNER_PRIORITY)` })
+    this.items.report(itemId, 'completed', { note })
   }
   /** CODEX_RUNNER_PRIORITY=1: alert jobs already taken and still queued (taken before the switch, or in one take): one monitor's older ones
    *  are merged into its newest, never run */
@@ -2839,6 +2876,16 @@ async function main(): Promise<void> {
   const cfg = configFromEnv()
   const args = process.argv.slice(2)
   const onsen = new Onsen(cfg.base, cfg.credentialFile)
+  if (args[0] === '--cancel-queued') {                              // the running runner cancels that sender's jobs not started yet (controlTick)
+    const from = (args[1] ?? '').trim()
+    if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(from)) { console.error('usage: --cancel-queued <sender> [note…]'); process.exit(2) }
+    const dir = join(cfg.stateDir, 'control'), f = join(dir, `cancel-${Date.now()}-${from}.json`)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    writeFileSync(f + '.tmp', JSON.stringify({ from, note: args.slice(2).join(' ').trim() || undefined, at: new Date().toISOString() }), { mode: 0o600 })
+    renameSync(f + '.tmp', f)
+    console.log(`asked: ${f} (the running runner picks it up within 2 s; its log says which jobs)`)
+    process.exit(0)
+  }
   if (args.includes('--setup')) {
     if (cfg.engine === 'agy') { console.log('Use agy login as the launchd user. No Codex home needed.'); return }
     for (const l of setupCodexHome(cfg, { force: args.includes('--force') })) console.log(l)

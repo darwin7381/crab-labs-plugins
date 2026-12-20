@@ -2264,6 +2264,33 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     for (const id of [c2, c3]) expect(onsen.reportsOf(id)).toEqual(['in_session', 'completed'])
   }, 40_000)
 
+  test('--cancel-queued <sender>: that sender\'s jobs not started yet are not run (a runner note as the result, the Item completed); the running one and another sender\'s go on', async () => {
+    const H = 'codex#t-0a0b0c0d'
+    const { onsen, cfg, codexLog } = take({ max: 1, homeThread: H, priority: true, mergeCalls: true })
+    onsen.mode = 'take'
+    for (const c of ['831', '832', '833', '834']) onsen.call(c, c === '834' ? 'sandwich-duke' : 'nestor', Number(c) * 10)
+    const c1 = onsen.addItem('call', { text: 'SLEEP:2 舊令在跑', msg_id: 8310 }, { from: 'nestor', call_id: '831' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => starts(codexLog).length === 1, 10_000, 'the first running')
+    const c2 = onsen.addItem('call', { text: '舊令二', msg_id: 8320 }, { from: 'nestor', call_id: '832' })
+    const c3 = onsen.addItem('call', { text: '舊令三', msg_id: 8330 }, { from: 'nestor', call_id: '833' })
+    const c4 = onsen.addItem('call', { text: '公爵的', msg_id: 8340 }, { from: 'sandwich-duke', call_id: '834' })
+    await until(() => [c2, c3, c4].every(id => onsen.items.get(id)?.state === 'claimed'), 3_000, 'taken')
+    const dir = join(cfg.stateDir, 'control')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'cancel-1-nestor.json'), JSON.stringify({ from: 'nestor', note: '現行的令在板上', at: '2026-12-20T20:30:00Z' }))
+    await until(() => [c1, c2, c3, c4].every(id => settled(onsen, id)()), 20_000, 'all settled')
+    const ran = starts(codexLog).map((x: any) => String(x.text ?? ''))
+    expect(ran).toHaveLength(2)
+    expect(ran[1]).toContain('公爵的'); expect(ran[1]).not.toContain('舊令二')
+    for (const [id, call] of [[c2, '832'], [c3, '833']] as const) {
+      expect(onsen.reportsOf(id)).toEqual(['completed'])
+      expect(onsen.resultPuts.find(p => p.call === call)!.body.result.body.text).toContain('要求作廢還沒開始的呼叫（現行的令在板上）')
+    }
+    expect(existsSync(join(dir, 'done', 'cancel-1-nestor.json'))).toBe(true)
+  }, 40_000)
+
   test('alerts already queued when the switch came on: one monitor\'s older ones are merged, never run; unset keeps first in, first out', async () => {
     const H = 'codex#t-0a0b0c0d'
     const { onsen, cfg, codexLog } = take({ max: 1, homeThread: H })
