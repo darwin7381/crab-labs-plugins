@@ -18,7 +18,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { CodexRunner, MAIL_PROTOCOL, alertKey, cleanConfig, codexHomeReady, configFromEnv, declinesReply, lastUsed, madeBy, mailPrompt, procsUnder, readEvents, reposUnder, safeName, setupCodexHome, snapshot, socketsUnder, tmuxLabel, tmuxShim, unsavedWork, type Cfg } from './codex-runner.ts'
+import { CodexRunner, MAIL_PROTOCOL, alertKey, usageWall, cleanConfig, codexHomeReady, configFromEnv, declinesReply, lastUsed, madeBy, mailPrompt, procsUnder, readEvents, reposUnder, safeName, setupCodexHome, snapshot, socketsUnder, tmuxLabel, tmuxShim, unsavedWork, type Cfg } from './codex-runner.ts'
 import { checkObservation } from '../test-fixtures/status-v1-check.ts'
 import { readRegs, writeReg, parseDuration } from './codex-wake.ts'
 
@@ -2316,6 +2316,32 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     expect(onsen.resultPuts.find(p => p.call === '842')!.body.result.body.text).toContain('Call 843')
     for (const c of ['844', '845', '846']) expect(onsen.resultPuts.find(p => p.call === c)).toBeTruthy()
   }, 40_000)
+
+  test('the account\'s usage limit: the run is not failed (no failure sent), it waits with what was merged into it; nothing new is taken or started until the time Codex gave; the member shows the blocker', async () => {
+    expect(usageWall("You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 27th, 2099 8:41 AM.", Date.now()))
+      .toBe(Date.parse('Dec 27, 2099 8:41 AM'))
+    expect(usageWall('the model said no', Date.now())).toBeNull()
+    const H = 'codex#t-0a0b0c0d'
+    const { onsen, cfg, codexLog } = take({ max: 2, homeThread: H, priority: true, mergeCalls: true })
+    onsen.mode = 'take'
+    onsen.call('851', 'nestor', 8510); onsen.call('852', 'nestor', 8520)
+    const c1 = onsen.addItem('call', { text: 'LIMIT 撞額度', msg_id: 8510 }, { from: 'nestor', call_id: '851' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => !!r.state.walled_until, 10_000, 'the wall')
+    expect(r.state.walled_until).toBe(new Date(Date.parse('Dec 27, 2099 8:41 AM')).toISOString())
+    expect(r.state.jobs[0]).toMatchObject({ state: 'queued' })                 // waits, not failed
+    expect(onsen.items.get(c1)?.state).toBe('claimed')                          // still held, not completed
+    expect(onsen.sends).toHaveLength(0)                                         // no failure told to the caller
+    expect(onsen.resultPuts).toHaveLength(0)
+    const c2 = onsen.addItem('call', { text: '新的呼叫', msg_id: 8520 }, { from: 'nestor', call_id: '852' })
+    await Bun.sleep(1_500)
+    expect(onsen.items.get(c2)?.state).toBe('waiting')                          // not taken while walled
+    expect(codexLog().filter(x => x.ev === 'start')).toHaveLength(1)            // nothing started again
+    const ob = onsen.observations.at(-1)
+    expect(ob.sessions[0].blockers[0]).toMatchObject({ reason: 'usage_limit', until: r.state.walled_until })
+    expect(checkObservation(Object.fromEntries(Object.entries(ob).filter(([k]) => k !== 'connector' && k !== 'held_item_ids')) as any)).toEqual([])
+  }, 30_000)
 
   test('alerts already queued when the switch came on: one monitor\'s older ones are merged, never run; unset keeps first in, first out', async () => {
     const H = 'codex#t-0a0b0c0d'

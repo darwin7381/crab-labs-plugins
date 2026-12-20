@@ -480,6 +480,8 @@ export type Job = {
   merged?: string[]; merged_into?: string
   /** WO-236: the messages this run answers, in order (this job's own first), for the prompt */
   parts?: Array<{ id: string; mid: string; at: string; text: string; context?: string[] }>
+  /** the job's own prompt before other jobs were merged into its run (restored when the run is stopped by the usage limit) */
+  own_text?: string
   /** WO-237: this job reads the answer to a Call this member made (that Call's id); its reaction goes where that Call was made for */
   answer_to?: string
   /** a schedule's run: the conversation its answer is also written into (CODEX_RUNNER_REPORT_CONVERSATION, set at intake) */
@@ -512,7 +514,10 @@ export type Job = {
 export type Sess = { dir: string; conversation_id: string | null; session_id: string | null; runs: number; thread: string | null; first_number: number | null }
 export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, Sess>; says: string[]
   span: { id: string; started_at: string; trigger: any } | null; last_turn: { id: string; outcome: 'done' | 'failed'; ended_at: string } | null
-  idle_since: string | null; last_activity_at: string | null } & ItemsState
+  idle_since: string | null; last_activity_at: string | null
+  /** the account's usage limit (12-20 22:59Z: 「You've hit your usage limit … try again at Dec 27th, 2026 8:41 AM」): nothing starts before
+   *  walled_until; nothing new is taken; the jobs it stopped wait, not failed */
+  walled_until?: string | null; walled_since?: string | null; walled_note?: string | null } & ItemsState
 const BUSY: ReadonlySet<JobState> = new Set(['starting', 'running', 'finishing'])
 const OPEN: ReadonlySet<JobState> = new Set(['lookup', 'queued', 'starting', 'running', 'finishing'])
 const KEEP_DONE = 200
@@ -650,6 +655,15 @@ export function wakePrompt(r: WakeReg, what: 'done' | 'overdue', o: { exit?: str
   return [...head, '', WAKE_FOOTER].join('\n')
 }
 export const WAKE_FOOTER = 'runner 在你用 codex-wake 登記的背景工作有了結果時叫醒你。沒有人在等這一跑的回覆，最後一段話不會送給任何人；接著做下一步，要讓誰知道就用你平常寄東西的方法。'
+/** the account's usage limit in a run's error (Codex: 「You've hit your usage limit. … try again at Dec 27th, 2026 8:41 AM」, the Mac's local
+ *  time): when it lifts (epoch ms; an hour from now when no time is given); null: not a usage limit */
+export function usageWall(error: string | null | undefined, now: number): number | null {
+  const e = String(error ?? '')
+  if (!/usage limit/i.test(e)) return null
+  const m = /try again at\s+(.+?)\.?\s*$/i.exec(e)
+  const t = m ? Date.parse(m[1]!.replace(/(\d+)(st|nd|rd|th)\b/, '$1')) : NaN
+  return Number.isFinite(t) && t > now ? t : now + 3_600_000
+}
 /** a key as a folder name */
 const folderOf = (s: string): string => s.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'conversation'
 const tail = (s: string, lines: number, chars: number): string => { const t = s.split('\n').slice(-lines).join('\n'); return t.length > chars ? '…' + t.slice(-chars) : t }
@@ -1016,6 +1030,10 @@ export class CodexRunner {
     if (this.cfg.keepMs > 0) this.later(60_000, () => void this.sweepLoop())
     if (this.cfg.wake) this.later(this.cfg.wakePollMs ?? 3000, () => this.wakeLoop())
     this.later(2_000, () => this.controlLoop())
+    if (this.walled()) {                                            // the usage limit from before the restart: still waiting for it to lift
+      this.log('warn', `the account's usage limit: nothing starts or is taken until ${this.state.walled_until}`)
+      this.later(Date.parse(this.state.walled_until!) - this.now() + 1_000, () => this.pump())
+    }
   }
   // ---------------------------------------------------------------- the operator's cancel (--cancel-queued)
   /** <stateDir>/control/cancel-*.json, written by `--cancel-queued <sender>` (12-20, Nestor mesh 55222: his queued Calls carried orders he
@@ -1639,6 +1657,7 @@ export class CodexRunner {
         this.log('warn', `item ${row.id} #${row.number}: kind ${row.kind} is not known here: left waiting`)
         return
     }
+    if (this.walled()) return                                       // the usage limit: left waiting in Onsen until it lifts
     if ((row.kind === 'alert' || row.kind === 'schedule') && this.cfg.priority) {   // PRIORITY: an alert or a schedule's fire waits its turn (takeAlerts)
       this.alertsWaiting.set(row.id, row)
       this.soonAlerts()
@@ -1770,10 +1789,37 @@ export class CodexRunner {
     }
   }
 
+  /** the account hit its usage limit in this run: the run and the jobs merged into it go back to waiting (not failed: nothing was done for
+   *  them, and their callers would be told a failure); nothing starts and nothing new is taken until it lifts, when one run tries again;
+   *  the member shows the usage_limit blocker until then */
+  private hitWall(j: Job, until: number, error: string): void {
+    const iso = new Date(until).toISOString()
+    const back = [j, ...(j.merged ?? []).map(id => this.state.jobs.find(y => y.id === id)).filter((x): x is Job => !!x)]
+    for (const x of back) {
+      x.state = 'queued'; x.merged_into = undefined; x.why = undefined; x.outcome = undefined; x.timed_out = undefined
+      if (x.own_text !== undefined) { x.text = x.own_text; x.own_text = undefined }
+      this.changed(x)
+    }
+    j.merged = undefined; j.parts = undefined
+    this.state.walled_since ??= this.iso()
+    this.state.walled_until = iso
+    this.state.walled_note = cut(error, 300)
+    this.closeSpanIfIdle('failed')
+    this.log('warn', `${j.id}: the account's usage limit (${cut(error, 200)}): ${back.length} job(s) wait; nothing starts or is taken until ${iso}`)
+    this.save()
+    this.obs.update(this.observation())
+    this.later(Math.max(1_000, until - this.now() + 1_000), () => this.pump())
+  }
+  /** before walled_until nothing starts and nothing new is taken */
+  walled(): boolean {
+    const u = this.state.walled_until ? Date.parse(this.state.walled_until) : NaN
+    return Number.isFinite(u) && u > this.now()
+  }
+
   // ---------------------------------------------------------------- at most N at once, one per conversation
   busy(): Job[] { return this.state.jobs.filter(j => BUSY.has(j.state)) }
   pump(): void {
-    if (this.stopped) return
+    if (this.stopped || this.walled()) return
     if (this.cfg.priority) this.collapseQueuedAlerts()
     const busy = this.busy()
     const keys = new Set(busy.map(j => j.key))
@@ -1811,6 +1857,7 @@ export class CodexRunner {
     const more = this.state.jobs.filter(x => x !== j && x.wake && x.key === j.key && x.state === 'queued')
     if (!more.length) return
     const body = (t: string) => t.endsWith(WAKE_FOOTER) ? t.slice(0, -WAKE_FOOTER.length).trimEnd() : t
+    j.own_text ??= j.text
     j.text = [...[j, ...more].map(x => body(x.text)), WAKE_FOOTER].join('\n\n')
     for (const x of more) { x.state = 'skipped'; x.why = `併進 ${j.id}（同一段 session 的叫醒一起跑）`; this.changed(x) }
     this.log('info', `${j.id}: ${more.length} more wake(s) of this session join this run: ${more.map(x => x.id).join(', ')}`)
@@ -1825,6 +1872,7 @@ export class CodexRunner {
     const more = this.state.jobs.filter(x => x !== j && x.key === j.key && x.state === 'queued' && this.mergeable(x))
     if (!more.length) return
     const head = (x: Job) => `── ${x.caller ?? '?'}${x.call_id ? `（Call ${x.call_id}` : '（'}，${x.received_at.slice(11, 16)}Z）──`
+    j.own_text ??= j.text
     j.text = [`〔這一跑一起處理 ${more.length + 1} 件，照到的順序〕`, ...[j, ...more].map(x => `${head(x)}\n${x.text}`),
       `這一跑的最後一段話，會當成上面每一件的結果和回覆，送給每一位找你的人（${[...new Set([j, ...more].map(x => x.caller))].join('、')}），所以要逐一回應每一件。`].join('\n\n')
     j.merged = [...(j.merged ?? []), ...more.map(x => x.id)]
@@ -1895,6 +1943,7 @@ export class CodexRunner {
       ? `這一跑的最後一段話，會當成上面每一${has('call') ? '通呼叫' : ''}${has('call') && has('schedule') ? '和每一' : ''}${has('schedule') ? '次排程' : ''}的結果${callers.length ? `，也回給 ${callers.join('、')}` : ''}，所以要逐一回應。`
         + `${has('alert') ? '警報不用回，照它指的地方處理。' : ''}${has('wake') ? '背景工作的通知沒有人在等回覆。' : ''}`
       : `${has('alert') ? '警報不用回，照它指的地方處理。' : ''}${WAKE_FOOTER}`
+    j.own_text ??= j.text
     j.text = [`〔這一跑一起處理 ${sorted.length} 件：呼叫、背景工作、排程、警報照這個順序〕`, ...sorted.map(section), foot].join('\n\n')
     j.merged = [...(j.merged ?? []), ...more.map(x => x.id)]
     for (const x of more) { x.state = 'skipped'; x.why = `併入 ${j.id}`; x.merged_into = j.id; x.started_at = this.iso(); this.changed(x) }
@@ -2330,10 +2379,13 @@ export class CodexRunner {
     }
     this.tmuxCleanup(j)                                             // after the one #dev continuation above: the job is over now
     this.later(this.cfg.killGraceMs + 1_000, () => this.reapStrays(j))   // after the group's SIGKILL: what left the group (Call 1197)
+    const wall = !agy && code !== 0 ? usageWall(ev.error, this.now()) : null
+    if (wall) return this.hitWall(j, wall, ev.error ?? '')         // the account's limit: the job waits, it did not fail
     const adopted = code === null && signal === null && !j.why
     const noLast = !!j.mail && !last                                // WO-240: a mail run that left no last message has nothing to reply: failed
     const ok = !j.timed_out && !j.why && !noLast && (!agy || agy.completed) && (adopted ? ev.completed && !!last : code === 0)
     if (ok) {
+      if (this.state.walled_until) { this.log('info', `${j.id}: completed: the usage limit has lifted`); this.state.walled_until = this.state.walled_since = this.state.walled_note = null }
       j.outcome = 'completed'
       j.result_text = last || '（Codex 沒有留下最後一則訊息）'
       const made = madeBy(j.dir!, j.before ?? {}, j.dev ? 'repo' : undefined)
@@ -2914,7 +2966,9 @@ export class CodexRunner {
     return { presence: 'online', presence_reason: null, lifecycle: 'ready', main_session_id: 'main',
       sessions: [{ id: 'main', kind: 'main', thread_id: null, activity: run ? 'running' : 'idle', activity_since: run ? s.span!.started_at : (s.idle_since ?? reported),
         turn: run ? { id: s.span!.id, started_at: s.span!.started_at, trigger: s.span!.trigger } : null,
-        doing: run ? { kind: 'tool', tool: this.cfg.engine === 'agy' ? 'agy -p' : TOOL, since: s.span!.started_at } : null, blockers: [], last_turn: s.last_turn }],
+        doing: run ? { kind: 'tool', tool: this.cfg.engine === 'agy' ? 'agy -p' : TOOL, since: s.span!.started_at } : null,
+        blockers: this.walled() ? [{ id: 'usage_limit', reason: 'usage_limit', since: s.walled_since ?? reported, until: s.walled_until!, menu_kind: null, assignee: null, action_id: null,
+          summary: `用量到上限，等到 ${s.walled_until!.slice(0, 16).replace('T', ' ')}Z` }] : [], last_turn: s.last_turn }],
       background: { agents: 0, shells: 0, tasks: busy.length, monitors: 0, ...(sendJobs ? { agent_details: jobRows(s.jobs, this.now(), detail) } : {}) },
       ...(this.accepts.has('capabilities') ? { capabilities: [] } : {}), // this runner has no peek responder
       queue: { pending: queued, unread_by_member: 0 },
