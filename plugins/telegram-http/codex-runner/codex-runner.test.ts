@@ -2332,7 +2332,33 @@ describe('CODEX_RUNNER_WAKE=1 (12-21, Nestor mesh 55048; Joey TG nestor:17576/17
     expect(runs).toHaveLength(2)
     for (const n of [1, 2, 3]) expect(runs[1].text).toContain(`〔背景工作結束〕job ${n}`)
     expect(runs[1].text.split('runner 在你用 codex-wake').length).toBe(2)          // the closing line once
-    expect(r.state.jobs.filter(j => j.kind === 'wake').map(j => j.state).sort()).toEqual(['done', 'skipped', 'skipped'])
+    expect(r.state.jobs.filter(j => j.kind === 'wake').map(j => j.state)).toEqual(['done'])   // one queued wake per session: the later ones joined it
+  }, 40_000)
+
+  test('wakes and a queued alert hold no slot a Call needs: a Call that comes in is taken at once and runs before the wakes (12-20 20:1xZ)', async () => {
+    const H = 'codex#t-0a0b0c0d'
+    const { onsen, cfg, codexLog } = take({ max: 2, homeThread: H, wake: true, priority: true, wakePollMs: 100 })
+    onsen.mode = 'take'
+    onsen.call('704', 'nestor', 7040); onsen.call('705', 'nestor', 7050)
+    const c1 = onsen.addItem('call', { text: 'SLEEP:2.5 一件長的', msg_id: 7040 }, { from: 'nestor', call_id: '704' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => starts(codexLog).length === 1, 10_000, 'the first Call running')
+    const wd = join(cfg.stateDir, 'wake'), now = Date.now()
+    for (const n of [1, 2, 3, 4, 5]) {
+      const f = join(wd, `d-${n}`)
+      writeFileSync(f, 'ok')
+      writeReg(wd, { id: `w-slot-${n}`, label: `job ${n}`, kind: 'file', file: f, session: `t:${H}`, registered_at: new Date(now).toISOString(), deadline: new Date(now + 3600_000).toISOString() })
+    }
+    await until(() => r.state.jobs.some(j => j.wake), 5_000, 'the wakes queued')
+    await Bun.sleep(400)
+    expect(r.state.jobs.filter(j => j.wake && j.state === 'queued')).toHaveLength(1)   // one queued wake for the session, all five in it
+    const c2 = onsen.addItem('call', { text: 'SLEEP:0.2 放行令', msg_id: 7050 }, { from: 'nestor', call_id: '705' })
+    await until(() => onsen.items.get(c2)?.state === 'claimed', 3_000, 'the new Call taken while the first still runs')
+    await until(() => starts(codexLog).length === 3, 15_000, 'the release, then the wakes')
+    const ran = starts(codexLog).map((x: any) => String(x.text ?? ''))
+    expect(ran[1]).toContain('放行令')
+    for (const n of [1, 2, 3, 4, 5]) expect(ran[2]).toContain(`〔背景工作結束〕job ${n}`)
   }, 40_000)
 
   test('a registration of a session wakes that session: overdue once at its timeout, done once when it ends; the woken runs resume it and send nothing to anyone', async () => {

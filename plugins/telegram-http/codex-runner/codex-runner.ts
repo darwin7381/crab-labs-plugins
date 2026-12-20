@@ -1060,6 +1060,15 @@ export class CodexRunner {
   }
   /** a run of the session that registered (its key), started by the runner itself: no Onsen item, no Call, no answer sent anywhere */
   private wakeJob(r: WakeReg, what: 'done' | 'overdue', text: string): void {
+    // one queued wake per session: a later one joins it (the run reads them all), and a wake never holds a slot a Call needs (openSlots)
+    const queued = this.state.jobs.find(x => x.wake && x.key === r.session && x.state === 'queued')
+    if (queued) {
+      const body = (t: string) => t.endsWith(WAKE_FOOTER) ? t.slice(0, -WAKE_FOOTER.length).trimEnd() : t
+      queued.text = [body(queued.text), body(text), WAKE_FOOTER].join('\n\n')
+      this.log('info', `${queued.id}: wake (${what}) ${r.id} 「${r.label}」 joins it (session ${r.session})`)
+      this.changed(queued)
+      return
+    }
     const thread = r.session.startsWith('t:') ? r.session.slice(2) : null
     const j: Job = { id: `j${++this.state.seq}`, source: 'call', kind: 'wake', key: r.session, thread, thread_given: !!thread, text, attachments: [],
       state: 'queued', received_at: this.iso(), call_id: null, number: null, caller: this.cfg.agent, wake: { id: r.id, label: r.label, what } }
@@ -1524,7 +1533,14 @@ export class CodexRunner {
     if (!this.stopped) this.changed()
   }
   /** jobs that hold a slot: the Calls taken but not started count, so a Call is taken only when it can start (queued stays Onsen's waiting) */
-  private openSlots(): number { return this.cfg.max - this.state.jobs.filter(j => OPEN.has(j.state)).length }
+  private openSlots(): number { return this.cfg.max - this.state.jobs.filter(j => OPEN.has(j.state) && !j.wake).length }
+  /** CODEX_RUNNER_PRIORITY=1: the slots a person's message, a Call or a mail can take: an alert or a schedule waiting to start holds none of
+   *  them (it would wait behind every Call anyway), nor does a wake (a local job, not an Onsen item). 12-20 20:1xZ: 17 wakes and an alert
+   *  queued held every slot, and Nestor's Calls (one a real-money release) stayed waiting in Onsen for 45 minutes */
+  private highSlots(): number {
+    const lowKind = (j: Job) => j.kind === 'alert' || j.kind === 'scheduled'
+    return this.cfg.max - this.state.jobs.filter(j => OPEN.has(j.state) && !j.wake && (BUSY.has(j.state) || !lowKind(j))).length
+  }
   /** CODEX_RUNNER_PRIORITY=1: the slots an alert or a schedule may not take (one, when there is more than one): a person's message, a Call or a
    *  mail that comes in always finds a slot, and runs as soon as the job in its session ends */
   private reserved(): number { return this.cfg.priority && this.cfg.max > 1 ? 1 : 0 }
@@ -1592,7 +1608,7 @@ export class CodexRunner {
     if (row.kind === 'message' || row.kind === 'control') {
       if (row.edit_of_item_id) return this.settleRow(row, 'completed', `person_edit of message ${p.message_id ?? '?'} (item ${row.edit_of_item_id})`)
       if (p.form_id != null && p.say !== true) return this.settleRow(row, 'completed', `form ${p.form_id}: a form answer, not a message`)
-    } else if (this.openSlots() <= (row.kind === 'schedule' ? this.reserved() : 0)) return   // stays waiting (queued in Onsen) until a job ends (after() looks again)
+    } else if ((this.cfg.priority && row.kind !== 'schedule' && row.kind !== 'alert' ? this.highSlots() : this.openSlots()) <= (row.kind === 'schedule' ? this.reserved() : 0)) return   // stays waiting (queued in Onsen) until a job ends (after() looks again)
     if (!(await this.takeRows([row])).has(row.id)) return
     await this.takeWork(this.items.takeGiven(row.id) ?? row)
   }
@@ -1719,8 +1735,9 @@ export class CodexRunner {
     let free = this.cfg.max - busy.length
     // PRIORITY: a person's message, a Call, a mail before alerts and schedules (each group in the order it came; a schedule is not starved by
     // alerts, nor an alert by schedules)
+    // and a person's message, a Call, a mail before the member's own wakes (12-20 20:1xZ: Nestor's release order behind 17 wakes)
     const low = (j: Job) => j.kind === 'alert' || j.kind === 'scheduled'
-    const order = this.cfg.priority ? [...this.state.jobs.filter(j => !low(j)), ...this.state.jobs.filter(low)] : this.state.jobs
+    const order = this.cfg.priority ? [...this.state.jobs.filter(j => !low(j) && !j.wake), ...this.state.jobs.filter(j => !!j.wake), ...this.state.jobs.filter(low)] : this.state.jobs
     for (const j of order) {
       if (free <= 0) break
       if (j.state !== 'queued' || keys.has(j.key)) continue
