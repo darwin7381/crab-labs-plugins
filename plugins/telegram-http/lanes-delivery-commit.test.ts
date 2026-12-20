@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createMain, type MainEnv } from './lanes-main.ts'
@@ -30,6 +30,82 @@ function fixture() {
   const submit = () => main.mainEvent({event:'UserPromptSubmit',pid:123,session_id:sid,prompt_id:'p',dids:['one']})
   return {main,env,submit,gen,db,root,file,journal,offers,notif}
 }
+
+const toolRow = (id: string) => ({ type: 'assistant', sessionId: sid, promptId: 'p', isSidechain: false,
+  message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Read', input: {} }] } })
+
+async function waitingForMain() {
+  const { main, env, journal, root, notif } = fixture()
+  const transcript = join(root, 'main.jsonl'), logs: string[] = []
+  const turn = { pid: 123, session_id: sid, prompt_id: 'p' }
+  await main.mainEvent({ ...turn, event: 'UserPromptSubmit', transcript_path: transcript })
+  env.log = (_, text) => { if (text.startsWith('lanes: pull ')) logs.push(text) }
+  journal.write('msg', 'one', 'queued', { kind: 'joey', via: 'tg', notif })
+  const post = (tool_use_id?: string, extra = {}) =>
+    main.mainEvent({ ...turn, event: 'PostToolUse', tool_name: 'Read', tool_use_id, ...extra })
+  return { main, env, journal, root, transcript, logs, turn, post }
+}
+
+test('PostToolUse without agent_id and with the main prompt cannot pull a message into a background agent', async () => {
+  const { main, env, journal, root, transcript, logs, turn, post } = await waitingForMain()
+  const child = join(root, 'child.jsonl'), id = 'toolu_0123456789'
+  writeFileSync(transcript, JSON.stringify(toolRow('toolu_012345other')) + '\n')
+  writeFileSync(child, JSON.stringify({ ...toolRow(id), isSidechain: true }) + '\n')
+  let lookups = 0
+  env.mailboxForDigest = () => { lookups++; return null }
+  expect((await post(id, { has_agent_type: true })).additionalContext).toBeUndefined()
+  await main.mainEvent({ ...turn, event: 'PreToolUse', transcript_path: child })
+  expect((await post(id, { transcript_path: child })).additionalContext).toBeUndefined()
+  expect(main.currentGen()?.transcript_path).toBe(transcript)
+  expect(journal.get('msg', 'one')?.state).toBe('queued')
+  expect(lookups).toBe(0)
+  expect(logs).toHaveLength(2)
+  expect(logs[0]).toContain('BLOCKED event=PostToolUse tool_use_id=toolu_012345 agent_id=false agent_type=true check=not_found')
+  expect(logs.join(' ')).not.toContain(id)
+  expect((await post('toolu_012345other')).additionalContext).toContain('one')
+  expect(journal.get('msg', 'one')).toMatchObject({ state: 'bound', prompt_id: 'p', via_pull: true })
+})
+
+test('PostToolUse pulls once at a main assistant tool_use, even with a large intervening tool result', async () => {
+  const { journal, transcript, logs, post } = await waitingForMain()
+  const id = 'toolu_123456main'
+  writeFileSync(transcript, [toolRow(id), { type: 'user', message: { content: 'x'.repeat(300_000) } }].map(r => JSON.stringify(r) + '\n').join(''))
+  expect((await post(id)).additionalContext).toContain('one')
+  expect(journal.get('msg', 'one')).toMatchObject({ state: 'bound', via_pull: true, prompt_id: 'p' })
+  expect(logs).toHaveLength(1)
+  expect(logs[0]).toContain('event=PostToolUse tool_use_id=toolu_123456 agent_id=false agent_type=false check=main')
+  expect((await post(id)).additionalContext).toBeUndefined()
+})
+
+test('PostToolUse with an unreadable transcript leaves the message for Stop', async () => {
+  const { main, journal, logs, turn, post } = await waitingForMain()
+  expect((await post('toolu_missing')).additionalContext).toBeUndefined()
+  expect(journal.get('msg', 'one')?.state).toBe('queued')
+  expect(logs[0]).toContain('BLOCKED event=PostToolUse')
+  expect(logs[0]).toContain('check=unreadable')
+  expect((await main.mainEvent({ ...turn, event: 'Stop', phase: 'check' })).block).toContain('one')
+  expect(journal.get('msg', 'one')).toMatchObject({ state: 'bound', via_pull: true })
+  expect(logs).toHaveLength(2)
+  expect(logs[1]).toContain('event=Stop tool_use_id=- agent_id=false agent_type=false check=not_required')
+})
+
+test('PostToolUse requires a complete main tool_use within the bounded tail, never a textual match', async () => {
+  const { journal, transcript, logs, post } = await waitingForMain()
+  const id = 'toolu_234567child', row = toolRow(id)
+  const decoys = [row, { padding: 'x'.repeat(2 * 1024 * 1024) }, { ...row, isSidechain: true }, { ...row, agentId: 'child' },
+    { ...row, type: 'user' }, { ...row, message: { role: 'assistant', content: [
+      { type: 'text', text: id }, { type: 'tool_result', tool_use_id: id }, { type: 'tool_use', id: 'different', input: { id } },
+    ] } }]
+  writeFileSync(transcript, decoys.map(r => JSON.stringify(r) + '\n').join('') + JSON.stringify(row))
+  expect((await post(id)).additionalContext).toBeUndefined()
+  appendFileSync(transcript, '\n')
+  expect((await post()).additionalContext).toBeUndefined()
+  expect((await post(id, { sub: true, has_agent_id: true })).additionalContext).toBeUndefined()
+  expect(journal.get('msg', 'one')?.state).toBe('queued')
+  expect(logs[1]).toContain('check=missing_id')
+  expect(logs[2]).toContain('agent_id=true agent_type=false check=subagent')
+  expect((await post(id)).additionalContext).toContain('one')
+})
 
 test('review3 6 an unavailable stream records no wake, publishes no offer and can retry', async () => {
   const {main,env,journal,notif} = fixture()
