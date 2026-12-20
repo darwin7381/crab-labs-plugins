@@ -1,3 +1,4 @@
+import { mainHookFields } from './test-fixtures/main-tool.ts'
 // WO-137 甲 (telegram-http 1.41.1, Chiron's ticket): 「等得起」 means batched, not held until the deadline. 11-24 14:09Z → 18:21Z: of 9 cards that could wait,
 // 4 were never told their main (atlas #11276 / #11278, cards 14:49:28Z / 14:49:30Z, deadline 11-25 12:00Z: the due wake would have come at 11:45Z, 21 h later;
 // lynceus #11248; epeius #11307). A card the main has not been told about yet waits at most LANES_DEFER_MAX_WAIT_S (2700 s) from the agent's earliest such
@@ -131,7 +132,7 @@ type Main = { pid: number; sid: string; hook: (event: string, o?: object) => Pro
 async function mainUp(): Promise<Main> {
   const p = Bun.spawn(['sleep', '600']); procs.push(p)
   const sid = randomUUID(); writeFileSync(join(dir, 'main-expected'), sid); open.add(`mcp-${p.pid}`); L.__noteMcpPid(`mcp-${p.pid}`, p.pid)
-  const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: p.pid, session_id: sid, ...o } as any)
+  const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: p.pid, session_id: sid, ...mainHookFields(event, join(dir, sid + '.jsonl')), ...o } as any)
   await hook('SessionStart', { source: 'startup' })
   return { pid: p.pid, sid, hook, kill: async () => { await hook('SessionEnd'); p.kill('SIGKILL') } }
 }

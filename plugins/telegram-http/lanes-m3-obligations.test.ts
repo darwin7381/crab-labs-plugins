@@ -1,3 +1,4 @@
+import { mainToolUse } from './test-fixtures/main-tool.ts'
 import { stateChanges } from './lanes-retention.ts'
 // M3, the event record with obligations (lanes-events.ts + the lane tools in lanes.ts). Every lane outbound tool call is a request to meet an
 // obligation of its event: an open one is met, a raise (line → decision) is accepted, a repeat of a met one is refused with what is still open.
@@ -581,7 +582,7 @@ async function mainTurnWith(evIds: string[], joey?: { id: string; text: string }
   const proc = Bun.spawn(['sleep', '600'])
   const sid = `00000000-0000-4000-8000-${String(proc.pid).padStart(12, '0')}`
   writeFileSync(join(dir, 'main-expected'), sid)
-  await L.__mainEvent({ event: 'SessionStart', pid: proc.pid, session_id: sid })
+  await L.__mainEvent({ event: 'SessionStart', pid: proc.pid, session_id: sid, transcript_path: join(dir, proc.pid + '.jsonl') })
   const prompt = `p-pl2-${Math.random()}`
   const dids = L.__main().items(r => r.state !== 'done' && r.kind !== 'digest' && [...evIds, ...(joey ? [`tg-1-${joey.id}`] : [])].includes(String(r.event))).map(r => r.id)
   await L.__mainEvent({ event: 'UserPromptSubmit', pid: proc.pid, prompt_id: prompt, dids })
@@ -618,7 +619,7 @@ test('002l D16, PL2 G06 / B02 / E01: the main\'s reply is a request against the 
   M1joey: {
     const meta = { chat_id: '1', message_id: '1020', user: 'joey_lab' }
     await L.routeEvent({ id: 'tg-1-1020', source: 'telegram', from: 'joey', text: '今天怎樣？', meta, verified: true, notif: { method: 'notifications/claude/channel', params: { content: '今天怎樣？', meta } } } as any)
-    await L.__mainEvent({ event: 'PostToolUse', pid: m.pid, prompt_id: m.prompt, tool_name: 'Bash' })   // pulled into the same turn
+    await L.__mainEvent({ event: 'PostToolUse', pid: m.pid, prompt_id: m.prompt, tool_name: 'Bash', ...mainToolUse(join(dir, m.pid + '.jsonl')) })   // pulled into the same turn
     expect(L.mainReplyTier({ reply_to: '1020' })).toBeNull()                                 // it quotes Joey's message: it answers him, ordinary
     expect(L.mainReplyTier({})?.events ?? []).not.toContain('tg-1-1020')                     // a report that quotes nothing is about the hand-overs (B3 below)
     L.mainReplied(null, 1021, '1020')
@@ -1213,7 +1214,7 @@ test('002q T7-R / A05: a reply without reply_to meets every event of the turn wh
   for (const q of [{ id: '3106', text: 'mock-api 健康嗎？' }, { id: '3107', text: '昨天新進幾張工單？' }]) {   // two more questions of Joey's, pulled into the same turn
     const meta = { chat_id: '1', message_id: q.id, user: 'joey_lab' }
     await L.routeEvent({ id: `tg-1-${q.id}`, source: 'telegram', from: 'joey', text: q.text, meta, verified: true, notif: { method: 'notifications/claude/channel', params: { content: q.text, meta } } } as any)
-    await L.__mainEvent({ event: 'PostToolUse', pid: m.pid, prompt_id: m.prompt, tool_name: 'Bash' })
+    await L.__mainEvent({ event: 'PostToolUse', pid: m.pid, prompt_id: m.prompt, tool_name: 'Bash', ...mainToolUse(join(dir, m.pid + '.jsonl')) })
   }
   const joeys = ['tg-1-3101', 'tg-1-3106', 'tg-1-3107']
   for (const id of joeys) expect(ob(id, 'joey')).toMatchObject({ state: 'handed' })        // Joey's message to the main owes him a line, handed to the main

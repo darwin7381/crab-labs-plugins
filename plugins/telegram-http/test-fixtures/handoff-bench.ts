@@ -1,3 +1,4 @@
+import { mainHookFields } from './main-tool.ts'
 // Run from a connector checkout with Bun. Optionally pass another telegram-http
 // directory to drive exactly the same hooks against the pre-release implementation.
 import { sameKey, scheduledProblems, summaries } from './handoff-cases.ts'
@@ -36,7 +37,8 @@ try {
     status: 'running', transcript: join(root, 'lane.jsonl'), runs: 1 } as any
   const M = L.__main(), E = L.__events()
   L.__noteMcpPid('fixture', process.pid)
-  const hook = (event: string, args: object = {}) => L.__mainEvent({ event, session_id: sid, pid: process.pid, prompt_id: 'p' + turn, ...args })
+  const hook = (event: string, args: object = {}) => L.__mainEvent({ event, session_id: sid, pid: process.pid, prompt_id: 'p' + turn,
+    ...mainHookFields(event, join(root, 'main.jsonl')), ...args })
   assert((await hook('SessionStart', { source: 'startup' })).accepted)
   const pending: string[] = []
   type Route = 'mail' | 'call' | 'feed' | 'scheduled' | 'watch' | 'alert' | 'halt' | 'human' | 'joey'

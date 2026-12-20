@@ -1,3 +1,4 @@
+import { mainHookFields } from './main-tool.ts'
 // Seed the legacy journal, then switch binaries on the same directory with
 // automatic migration. The receiving daemon must find Joey's duty from the delivery alone.
 import assert from 'node:assert/strict'
@@ -60,7 +61,8 @@ if (phase === 'seed') {
   const rows = M.items(r => r.state === 'queued' && r.kind !== 'digest')
   for (const row of rows) assert(E.mainObs(row.event).some(o => o.kind === 'joey'), 'missing Joey report on ' + row.event)
   L.__noteMcpPid('fixture', process.pid)
-  const hook = (event: string, args: object = {}) => L.__mainEvent({ event, session_id: sid, pid: process.pid, prompt_id: 'p', ...args })
+  const hook = (event: string, args: object = {}) => L.__mainEvent({ event, session_id: sid, pid: process.pid, prompt_id: 'p',
+    ...mainHookFields(event, join(dir, 'main.jsonl')), ...args })
   assert((await hook('SessionStart', { source: 'startup' })).accepted)
   await M.pump()
   await hook('UserPromptSubmit', { dids: delivered.flatMap(n => n.meta.did.split(',')) })

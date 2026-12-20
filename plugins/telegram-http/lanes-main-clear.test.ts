@@ -1,3 +1,4 @@
+import { mainHookFields } from './test-fixtures/main-tool.ts'
 import { afterEach, expect, setSystemTime, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync } from 'node:fs'
@@ -29,7 +30,7 @@ function bench() {
   }
   const m = createMain(env)
   m.initMain()
-  const hook = (event: string, more = {}) => m.mainEvent({ event, pid, session_id: sid, prompt_id: 'new', ...more })
+  const hook = (event: string, more = {}) => m.mainEvent({ event, pid, session_id: sid, prompt_id: 'new', ...mainHookFields(event, join(dir, sid + '.jsonl')), ...more })
   const clear = () => hook('SessionStart', { source: 'clear' })
   const add = (kind: 'handoff' | 'joey' | 'peer', content: string) =>
     m.enqueue(kind, { method: 'notifications/claude/channel', params: { content, meta: { kind } } })

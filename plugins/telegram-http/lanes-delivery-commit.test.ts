@@ -1,3 +1,4 @@
+import { mainToolUse } from './test-fixtures/main-tool.ts'
 import { afterEach, expect, test } from 'bun:test'
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -27,16 +28,17 @@ function fixture() {
   main.initMain()
   cleanups.push(async()=>{ await main.stop(); journal.close(); rmSync(root,{recursive:true,force:true}) })
   const notif = {method:'notifications/claude/channel',params:{content:'one',meta:{}}}
-  const submit = () => main.mainEvent({event:'UserPromptSubmit',pid:123,session_id:sid,prompt_id:'p',dids:['one']})
-  return {main,env,submit,gen,db,root,file,journal,offers,notif}
+  const transcript = join(root, 'main.jsonl')
+  const submit = () => main.mainEvent({event:'UserPromptSubmit',pid:123,session_id:sid,prompt_id:'p',dids:['one'],transcript_path:transcript})
+  return {main,env,submit,gen,db,root,file,journal,offers,notif,transcript}
 }
 
 const toolRow = (id: string) => ({ type: 'assistant', sessionId: sid, promptId: 'p', isSidechain: false,
   message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Read', input: {} }] } })
 
 async function waitingForMain() {
-  const { main, env, journal, root, notif } = fixture()
-  const transcript = join(root, 'main.jsonl'), logs: string[] = []
+  const { main, env, journal, root, notif, transcript } = fixture()
+  const logs: string[] = []
   const turn = { pid: 123, session_id: sid, prompt_id: 'p' }
   await main.mainEvent({ ...turn, event: 'UserPromptSubmit', transcript_path: transcript })
   env.log = (_, text) => { if (text.startsWith('lanes: pull ')) logs.push(text) }
@@ -89,10 +91,26 @@ test('PostToolUse with an unreadable transcript leaves the message for Stop', as
   expect(logs[1]).toContain('event=Stop tool_use_id=- agent_id=false agent_type=false check=not_required')
 })
 
+test('PostToolUse cannot register its own proof when it is the first hook after a missed SessionStart', async () => {
+  const { main, env, journal, notif, root } = fixture()
+  await main.mainEvent({ event: 'SessionEnd', pid: 123, session_id: sid })
+  env.memberState = () => 'busy'
+  const logs: string[] = []
+  env.log = (_, text) => logs.push(text)
+  journal.write('msg', 'one', 'queued', { kind: 'joey', via: 'tg', notif })
+  const call = mainToolUse(join(root, 'unregistered.jsonl'))
+  const reply = await main.mainEvent({ event: 'PostToolUse', pid: 123, session_id: sid, prompt_id: 'p', ...call })
+  expect(reply.additionalContext).toBeUndefined()
+  expect(main.currentGen()?.transcript_path).toBeFalsy()
+  expect(journal.get('msg', 'one')?.state).toBe('queued')
+  expect(logs.some(line => line.includes('BLOCKED event=PostToolUse') && line.includes('check=no_transcript'))).toBe(true)
+})
+
 test('PostToolUse requires a complete main tool_use within the bounded tail, never a textual match', async () => {
   const { journal, transcript, logs, post } = await waitingForMain()
   const id = 'toolu_234567child', row = toolRow(id)
   const decoys = [row, { padding: 'x'.repeat(2 * 1024 * 1024) }, { ...row, isSidechain: true }, { ...row, agentId: 'child' },
+    { ...row, sessionId: 'another' }, { ...row, promptId: 'another' }, { ...row, message: { ...row.message, role: 'user' } },
     { ...row, type: 'user' }, { ...row, message: { role: 'assistant', content: [
       { type: 'text', text: id }, { type: 'tool_result', tool_use_id: id }, { type: 'tool_use', id: 'different', input: { id } },
     ] } }]
@@ -166,11 +184,11 @@ test('review4 5 a rejected in_session at 19.9 s cannot leave a bound item with n
 })
 
 test('review4 4 rejected pull wake rolls back bound and the next hook delivers the content once', async () => {
-  const {main,env,submit,db,journal,file,notif} = fixture()
+  const {main,env,submit,db,journal,file,notif,transcript} = fixture()
   await submit()
   journal.write('msg','one','queued',{kind:'joey',via:'tg',notif})
   db.exec("CREATE TRIGGER reject BEFORE INSERT ON transitions WHEN NEW.rec='wake' BEGIN SELECT RAISE(ABORT,'reject'); END")
-  const hook = {event:'PostToolUse',pid:123,session_id:sid,prompt_id:'p',tool_name:'Read'}
+  const hook = {event:'PostToolUse',pid:123,session_id:sid,prompt_id:'p',tool_name:'Read',...mainToolUse(transcript)}
   await expect(main.mainEvent(hook)).rejects.toThrow('reject')
   await main.stop()
   journal.close()
@@ -276,13 +294,13 @@ for (const state of ['bound','offered','wake']) test('review3 '+(state==='bound'
 })
 
 for (const busy of [true,false]) test('review5 5 hook never replays a failed pull, busy='+busy, async () => {
-  const {main,env,submit,db,root,journal,notif} = fixture()
+  const {main,env,submit,db,root,journal,notif,transcript} = fixture()
   await submit()
   const {receiver,attempts} = claimFixture(root), failures:unknown[] = []
   env.itemReceiver = ()=>({...receiver,receive:async()=>({given:new Set(['i'])})} as any)
   env.deliveryFailure = e=>failures.push(e)
   journal.write('msg','one','queued',{kind:'joey',via:'tg',notif,onsen_items:[{kind:'control',onsen_item_id:'i'}]})
-  const hook = {event:'PostToolUse',pid:123,session_id:sid,prompt_id:'p',tool_name:'Read'}
+  const hook = {event:'PostToolUse',pid:123,session_id:sid,prompt_id:'p',tool_name:'Read',...mainToolUse(transcript)}
   if (busy) {
     const store = journal['store']!, original = store.writePull.bind(store)
     let first = true
@@ -401,15 +419,15 @@ for (const grouped of [false,true]) test('review5 2 preliminary Stop spool rejec
 })
 
 for (const stop of [false,true]) test('review5 5 first hook after clear rolls back with '+(stop?'stop_held':'clear_first'), async ()=>{
-  const {main,journal:j,db,notif} = fixture()
+  const {main,journal:j,db,notif,transcript} = fixture()
   const base = {pid:123,session_id:'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',prompt_id:'p'}
-  await main.mainEvent({...base,event:'SessionStart',source:'clear'})
+  await main.mainEvent({...base,event:'SessionStart',source:'clear',transcript_path:transcript})
   await main.mainEvent({...base,event:'UserPromptSubmit'})
   expect(main.currentGen()?.clear_first).toBe(base.session_id)
   j.write('msg','one','queued',{kind:'joey',via:'tg',notif})
   const condition = stop ? "json_extract(NEW.fields,'$.stop_held')=1" : "json_type(NEW.fields,'$.clear_first')='null'"
   db.exec(`CREATE TRIGGER reject BEFORE INSERT ON transitions WHEN NEW.rec='main' AND ${condition} BEGIN SELECT RAISE(ABORT,'reject'); END`)
-  const hook = {...base,event:stop?'Stop':'PostToolUse',tool_name:'Read'}
+  const hook = {...base,event:stop?'Stop':'PostToolUse',tool_name:'Read',...(!stop && mainToolUse(transcript))}
   await expect(main.mainEvent(hook)).rejects.toThrow('reject')
   expect(j.get('msg','one')?.state).toBe('queued')
   expect(main.currentGen()?.clear_first).toBe(base.session_id)

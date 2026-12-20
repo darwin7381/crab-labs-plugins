@@ -1,3 +1,4 @@
+import { mainToolUse } from './test-fixtures/main-tool.ts'
 import { stateChanges } from './lanes-retention.ts'
 import { connectorId } from './onsen-take.ts'
 import { ItemWrites } from './onsen-item-writes.ts'
@@ -123,7 +124,8 @@ async function connectedMain(setup?: (root: string) => Record<string, string>, a
   const headers = { Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json' }
   const hook = async (event: string, more = {}) => {
     const resp = await fetch(d.base + '/lanes/main-event', { method: 'POST', headers,
-      body: JSON.stringify({ event, pid, session_id: sid, prompt_id: turn, transcript_path: transcript, ...more }) })
+      body: JSON.stringify({ event, pid, session_id: sid, prompt_id: turn, transcript_path: transcript,
+        ...(event === 'PostToolUse' && mainToolUse(transcript)), ...more }) })
     expect(resp.status).toBe(200)
     return resp.json()
   }
@@ -1128,13 +1130,14 @@ test('settled 59 in the daemon: only the background turn that receives a carrier
   await d.restart()
   await waitFor(() => d.log().includes('onsen take: started') && d.f.calls.filter(c => c.query.get('limit') === '1').length >= 2)
   expect(resume.state).toBe('waiting')
-  await hook('UserPromptSubmit', 'told', { source: 'task-notification', dids: [] })
+  const transcript = join(d.root, 'main.jsonl')
+  await hook('UserPromptSubmit', 'told', { source: 'task-notification', dids: [], transcript_path: transcript })
   const session = new Client({ name: 'resume-main', version: '1' }, { capabilities: {} })
   clean.push(() => session.close())
   await session.connect(new StreamableHTTPClientTransport(new URL(d.base + '/mcp')))
   const carrier = d.f.add('deliver-with-line')
   await waitFor(() => d.journal().some(l => l.rec === 'msg' && l.onsen_items?.[0]?.onsen_item_id === carrier.id))
-  const reply = await hook('PostToolUse', 'told', { tool_name: 'Read' })
+  const reply = await hook('PostToolUse', 'told', { tool_name: 'Read', ...mainToolUse(transcript) })
   expect(reply.additionalContext).toContain(resume.payload.text)
   expect(resume.state).toBe('waiting')
   await hook('Stop', 'told', { phase: 'final' })
@@ -2441,12 +2444,13 @@ for (const take of [false, true]) test('C2 message, wall and wake reports on ' +
   const hook = (event: string, extra = {}) => daemonPost(d.base, '/lanes/main-event',
     { event, session_id: sid, pid: process.pid, prompt_id: 'c2-turn', ...extra })
   expect((await hook('SessionStart', { source: 'startup' })).accepted).toBe(true)
-  await hook('UserPromptSubmit')
+  const transcript = join(d.root, 'main.jsonl')
+  await hook('UserPromptSubmit', { transcript_path: transcript })
   await waitFor(() => d.f.calls.some(c => c.path.endsWith('/observation') && c.body.presence === 'online'))
   const row = d.f.add('wall-message', 'message')
   if (!take) await daemonPost(d.base, '/onsen/person', { kind: 'person_message', seq: row.number, payload: row.payload })
   await waitFor(() => d.journal().some(r => r.rec === 'msg' && r.kind === 'joey'))
-  await hook('PostToolUse', { tool_name: 'Read' })
+  await hook('PostToolUse', { tool_name: 'Read', ...mainToolUse(transcript) })
   await waitFor(() => d.journal().some(r => r.rec === 'msg' && r.state === 'bound' && r.prompt_id === 'c2-turn'))
   await hook('StopFailure', { error: 'rate_limit' })
 

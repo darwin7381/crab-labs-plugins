@@ -1,3 +1,4 @@
+import { mainHookFields } from './test-fixtures/main-tool.ts'
 // WO-128 (telegram-http 1.39.0): what can wait does not wake the main (Chiron's ticket; Joey TG chiron:2081, 2083, 2095). A lane uses toward its main the
 // same three lines as toward a colleague: nothing to do → record; the main must decide and it can wait → its mailbox, the main is not woken; it cannot wait
 // → wake the main, saying what breaks or who is waiting. decide_later and mailbox_card take `urgent_because`; without it the card can wait: its hand-over
@@ -136,7 +137,7 @@ type Main = { pid: number; sid: string; hook: (event: string, o?: object) => Pro
 async function mainUp(source = 'startup'): Promise<Main> {
   const p = Bun.spawn(['sleep', '600']); procs.push(p)
   const sid = randomUUID(); writeFileSync(join(dir, 'main-expected'), sid); open.add(`mcp-${p.pid}`); L.__noteMcpPid(`mcp-${p.pid}`, p.pid)
-  const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: p.pid, session_id: sid, ...o } as any)
+  const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: p.pid, session_id: sid, ...mainHookFields(event, join(dir, sid + '.jsonl')), ...o } as any)
   await hook('SessionStart', { source })
   return { pid: p.pid, sid, hook, kill: async () => { await hook('SessionEnd'); p.kill('SIGKILL') } }
 }

@@ -1,3 +1,4 @@
+import { mainToolUse } from './test-fixtures/main-tool.ts'
 import { stateChanges } from './lanes-retention.ts'
 // WO-201 (Chiron resend audit 2026-11-27, design.md rule 3; inventory L5, L6, L7, L18; Joey TG chiron:2864 「所以該做好的是你的無意義過度重送機制？／都給我想清楚」):
 // an item is offered to the main again only when a fact says the last offer did not reach a turn that completed. A compaction, a resume, a new session,
@@ -210,7 +211,7 @@ test('WO-201 (d): a compaction in the middle of a turn, before the model said an
   expect(state(id2)).toBe('queued')
   await M().tick()
   expect(offers.length).toBe(k)                                                            // nothing offered into a running turn
-  const r = await hook(g, 'PostToolUse', { prompt_id: p, tool_name: 'Read' })
+  const r = await hook(g, 'PostToolUse', { prompt_id: p, tool_name: 'Read', ...mainToolUse(g.tr) })
   expect(r.additionalContext).toContain('d2: 順便看一下錯誤率')
   expect(row(id2)).toMatchObject({ state: 'bound', prompt_id: p, via_pull: true })
   await hook(g, 'Stop', { prompt_id: p, phase: 'final' })
@@ -408,7 +409,7 @@ test('WO-201 (h2): a non-account StopFailure after the model answered: an interr
   const late = await joey('h2b: 順便看磁碟')
   expect(state(late)).toBe('queued')
   await hook(g, 'PreToolUse', { prompt_id: p, tool_name: 'Bash' })
-  expect((await hook(g, 'PostToolUse', { prompt_id: p, tool_name: 'Bash' })).additionalContext).toContain('h2b: 順便看磁碟')   // pulled
+  expect((await hook(g, 'PostToolUse', { prompt_id: p, tool_name: 'Bash', ...mainToolUse(g.tr) })).additionalContext).toContain('h2b: 順便看磁碟')   // pulled
   await hook(g, 'StopFailure', { prompt_id: p, error: 'server_error', reason: 'API Error: 529 overloaded' })
   expect(row(id)).toMatchObject({ state: 'queued', reason: 'interrupted', cut_by: 'stop_failure:server_error' })
   expect(row(id).fails).toBeUndefined(); expect(row(id).fail_retry_at).toBeUndefined()
@@ -504,10 +505,11 @@ test('WO-201 (j): the transcript has nothing after the binding yet (its last sec
   await hook(g, 'PostToolUse', { prompt_id: p, tool_name: 'mcp__plugin_telegram-http_telegram-http__react' })
   const pulled = await joey('j2: 還有，順便問他週五有空嗎')                                  // comes while the turn runs: queued, pulled at the next boundary
   await hook(g, 'PreToolUse', { prompt_id: p, tool_name: 'Read' })
-  expect((await hook(g, 'PostToolUse', { prompt_id: p, tool_name: 'Read' })).additionalContext).toContain('j2: 還有')
+  const read = mainToolUse(g.tr), beforePull = readFileSync(g.tr, 'utf8')
+  expect((await hook(g, 'PostToolUse', { prompt_id: p, tool_name: 'Read', ...read })).additionalContext).toContain('j2: 還有')
   expect(row(pulled)).toMatchObject({ state: 'bound', prompt_id: p, via_pull: true })
   await hook(g, 'PreToolUse', { prompt_id: p, tool_name: 'Bash' })                         // after the pull: maybe still the response that was streaming
-  expect(readFileSync(g.tr, 'utf8').trim().split('\n').length).toBe(1)                     // nothing in the transcript after the binding
+  expect(readFileSync(g.tr, 'utf8')).toBe(beforePull)                     // nothing in the transcript after the binding
   await kill(g)                                                                            // 0.6 s later
   expect(row(id)).toMatchObject({ state: 'queued', reason: 'interrupted', cut_by: 'gen_end', output_by: 'hook:PreToolUse' })
   expect(row(id).cuts).toBe(1)
@@ -648,7 +650,7 @@ test('WO-S2: two mid-turn deaths leave one full 22-message handoff until the reg
   await hook(g, 'UserPromptSubmit', { prompt_id, dids: [first] })
   const ids = [first]
   for (const text of texts.slice(1)) ids.push(await joey(text))
-  await hook(g, 'PostToolUse', { prompt_id, tool_name: 'Read' })
+  await hook(g, 'PostToolUse', { prompt_id, tool_name: 'Read', ...mainToolUse(g.tr) })
   await hook(g, 'PreToolUse', { prompt_id, tool_name: 'Read' })
   answers(g)
   await kill(g)
@@ -690,7 +692,7 @@ test('WO-S2: one session switch notice groups the previews by output and keeps o
   const first = await joey('開始了'), before = sent.length
   await hook(g, 'UserPromptSubmit', { prompt_id, dids: [first] })
   const pulled = await joey('還沒開始')
-  await hook(g, 'PostToolUse', { prompt_id, tool_name: 'Read' })
+  await hook(g, 'PostToolUse', { prompt_id, tool_name: 'Read', ...mainToolUse(g.tr) })
   for (const id of [first, pulled]) L.__journal().write('msg', id, 'bound', { cuts: 1 })
   await hook(g, 'SessionEnd', { reason: 'clear' })
   expect(sent.slice(before)).toHaveLength(1)

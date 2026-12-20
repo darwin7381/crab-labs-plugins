@@ -1,3 +1,4 @@
+import { mainToolUse } from './test-fixtures/main-tool.ts'
 import { stateChanges } from './lanes-retention.ts'
 // WO-157c: an Esc-held item rides a different turn, and a person's item never leads a wake.
 import { appendRow, interruptRow } from './test-fixtures/turn-interrupt.ts'
@@ -22,7 +23,8 @@ async function bench(pid = PID, overrides: Partial<MainEnv> = {}) {
   const M = createMain(E)
   M.initMain()
   await M.mainEvent({ event: 'SessionStart', pid, session_id: SID, transcript_path: transcript, source: 'startup' })
-  const hook = (event: string, o: Record<string, unknown> = {}) => M.mainEvent({ event, pid, session_id: SID, ...o } as any)
+  const hook = (event: string, o: Record<string, unknown> = {}) => M.mainEvent({ event, pid, session_id: SID,
+    ...(event === 'PostToolUse' && !o.sub && mainToolUse(transcript)), ...o } as any)
   const send = async (kind: 'joey' | 'peer', text: string): Promise<string> => {
     const mid = String(++nm)
     const meta = kind === 'joey' ? { chat_id: '1', message_id: mid, user: 'joey' } : { chat_id: 'eve', user: 'eve', btcc_msg_id: mid }
@@ -69,6 +71,9 @@ test('Esc, then a new message: offered within the same pump, the cut item riding
   const p = `p-${++np}`
   const r = await b.hook('UserPromptSubmit', { prompt_id: p, dids: b.dids(n) })
   expect(r.additionalContext).toContain(INTERRUPTED_LINE)
+  expect(b.logs.filter(line => line.startsWith('lanes: pull '))).toEqual([
+    'lanes: pull event=UserPromptSubmit tool_use_id=- agent_id=false agent_type=false check=not_required',
+  ])
   expect(r.additionalContext).toContain('數 60 秒的 sha256')
   expect([b.row(a).state, b.row(c).state]).toEqual(['bound', 'bound'])
   expect([b.row(a).prompt_id, b.row(c).prompt_id]).toEqual([p, p])

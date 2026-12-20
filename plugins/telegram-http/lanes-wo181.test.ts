@@ -1,3 +1,4 @@
+import { mainHookFields } from './test-fixtures/main-tool.ts'
 import { stateChanges } from './lanes-retention.ts'
 // WO-181 (the plugin half) in M1 (lanes-main.ts) with the real MentionCards (onsen-mentions.ts) against a stand-in Onsen answer: the unread mentions ride
 // the main's deliveries with the digest, in the same place and the same go.
@@ -55,7 +56,7 @@ async function startMain(): Promise<Gen> {
   await M().pump()
   return g
 }
-const hook = (g: Gen, event: string, o: object = {}) => L.__mainEvent({ event, pid: g.pid, session_id: g.sid, ...o })
+const hook = (g: Gen, event: string, o: object = {}) => L.__mainEvent({ event, pid: g.pid, session_id: g.sid, ...mainHookFields(event, join(dir, g.sid + '.jsonl')), ...o })
 let nj = 0
 async function joey(text: string): Promise<string> {
   const id = ++nj + 700, meta = { chat_id: '1', message_id: String(id), user: 'joey_lab' }

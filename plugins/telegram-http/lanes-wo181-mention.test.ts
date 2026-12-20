@@ -1,3 +1,4 @@
+import { mainToolUse } from './test-fixtures/main-tool.ts'
 import { stateChanges } from './lanes-retention.ts'
 // WO-181 (Chiron 06:19Z, the 45-minute ceiling for mentions): Onsen puts an inbox item of kind `mention` (only a post_id; one while one is not taken)
 // when it makes a mention notification for an agent. The wake table's one rule `mention`: to the main, batched (the decision cards' window) — it never
@@ -105,12 +106,12 @@ test('a mention item is a notice, not a call (Chiron WO-175 lab 08:42Z, lab msg 
   expect((it.notif as any).params.meta.line).toBeUndefined()
   expect((it.notif as any).params.content).toBe(mentionItemText({ refs: { post_id: 300958 } }))
   // pulled into a turn it is told as the digest is (only for the main to know), not as a message to handle
-  const p = `p-m-${++turns}`
-  await L.__mainEvent({ event: 'UserPromptSubmit', pid, prompt_id: p })
+  const p = `p-m-${++turns}`, transcript = join(dir, 'main.jsonl')
+  await L.__mainEvent({ event: 'UserPromptSubmit', pid, prompt_id: p, transcript_path: transcript })
   process.env.LANES_DEFER_MAX_WAIT_S = '1'
   try {
     await new Promise(res => setTimeout(res, 1100))
-    const r = await L.__mainEvent({ event: 'PostToolUse', pid, prompt_id: p, tool_name: 'Bash', tool_input: {}, tool_response: '' }) as any
+    const r = await L.__mainEvent({ event: 'PostToolUse', pid, prompt_id: p, ...mainToolUse(transcript), tool_name: 'Bash', tool_input: {}, tool_response: '' }) as any
     const ctx = String(r?.additionalContext ?? '')
     expect(ctx).toContain('〔點名你的動態〕')
     expect(ctx).not.toContain('<channel')

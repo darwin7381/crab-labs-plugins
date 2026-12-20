@@ -1,3 +1,4 @@
+import { mainHookFields } from './main-tool.ts'
 // Run in two separate daemons' module contexts. Load the reader and its
 // dependencies from the checkout under test, never from the seeding process.
 import assert from 'node:assert/strict'
@@ -72,7 +73,8 @@ if (phase !== 'seed') {
   while (rows()[0]?.state === 'queued' && Date.now() < deadline) await Bun.sleep(5)
   assert.equal(L.__main().mainPhase(), 'idle')
   const dids = offers.map(n => n.meta.did)
-  const hook = (event: string, extra = {}) => L.__mainEvent({ event, pid: process.pid, prompt_id: 'watch', ...extra })
+  const hook = (event: string, extra = {}) => L.__mainEvent({ event, pid: process.pid, prompt_id: 'watch',
+    ...mainHookFields(event, join(root, 'main.jsonl')), ...extra })
   await hook('UserPromptSubmit', { dids })
   await hook('PostToolUse', { tool_name: 'Bash' })
   const { PeerDeliveries } = await load('onsen-peer-deliveries.ts')

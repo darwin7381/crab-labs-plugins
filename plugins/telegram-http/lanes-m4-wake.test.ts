@@ -1,3 +1,4 @@
+import { mainHookFields } from './test-fixtures/main-tool.ts'
 import { stateChanges } from './lanes-retention.ts'
 // M4, the one wake rule: the main is woken iff M2 says it is idle AND M3 has something owed to the main that M1 has not done; waking IS M1 offering
 // that item. Everything else is information and rides the next offer or pull (the digest). The failures of class C (002b, 002d, 002m aid c, 002n E02,
@@ -48,7 +49,7 @@ const g = { pid: proc.pid, mcp: `mcp-${proc.pid}` }
 writeFileSync(join(dir, 'main-expected'), sid)
 open.add(g.mcp); L.__noteMcpPid(g.mcp, g.pid)
 await L.__mainEvent({ event: 'SessionStart', pid: g.pid, session_id: sid })
-const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: g.pid, session_id: sid, ...o })
+const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: g.pid, session_id: sid, ...mainHookFields(event, join(dir, sid + '.jsonl')), ...o })
 let np = 0, n = 0
 const P = () => `p4-${++np}`
 const mk = (from: string, text: string) => ({ id: `mesh-m4-${++n}`, source: 'mesh', from, verified: true, text, meta: {}, notif: { method: 'notifications/claude/channel', params: { content: text, meta: {} } } } as any)
