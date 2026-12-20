@@ -11,8 +11,10 @@
 //             take code (TakeMode, ItemPeek, ItemReceiver): on pull the above, unchanged; on take the pull and the forms inbox stop and Items are
 //             taken by id, each reported once from the state file's outbox (items.ts): in_session at the job's start, completed at its end (after
 //             its Call's result landed, result-only). A Call is taken when a slot is free, else it waits in Onsen; a message always; not work is
-//             settled with no job; a mail is left waiting. Claims renewed by the status report (held_item_ids); a restart resumes them, a claim
-//             that lapsed is taken again for the same job.
+//             settled with no job; a mail is left waiting, unless CODEX_RUNNER_MAIL=1 (WO-240): then it is taken as a Call is, opened (read) when
+//             its job starts, the run's last message sent back verbatim as the reply unless its first line is 不回信 (the runner never writes a
+//             reply itself: Joey TG mnemosyne:302), then checked off; a failed run neither replies nor checks it off. Claims renewed by the
+//             status report (held_item_ids); a restart resumes them, a claim that lapsed is taken again for the same job.
 //   person    (WO-196 stage one, Onsen 0.33.0 person_message / 0.35.0 new-style writes) a person's message (a bridge carried it in from Telegram,
 //             or the page wrote it) comes on the same inbox as an item of kind `person_message`: a job as a page `say` is (the same session, folder,
 //             run, delivery facts), its text possibly empty (a photo with no caption), its attachments fetched when they have a url and named in the
@@ -45,7 +47,8 @@
 //             with doing {kind: tool, tool: "codex exec"} while any item is being worked on, else idle; offline at a clean stop.
 //   restart   a run the state file says is running: its process still alive → followed to its end; gone → completed when its events show the turn
 //             completed and the last message is there, else failed with a note. Reports a restart interrupted are sent again (each is idempotent).
-//   scope     never starts anything on its own, never reads a mailbox, never posts on the wall; the credential goes only to Onsen and is never logged.
+//   scope     never starts anything on its own, reads its mailbox only with CODEX_RUNNER_MAIL=1 (a mail Item on take, above), never posts on the
+//             wall; the credential goes only to Onsen and is never logged.
 //   answers   every item it runs gets its answer back to the caller (Chiron WO-184 08:49Z: a reply_to follow-up's answer reached no one): the incoming
 //             no_reply means the caller owes Codex no answer, never that Codex's answer is kept back. With Onsen 0.29.2 Codex takes work
 //             (members.takes_work, declared at start): a reply to its answer is a Call like any other (accepted, running, completed, its files).
@@ -138,6 +141,11 @@ export type Cfg = {
   take?: boolean
   /** tests: the take probe's recheck delays capped at this (TakeMode waits 45–60 s between probes) */
   takeRecheckMs?: number
+  /** CODEX_RUNNER_MAIL=1 (WO-240; Joey TG mnemosyne:302 「禁止這種程式產生的假回覆」): on take, a `mail` Item is work as a Call is: opened (read)
+   *  when its job starts, its run's last message sent back as the reply unless it begins 不回信, then checked off. Unset or 0: left waiting */
+  mail?: boolean
+  /** CODEX_RUNNER_MAIL was set to something other than 0 or 1 (named once at start; off) */
+  mailBad?: string | null
   log?:(level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
 }
 /** the #dev repo shortcuts: name → local path (Chiron mesh 13257: a shortcut, never a list that refuses the others) */
@@ -206,6 +214,8 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     homeThreadBad: (env.CODEX_RUNNER_HOME_THREAD ?? '').trim() && !THREAD_RE.test(env.CODEX_RUNNER_HOME_THREAD!.trim()) ? env.CODEX_RUNNER_HOME_THREAD!.trim().slice(0, 60) : null,
     reportConversation: /^[A-Za-z0-9_-]{1,64}$/.test((env.CODEX_RUNNER_REPORT_CONVERSATION ?? '').trim()) ? env.CODEX_RUNNER_REPORT_CONVERSATION!.trim() : null,
     take: switchOn(env.ONSEN_TAKE, agent),
+    mail: (env.CODEX_RUNNER_MAIL ?? '').trim() === '1',
+    mailBad: /^(0|1)?$/.test((env.CODEX_RUNNER_MAIL ?? '').trim()) ? null : env.CODEX_RUNNER_MAIL!.trim().slice(0, 60),
     tmuxBin: tmuxBinOf(env), tmuxRoot: ((env.CODEX_RUNNER_TMUX_ROOT ?? '').trim() || '/tmp').replace(/\/+$/, '') || '/tmp',
     model: /^[A-Za-z0-9._:-]{1,80}$/.test((env.CODEX_RUNNER_MODEL ?? '').trim()) ? env.CODEX_RUNNER_MODEL!.trim() : null,
     effort: effort(env.CODEX_RUNNER_EFFORT),
@@ -379,6 +389,11 @@ export type Job = {
   item_id?: string
   /** WO-212: the answer written into a person's conversation (the completed report's response_message_ids) */
   answer_mid?: string
+  /** WO-240 (CODEX_RUNNER_MAIL=1): the mailbox mail this job handles (kind mail, source call): its id; who sent it, its title and ticket (the
+   *  open); the reply (its mail id), or why Onsen refused it, or declined (the run's last message began 不回信); reply_tries: replies sent
+   *  whose outcome was not known (no answer, 5xx, a restart), so the next attempt first asks Onsen whether it is there */
+  mail?: { id: string; from?: string; title?: string; ticket?: string | null; reply_id?: string; reply_refused?: string; declined?: boolean
+    reply_tries?: number }
   updated_at?: string; first_started_at?: string
   before?: Record<string, string>
   outcome?: 'completed' | 'failed'; result_text?: string; files?: string[]; skipped_files?: string[]
@@ -472,6 +487,29 @@ export function contextOf(p: Record<string, any>): string[] {
   if (typeof p.reply_quote === 'string' && p.reply_quote.trim()) out.push(`（引用其中這一段：「${cut(p.reply_quote.trim(), 1000)}」）`)
   if (typeof p.forward_from === 'string' && p.forward_from.trim()) out.push(`（轉傳自 ${cut(p.forward_from.trim(), 200)}）`)
   return out
+}
+/** WO-240: what the runner tells a mail run about the protocol (Joey TG mnemosyne:302: the runner never writes a reply on the model's behalf;
+ *  whether to reply, and what, is the model's own decision) */
+export const MAIL_PROTOCOL = 'runner 已經替你打開這封信（寄件人看到已讀），跑完替你勾掉。照信處理。要不要回寄件人由你決定：要回，這一跑最後一段話就是回信，'
+  + 'runner 原文寄回這封信；不用回，最後一段的第一行只寫「不回信」（後面可寫原因），runner 不寄任何東西。不要用別的方法另外回這封信。'
+/** WO-240: a mail as the run reads it (GET /mail/<id>'s fields; ticket: the number of its board ticket, if any; replyPolicy: v1's
+ *  reply_policy, null when v1 did not answer: then no_reply decides). Facts and the protocol only: no reply text */
+export function mailPrompt(m: { id: string | number; from: string; title: string; ask?: string | null; body: string; deadline?: string | null
+  reply_to_id?: string | number | null; no_reply?: boolean }, o: { ticket?: string | null; replyPolicy?: string | null } = {}): string {
+  const wants = o.replyPolicy ? o.replyPolicy === 'required' : m.no_reply !== true
+  return [`〔信 #${m.id}〕寄件人：${m.from}｜標題：${m.title}`,
+    ...(m.ask ? [`要你：${m.ask}`] : []),
+    ...(o.ticket ? [`工單：WO-${o.ticket}`] : []),
+    ...(m.deadline ? [`期限：${m.deadline}`] : []),
+    ...(m.reply_to_id != null && String(m.reply_to_id) !== '' ? [`回覆 #${m.reply_to_id}`] : []),
+    wants ? '寄件人要你回' : '寄件人標了不用回',
+    '── 內文 ──', m.body, '── 內文完 ──', '', MAIL_PROTOCOL].join('\n')
+}
+/** WO-240: the run's last message declines to reply: its first non-empty line, without markdown decoration (* _ # > ` and spaces) and a
+ *  trailing colon, starts with 不回信 */
+export function declinesReply(text: string): boolean {
+  const first = text.split('\n').find(l => l.trim()) ?? ''
+  return first.replace(/[*_#>`\s]/g, '').replace(/[：:]+$/, '').startsWith('不回信')
 }
 /** a key as a folder name */
 const folderOf = (s: string): string => s.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'conversation'
@@ -802,6 +840,9 @@ export class CodexRunner {
     else if (this.cfg.homeThreadBad) this.log('warn', `CODEX_RUNNER_HOME_THREAD=${JSON.stringify(this.cfg.homeThreadBad)} is no thread (<agent>#t-<hex>): ignored, a new session per item`)
     if (this.cfg.reportConversation) this.log('info', `a schedule's run also reports into conversation ${this.cfg.reportConversation} (CODEX_RUNNER_REPORT_CONVERSATION)`)
     else if ((process.env.CODEX_RUNNER_REPORT_CONVERSATION ?? '').trim()) this.log('warn', `CODEX_RUNNER_REPORT_CONVERSATION is no conversation id: ignored, a schedule's run reports to nobody`)
+    if (this.cfg.mail) this.log('info', `mail: a mail Item is work as a Call is: opened when its job starts, the run's last message sent back as the reply unless it begins 不回信, then checked off (CODEX_RUNNER_MAIL=1)`
+      + (this.cfg.take ? '' : `; ${this.cfg.agent} is not on take (ONSEN_TAKE unset): a mail bell on the pull is acked and left, as before`))
+    else if (this.cfg.mailBad) this.log('warn', `CODEX_RUNNER_MAIL=${JSON.stringify(this.cfg.mailBad)} is not 1: ignored, a mail is left waiting`)
     const notReady = codexHomeReady(this.cfg)
     if (notReady) this.log('error', `${notReady}: every item fails with this note until it is there`)
     else if (this.cfg.engine === 'agy') this.log('info', `Agy runs with the inherited home and ${this.cfg.sandbox === 'danger-full-access' ? '--dangerously-skip-permissions' : '--sandbox --mode auto'}`)
@@ -947,7 +988,6 @@ export class CodexRunner {
       if (c) answering = await this.answersOwnCall(c)                // a new Call that answers one this member made: its own Call, run where that one was made
     }
     const n = Number.isInteger(p.msg_id) ? p.msg_id : Number.isInteger(it.refs?.btcc_msg_id) ? it.refs!.btcc_msg_id as number : null
-    const thread = threadOf(it as any)
     // a reply to Codex's answer (reply_to_id) is no Call in Onsen (it answers no Call Codex made): it is the caller's next item in that thread
     const followUp = !callId && it.kind === 'peer_call' && p.reply_to_id != null
     let why: string | null = null
@@ -964,8 +1004,7 @@ export class CodexRunner {
     const atts: Att[] = Array.isArray((it as any).attachments) ? (it as any).attachments.map((a: any) => ({ name: a?.name ?? null, mime: a?.mime ?? null, kind: a?.kind ?? null, url: a?.url ?? null })) : []
     // the session: the item's thread's, else the home thread's (CODEX_RUNNER_HOME_THREAD), else a new one (a new thread). A follow-up with no
     // thread its caller's daemon could fill in: the home thread's, or a new session
-    const home = thread ? null : this.cfg.homeThread ?? null
-    const t = thread ?? home ?? newThread(this.cfg.agent)
+    const { thread, home, t } = this.sessionThread(it as any)
     const j: Job = { id: `j${++this.state.seq}`, source: 'call', key: `t:${t}`, thread: t, thread_given: !!thread, text: String(p.text ?? ''), attachments: atts,
       state: callId || followUp ? 'queued' : 'lookup', received_at: this.iso(), call_id: callId, number: n, caller: it.sender, kind: it.kind ?? 'peer_call',
       no_reply: (it as any).no_reply === true || p.no_reply === true, hop: Number.isInteger(p.hop) && p.hop > 0 ? p.hop : 0 }
@@ -989,6 +1028,13 @@ export class CodexRunner {
     if (!callId) this.later(this.cfg.lookupDelayMs, () => void this.lookup(j))
     this.pump()
     return 'delivered'
+  }
+  /** the session an agent's item belongs to: its own thread (payload.thread / refs.thread), else the home thread (CODEX_RUNNER_HOME_THREAD),
+   *  else a new thread (a new session) */
+  private sessionThread(it: { payload?: Record<string, unknown>; refs?: Record<string, unknown> | null }): { thread: string | null; home: string | null; t: string } {
+    const thread = threadOf(it)
+    const home = thread ? null : this.cfg.homeThread ?? null
+    return { thread, home, t: thread ?? home ?? newThread(this.cfg.agent) }
   }
   /** a peer_call that came without its Call id (Onsen makes it in /send's transaction, or its sweep within 30 s): asked once; none → not a Call */
   private async lookup(j: Job): Promise<void> {
@@ -1131,6 +1177,28 @@ export class CodexRunner {
     this.changed(j)
     this.pump()
   }
+  /** WO-240 (CODEX_RUNNER_MAIL=1): a `mail` Item → a job as a Call is (its session: the item's thread, else the home thread, else a new one).
+   *  The mail itself is opened when the job starts (openMail); one mail is one run, never merged with others. With no mail_id there is nothing
+   *  to open: no job (routeItem settles the Item completed) */
+  private takeMail(row: InboxItem): void {
+    const mid = row.mail_id != null ? String(row.mail_id).trim() : ''
+    if (!mid) {
+      this.stats.ignored++
+      this.log('warn', `item ${row.id} #${row.number}: a mail from ${row.from} with no mail_id: nothing to open, completed with no job`)
+      return
+    }
+    if (this.state.jobs.some(j => j.mail?.id === mid)) { this.adoptItem(row.id, j => j.mail?.id === mid); return }
+    const { thread, home, t } = this.sessionThread({ payload: row.payload, refs: Object.fromEntries((row.refs ?? []).map(r => [r.kind, r.value])) })
+    const j: Job = { id: `j${++this.state.seq}`, source: 'call', kind: 'mail', key: `t:${t}`, thread: t, thread_given: !!thread, text: `（信 #${mid}，開始時打開）`,
+      attachments: [], state: 'queued', received_at: this.iso(), call_id: null, number: null, caller: row.from, mail: { id: mid } }
+    this.fromItem(j, row.id)
+    this.state.jobs.push(j)
+    this.stats.taken++
+    this.log('info', `${j.id}: mail #${mid} from ${row.from} (item ${row.id}), thread ${t}${thread ? (this.state.sessions[j.key] ? ' (its session)' : ' (a new session)')
+      : home ? ` (the home thread${this.state.sessions[j.key] ? '' : ', a new session'})` : ' (new)'}: queued, opened when it starts`)
+    this.changed(j)
+    this.pump()
+  }
   /** WO-236 + WO-212: the job a message's work is in (a merged message's is the run it joined) */
   private carrier(j: Job): Job { return (j.merged_into && this.state.jobs.find(x => x.id === j.merged_into)) || j }
   /** WO-212: the job came from this Item: it holds the Item's claim until it is over */
@@ -1256,8 +1324,9 @@ export class CodexRunner {
     this.items.report(row.id, outcome, outcome === 'completed' ? {} : { note: why })
   }
   /** ItemPeek's route: one waiting row. Not work: taken and settled at once. A message: taken (it may join its session's next run). A Call
-   *  (call / schedule / alert): taken when a slot is free, else left waiting in Onsen (its Call stays queued) until a job ends. A row this
-   *  runner held before (its lease ran out while the runner was away): taken again for the same job, never a second one */
+   *  (call / schedule / alert), and a mail with CODEX_RUNNER_MAIL=1 (WO-240): taken when a slot is free, else left waiting in Onsen (its Call
+   *  stays queued) until a job ends; without it a mail is left waiting. A row this runner held before (its lease ran out while the runner was
+   *  away): taken again for the same job, never a second one */
   private async routeItem(row: InboxItem, change?: 'edited' | 'version'): Promise<void> {
     if (this.stopped) return
     const rec = this.items.rec(row.id)
@@ -1281,7 +1350,8 @@ export class CodexRunner {
     }
     const p = (row.payload ?? {}) as Record<string, any>
     switch (row.kind) {
-      case 'mail':                    // a mailbox mail: this member reads no mailbox; the row stays waiting in Onsen (its deadline tells the sender)
+      case 'mail':                    // a mailbox mail: work as a Call is with CODEX_RUNNER_MAIL=1 (WO-240); else the row stays waiting in Onsen
+        if (this.cfg.mail) break      // (its deadline tells the sender)
         if (!this.mailNamed.has(row.id)) { this.mailNamed.add(row.id); this.log('info', `item ${row.id} #${row.number}: mail from ${row.from}: left waiting (${this.name} reads no mailbox)`) }
         return
       case 'notice': case 'keepwarm': case 'resume': case 'self':
@@ -1307,7 +1377,8 @@ export class CodexRunner {
       call_id: given.call_id ?? null, refs: Object.fromEntries((given.refs ?? []).map(r => [r.kind, r.value])),
       ...(Array.isArray(gp.attachments) && given.kind !== 'message' && given.kind !== 'control' ? { attachments: gp.attachments } : {}) } as PullItem
     try {
-      if (gp.form_id != null) this.takeSay(gp, given.id)
+      if (given.kind === 'mail') this.takeMail(given)
+      else if (gp.form_id != null) this.takeSay(gp, given.id)
       else if (it.kind === 'person_message') this.takePerson(it, null, given.id)
       else await this.deliver(it, given.id)
     } catch (e) {
@@ -1361,6 +1432,11 @@ export class CodexRunner {
     this.state.last_activity_at = this.iso()
     this.changed(j)
     try {
+      if (j.mail) {                                                 // WO-240: the mail is opened (read) before anything runs, never run unopened
+        const o = await this.openMail(j)
+        if (o === 'stopped') return                                 // still 'starting' on disk: queued again at the next start
+        if (o === 'gone') { j.state = 'skipped'; this.log('info', `${j.id}: ${j.why}: no run`); this.after(j); return }
+      }
       const conv = await this.session(j)
       if (j.source === 'call') {
         const ok = await this.callState(j, 'accepted')
@@ -1396,6 +1472,48 @@ export class CodexRunner {
       j.state = 'finishing'
       this.changed(j)
       void this.report(j)
+    }
+  }
+  /** WO-240: open the job's mail as its recipient (GET /mail/<id>, the endpoint a Claude member's mailbox_open uses: the sender sees it read,
+   *  and the Item's completed is then taken) and make the run's prompt from it. The ticket: v1's refs (GET /v1/mail/<id>, side-effect free;
+   *  its reply_policy too), else WO-<n> in the title, then in the body's first line. 'gone': not there, not ours, or withdrawn (no run).
+   *  No answer or a 5xx: asked again after a pause, never run without the content; 'stopped' when the runner stops meanwhile */
+  private async openMail(j: Job): Promise<'ok' | 'gone' | 'stopped'> {
+    const m = j.mail!
+    for (let k = 0; ; k++) {
+      let r: Answer = null
+      try { r = await this.onsen.req('GET', `/mail/${encodeURIComponent(m.id)}`) } catch (e) { this.stats.last_error = String(e) }
+      const d = r?.status === 200 ? r.json : null
+      if (d && d.id != null) {
+        if (d.status === 'withdrawn') { j.why = `信 #${m.id} 寄件人撤回了`; return 'gone' }
+        let ticket: string | null = null, replyPolicy: string | null = null, v1ok = false
+        try {
+          const v = await this.onsen.req('GET', `/v1/mail/${encodeURIComponent(m.id)}`)
+          const data = v?.status === 200 ? v.json?.data : null
+          if (data && typeof data === 'object') {
+            v1ok = true
+            const t = Array.isArray(data.refs) ? data.refs.find((x: any) => x?.kind === 'ticket' && x.value != null && String(x.value).trim()) : null
+            if (t) ticket = String(t.value).trim().replace(/^WO-/i, '')
+            if (typeof data.reply_policy === 'string') replyPolicy = data.reply_policy
+          }
+        } catch {}
+        const body = String(d.body ?? '')
+        if (!v1ok) ticket = /WO-(\d+)/i.exec(String(d.title ?? ''))?.[1] ?? /WO-(\d+)/i.exec(body.split('\n').find(l => l.trim()) ?? '')?.[1] ?? null
+        Object.assign(m, { from: String(d.from ?? j.caller ?? ''), title: String(d.title ?? ''), ticket })
+        j.text = mailPrompt({ id: m.id, from: m.from!, title: m.title!, ask: d.ask, body, deadline: d.deadline, reply_to_id: d.reply_to_id, no_reply: d.no_reply === true },
+          { ticket, replyPolicy })
+        this.log('info', `${j.id}: mail #${m.id} from ${m.from} opened (${d.status ?? '?'})${ticket ? `, ticket WO-${ticket}` : ''}${replyPolicy ? `, reply ${replyPolicy}` : v1ok ? '' : ', v1 not read'}`)
+        this.changed(j)
+        return 'ok'
+      }
+      if (r && r.status >= 400 && r.status < 500 && ![401, 408, 425, 429].includes(r.status)) {   // 404 / 403 (withdrawn, not ours): Onsen will say it again
+        j.why = `信 #${m.id} 打不開（HTTP ${r.status} ${JSON.stringify(r.json?.detail ?? r.json?.error ?? '').slice(0, 160)}）`
+        return 'gone'
+      }
+      const wait = Math.min(this.cfg.retryMs * 2 ** Math.min(k, 6), 60_000)
+      this.log('warn', `${j.id}: mail #${m.id} not opened (${r ? `HTTP ${r.status}` : 'no answer'}); asked again in ${Math.round(wait / 100) / 10} s, nothing runs before`)
+      await new Promise(res => setTimeout(res, wait))
+      if (this.stopped) return 'stopped'
     }
   }
   /** WO-236 (Joey TG mnemosyne:288; a Claude member reads everything that came in during its turn at once): the person messages of this
@@ -1492,7 +1610,7 @@ export class CodexRunner {
     let c = this.state.sessions[j.key]
     if (c) return c
     let cid: string | null = j.source === 'person' && j.conversation_id ? j.conversation_id : null
-    if (!cid) try {
+    if (!cid && !j.mail) try {                                      // a mail (WO-240) has no Onsen conversation: its folder is mail-<sender>/…
       const r = j.source !== 'call' ? (j.message_id ? await this.onsen.req('GET', `/v1/messages/${encodeURIComponent(j.message_id)}`) : null)
         : j.call_id ? await this.onsen.req('GET', `/v1/calls/${encodeURIComponent(j.call_id)}`)
           : await this.onsen.req('GET', `/v1/calls?caller=${encodeURIComponent(j.caller ?? '')}&recipient=${encodeURIComponent(this.cfg.agent)}&limit=1`)
@@ -1500,8 +1618,9 @@ export class CodexRunner {
       if (typeof v === 'string' && v || typeof v === 'number') cid = String(v)
     } catch {}
     const dm = j.source !== 'call'
-    const top = folderOf(cid ?? (dm ? `dm-${j.chat}` : `call-${j.caller}`))
-    const sub = dm ? 'dm' : j.thread_given || (j.thread && j.thread === this.cfg.homeThread) ? folderOf(j.thread!) : folderOf(j.call_id ? `call-${j.call_id}` : j.id)
+    const top = folderOf(cid ?? (dm ? `dm-${j.chat}` : j.mail ? `mail-${j.caller}` : `call-${j.caller}`))
+    const sub = dm ? 'dm' : j.thread_given || (j.thread && j.thread === this.cfg.homeThread) ? folderOf(j.thread!)
+      : folderOf(j.call_id ? `call-${j.call_id}` : j.mail ? `mail-${j.mail.id}` : j.id)
     const dir = join(this.cfg.root, top, sub)
     c = this.state.sessions[j.key] = { dir, conversation_id: cid, session_id: null, runs: existsSync(dir) ? this.runsIn(dir) : 0,
       thread: j.thread ?? null, first_number: j.number ?? null }
@@ -1730,7 +1849,8 @@ export class CodexRunner {
     this.tmuxCleanup(j)                                             // after the one #dev continuation above: the job is over now
     this.later(this.cfg.killGraceMs + 1_000, () => this.reapStrays(j))   // after the group's SIGKILL: what left the group (Call 1197)
     const adopted = code === null && signal === null && !j.why
-    const ok = !j.timed_out && !j.why && (!agy || agy.completed) && (adopted ? ev.completed && !!last : code === 0)
+    const noLast = !!j.mail && !last                                // WO-240: a mail run that left no last message has nothing to reply: failed
+    const ok = !j.timed_out && !j.why && !noLast && (!agy || agy.completed) && (adopted ? ev.completed && !!last : code === 0)
     if (ok) {
       j.outcome = 'completed'
       j.result_text = last || '（Codex 沒有留下最後一則訊息）'
@@ -1756,7 +1876,7 @@ export class CodexRunner {
       try { stderr = readFileSync(join(meta, `run-${j.n}.stderr`), 'utf8') } catch {}
       const why = j.why ?? (j.timed_out ? `超過 ${dur(this.limit(j))}沒結束，已停止`
         : adopted ? `codex-runner 重新啟動時，這一件的 ${this.cfg.engine} 程序已經不在，事件裡也沒有完成的紀錄`
-          : signal ? `${this.cfg.engine} 被 ${signal} 結束` : `${this.cfg.engine} 結束碼 ${code}`)
+          : signal ? `${this.cfg.engine} 被 ${signal} 結束` : code === 0 && noLast ? `${this.cfg.engine} 結束了，但沒有留下最後一則訊息` : `${this.cfg.engine} 結束碼 ${code}`)
       const t = tail(stderr.trim(), 30, 3000)
       const sofar = agy?.last ?? lastAgentText(file)      // WO-235: what it had said so far goes out with the failure
       j.result_text = [`${this.name} 這一件沒做完：${why}。`, sofar ? `\n做到的最後一段：\n${cut(sofar, 4000)}` : '', ev.error ? `\n${this.name} 回報的錯誤：${cut(ev.error, 500)}` : '',
@@ -1790,7 +1910,7 @@ export class CodexRunner {
       }
       // the files
       const ids: string[] = []
-      const noUploads = j.source === 'person' && this.textOnly(j.conversation_id)
+      const noUploads = (j.source === 'person' && this.textOnly(j.conversation_id)) || !!j.mail     // WO-240: a mail's reply carries no files
       for (const rel of noUploads ? [] : (j.files ?? [])) {
         if (!j.uploads[rel]) {
           const name = rel === `last-${j.n}.txt` ? `${this.cfg.engine}-answer-${j.n}.md` : basename(rel)
@@ -1838,6 +1958,11 @@ export class CodexRunner {
           const r = await this.reportInto(j, ids)
           if (r === 'retry') return void (retry = true)
           j.steps.report = true; this.save()
+        }
+        if (j.mail && !j.steps.mail) {                               // WO-240: the reply the run wrote (or none), then the mail checked off
+          const r = await this.finishMail(j)
+          if (r === 'retry') return void (retry = true)
+          j.steps.mail = true; this.save()
         }
       } else {
         if (!j.steps.facts_before) { if (!(await this.facts(j, ['delivered', 'in_session', 'seen']))) return void (retry = true); j.steps.facts_before = true }
@@ -2052,6 +2177,79 @@ export class CodexRunner {
     }
     this.log('warn', `${j.id}: report into conversation ${conv}: ${r ? `HTTP ${r.status}` : 'no answer'}; sent again later`)
     return 'retry'
+  }
+  /** WO-240: the end of a mail run. Completed: its last message is the reply, sent verbatim (POST /mail/<id>/reply {body}, no title, no
+   *  files: Onsen titles it 回覆：<原標題>), unless its first line says 不回信; then the mail is checked off. Failed (an exit, the time limit, no
+   *  last message): no reply and not checked off (it stays read; its deadline tells the sender); the runner never writes words to the sender.
+   *  Each step once (j.steps), again until it lands; the Item is completed after (report → after) */
+  private async finishMail(j: Job): Promise<'ok' | 'retry'> {
+    const m = j.mail!
+    j.steps ??= {}
+    if (j.outcome !== 'completed') {
+      this.stats.last_error = `${j.id}: mail #${m.id} run failed`
+      this.log('warn', `${j.id}: mail #${m.id} from ${m.from ?? j.caller}: the run failed (${cut((j.result_text ?? '').split('\n', 1)[0] ?? '', 200)}): no reply, left read and not checked off`)
+      return 'ok'
+    }
+    if (!j.steps.mail_reply) {
+      if (declinesReply(j.result_text ?? '')) {
+        m.declined = true
+        this.log('info', `${j.id}: mail #${m.id}: the run's last message begins 不回信: no reply`)
+      } else if ((await this.mailReply(j)) === 'retry') return 'retry'
+      j.steps.mail_reply = true; this.save()
+    }
+    if (!j.steps.mail_check) {
+      let r: Answer = null
+      try { r = await this.onsen.req('POST', `/mail/${encodeURIComponent(m.id)}/check`, {}) } catch (e) { this.stats.last_error = String(e) }
+      if (r?.status === 200 || r?.status === 409) this.log('info', `${j.id}: mail #${m.id} checked off${r.status === 409 ? ' (it already was)' : ''}`)
+      else if (r && r.status >= 400 && r.status < 500 && ![401, 408, 425, 429].includes(r.status))
+        this.log('warn', `${j.id}: mail #${m.id} not checked off: HTTP ${r.status} ${JSON.stringify(r.json?.detail ?? r.json?.error ?? '').slice(0, 200)}; not asked again`)
+      else { this.log('warn', `${j.id}: mail #${m.id} check: ${r ? `HTTP ${r.status}` : 'no answer'}; again later`); return 'retry' }
+      j.steps.mail_check = true; this.save()
+    }
+    return 'ok'
+  }
+  /** WO-240: the reply, once. A send whose outcome was not known (no answer, a 5xx, a restart in between: reply_tries) is looked for first and
+   *  never sent twice. A refusal Onsen will repeat (400: a program's mail such as board or alert-dispatcher, nobody reads replies to it; 403;
+   *  404) is said once in the log, not sent again */
+  private async mailReply(j: Job): Promise<'ok' | 'retry'> {
+    const m = j.mail!
+    if (m.reply_tries) {
+      const had = await this.replyThere(j)
+      if (had === null) { this.log('warn', `${j.id}: mail #${m.id}: whether the reply sent before landed is not known (Onsen did not say); asked again later`); return 'retry' }
+      if (had.id) { m.reply_id = had.id; this.log('info', `${j.id}: mail #${m.id}: the reply sent before is there (mail #${had.id}): not sent again`); return 'ok' }
+      if (had.gone) { m.reply_refused = had.gone; this.log('warn', `${j.id}: mail #${m.id}: ${had.gone}: no reply`); return 'ok' }
+    }
+    m.reply_tries = (m.reply_tries ?? 0) + 1
+    this.save()                                                   // on disk before the send: a restart looks before sending again
+    let r: Answer = null
+    try { r = await this.onsen.req('POST', `/mail/${encodeURIComponent(m.id)}/reply`, { body: j.result_text ?? '' }) } catch (e) { this.stats.last_error = String(e) }
+    if (r?.status === 200) {
+      m.reply_id = r.json?.id != null ? String(r.json.id) : ''
+      m.reply_tries = 0
+      this.log('info', `${j.id}: mail #${m.id}: reply${m.reply_id ? ` #${m.reply_id}` : ''} sent to ${m.from ?? j.caller}`)
+      return 'ok'
+    }
+    if (r && r.status >= 400 && r.status < 500 && ![401, 408, 425, 429].includes(r.status)) {
+      m.reply_refused = `HTTP ${r.status} ${JSON.stringify(r.json?.detail ?? r.json?.error ?? '').slice(0, 300)}`
+      m.reply_tries = 0
+      this.log('warn', `${j.id}: mail #${m.id}: reply refused by Onsen (${m.reply_refused}); not sent again`)
+      return 'ok'
+    }
+    this.log('warn', `${j.id}: mail #${m.id}: reply ${r ? `HTTP ${r.status}` : 'no answer'}; looked for, then sent again later`)
+    return 'retry'
+  }
+  /** WO-240: this member's reply to the job's mail, if Onsen has one: GET /v1/mail/<id> (side-effect free) lists the recipient's replies in
+   *  recipients[].response_mail_ids (fleet-core onsen_v1_mail.render: reply_to_id = this mail, from its recipient). /mail/sent names no
+   *  replied-to mail. {id: ''}: none; gone: the mail is not there or not ours (Onsen says it again); null: Onsen did not say */
+  private async replyThere(j: Job): Promise<{ id: string; gone?: undefined } | { id?: undefined; gone: string } | null> {
+    let r: Answer = null
+    try { r = await this.onsen.req('GET', `/v1/mail/${encodeURIComponent(j.mail!.id)}`) } catch { return null }
+    if (r && (r.status === 403 || r.status === 404)) return { gone: `the mail is not readable now (HTTP ${r.status})` }
+    const recs = r?.status === 200 && Array.isArray(r.json?.data?.recipients) ? r.json.data.recipients as any[] : null
+    if (!recs) return null
+    const me = recs.find(x => x?.member === this.cfg.agent) ?? recs[0]
+    const ids = Array.isArray(me?.response_mail_ids) ? me.response_mail_ids.map(String) : []
+    return { id: ids.at(-1) ?? '' }
   }
   /** the answer to what Joey said on the page: recorded in his conversation with Codex, its files attached (POST /messages); a person_message's:
    *  answerNew */

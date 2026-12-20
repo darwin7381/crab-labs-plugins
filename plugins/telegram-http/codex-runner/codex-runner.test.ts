@@ -18,7 +18,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { CodexRunner, cleanConfig, codexHomeReady, configFromEnv, lastUsed, madeBy, procsUnder, readEvents, reposUnder, safeName, setupCodexHome, snapshot, socketsUnder, tmuxLabel, tmuxShim, unsavedWork, type Cfg } from './codex-runner.ts'
+import { CodexRunner, MAIL_PROTOCOL, cleanConfig, codexHomeReady, configFromEnv, declinesReply, lastUsed, madeBy, mailPrompt, procsUnder, readEvents, reposUnder, safeName, setupCodexHome, snapshot, socketsUnder, tmuxLabel, tmuxShim, unsavedWork, type Cfg } from './codex-runner.ts'
 import { checkObservation } from '../test-fixtures/status-v1-check.ts'
 
 const FAKE = join(import.meta.dir, 'fake-codex.ts')
@@ -67,6 +67,71 @@ class FakeOnsen {
   pulls = 0
   formPolls = 0
   itemLists = 0
+  // WO-240: the member's mailbox as fleet-core onsen_mail answers it (GET /mail/<id> marks it read for its recipient; reply; check) and
+  // onsen_v1_mail's GET /v1/mail/<id> (side-effect free: refs, reply_policy, the recipient's response_mail_ids)
+  mails = new Map<string, any>()
+  mailSeq = 60000
+  mailOpens: Array<{ id: string; at: number }> = []
+  mailOpenStatus: number[] = []                                               // answers to give the next opens, in order (then the real one)
+  v1MailReads: string[] = []
+  v1MailStatus: number[] = []                                                 // answers to give the next v1 reads, in order (then the real one)
+  mailReplies: Array<{ mail: string; body: any; status: number; kept: boolean; id: string | null; at: number }> = []
+  replyAnswers: Array<{ status: number; keep?: boolean }> = []                // answers to give the next replies (keep: Onsen stored it anyway)
+  mailChecks: Array<{ mail: string; status: number; at: number }> = []
+  mailUnread = 0                                                              // completed reports Onsen turned into mail_unread
+  /** a mail held in this member's mailbox and its Item (kind mail, mail_id), as store_or_push and onsen5._put write them */
+  addMail(m: Record<string, any> = {}, extra: Record<string, any> = {}): { mail: string; item: string } {
+    const id = String(m.id ?? ++this.mailSeq)
+    const ml = { from: 'athena', to: this.member, title: '一封信', ask: null, body: '內文', deadline: null, no_reply: false, status: 'unread', read_at: null,
+      reply_to_id: null, conversation_id: id, refs: [], reply_policy: null, ...m, id: Number(id) }
+    this.mails.set(id, ml)
+    const item = this.addItem('mail', { text: `【信】${ml.title}\n${ml.body}`, msg_id: Number(id), line: 'mail' }, { from: ml.from, mail_id: id, ...extra })
+    return { mail: id, item }
+  }
+  private async mailRoutes(req: Request, p: string, m: string): Promise<Response | null> {
+    let mm = /^\/mail\/(\d+)$/.exec(p)
+    if (m === 'GET' && mm) {
+      this.mailOpens.push({ id: mm[1]!, at: Date.now() })
+      const forced = this.mailOpenStatus.shift()
+      if (forced) return this.j(forced, { detail: 'not now' })
+      const ml = this.mails.get(mm[1]!)
+      if (!ml) return this.j(404, { detail: `no mail #${mm[1]} in your mailbox` })
+      if (ml.to === this.member && ['unread', 'lane_read'].includes(ml.status)) Object.assign(ml, { status: 'read', read_at: new Date().toISOString() })
+      const { refs, reply_policy, ...open } = ml
+      return this.j(200, { ...open, waited: '1 分鐘', lane_read_at: null, peer_message_id: null })
+    }
+    mm = /^\/v1\/mail\/(\d+)$/.exec(p)
+    if (m === 'GET' && mm) {
+      this.v1MailReads.push(mm[1]!)
+      const forced = this.v1MailStatus.shift()
+      if (forced) return this.j(forced, { error: { code: 'unavailable' } })
+      const ml = this.mails.get(mm[1]!)
+      if (!ml) return this.j(404, { error: { code: 'not_found' } })
+      const replies = this.mailReplies.filter(x => x.mail === mm![1] && x.kept).map(x => x.id)
+      return this.j(200, { data: { id: String(ml.id), from: ml.from, to: [ml.to], title: ml.title, ask: ml.ask ?? '', body: { format: 'markdown', text: ml.body },
+        deadline: ml.deadline, reply_policy: ml.reply_policy ?? (ml.no_reply ? 'optional' : 'required'), refs: [{ kind: 'mail', value: String(ml.conversation_id) }, ...ml.refs],
+        recipients: [{ member: ml.to, read_at: ml.read_at, checked_at: ml.checked_at ?? null, response_mail_ids: replies }] } })
+    }
+    mm = /^\/mail\/(\d+)\/reply$/.exec(p)
+    if (m === 'POST' && mm) {
+      const b = await req.json() as any, ml = this.mails.get(mm[1]!), forced = this.replyAnswers.shift()
+      const status = forced?.status ?? (!ml ? 404 : ml.reply_policy === 'prohibited' ? 400 : 200)
+      const kept = forced ? forced.keep ?? forced.status === 200 : status === 200
+      const id = kept ? String(++this.mailSeq) : null
+      this.mailReplies.push({ mail: mm[1]!, body: b, status, kept, id, at: Date.now() })
+      if (status === 200) return this.j(200, { id: Number(id), stored: true })
+      return this.j(status, { detail: status === 400 ? `this mail came from a program (${ml?.from}); nobody reads replies to it.` : 'not now' })
+    }
+    mm = /^\/mail\/(\d+)\/check$/.exec(p)
+    if (m === 'POST' && mm) {
+      const ml = this.mails.get(mm[1]!)
+      const status = !ml ? 404 : ml.status === 'checked' ? 409 : 200
+      this.mailChecks.push({ mail: mm[1]!, status, at: Date.now() })
+      if (status === 200) Object.assign(ml, { status: 'checked', checked_at: new Date().toISOString() })
+      return this.j(status, status === 200 ? { id: Number(mm[1]), status: 'checked' } : { detail: `mail #${mm[1]} is already checked off` })
+    }
+    return null
+  }
   /** an Item as onsen5._put writes it for this member; its id */
   addItem(kind: string, payload: Record<string, any>, extra: Record<string, any> = {}): string {
     const id = String(++this.itemSeq), now = new Date().toISOString()
@@ -143,6 +208,11 @@ class FakeOnsen {
       const current = it.claim?.id === b.claim_id
       const now = new Date().toISOString()
       if (b.outcome === 'in_session') { if (current) Object.assign(it, { in_session_at: b.at, session_id: it.session_id ?? 'main' }) }
+      else if (b.outcome === 'completed' && it.kind === 'mail' && ['unread', 'lane_read'].includes(this.mails.get(String(it.mail_id))?.status)) {
+        // onsen_items: a held mail never read or checked → mail_unread, waiting again
+        this.mailUnread++
+        Object.assign(it, { state: 'waiting', reason: null, claim: null })
+      }
       else if (b.outcome === 'completed') Object.assign(it, { state: 'completed', reason: null, claim: null, completed_at: b.at, response_message_ids: b.response_message_ids ?? [] })
       else if (b.outcome === 'not_applied') Object.assign(it, { state: 'cancelled', reason: 'not_applied', claim: null, cancelled_at: b.at })
       else if (current) Object.assign(it, { state: 'waiting', reason: b.outcome, claim: null, failures: it.failures + 1 })
@@ -178,7 +248,7 @@ class FakeOnsen {
       if (p === '/forms/inbox') this.formPolls++
       if (this.mode === 'take') return this.j(409, { detail: { code: 'take_member', message: `${this.member} 已經走『領』：舊的拉取關了` } })
     }
-    const routed = await this.itemRoutes(req, p, u, m)
+    const routed = await this.itemRoutes(req, p, u, m) ?? await this.mailRoutes(req, p, m)
     if (routed) return routed
     if (m === 'GET' && p === '/inbox') {
       const after = Number(u.searchParams.get('after') ?? 0), wait = Number(u.searchParams.get('wait') ?? 0), lim = Number(u.searchParams.get('limit') ?? 100)
@@ -2051,6 +2121,226 @@ describe('WO-212: take (Items)', () => {
     expect(onsen.reportsOf(id)).toEqual(['completed'])
     expect(r.state.jobs[0]).toMatchObject({ state: 'skipped', item_id: id })
     expect(starts(codexLog)).toHaveLength(0)
+  }, 20_000)
+})
+
+describe('WO-240: a mail on take (CODEX_RUNNER_MAIL=1; Joey TG mnemosyne:302: the runner never writes a reply on the model\'s behalf)', () => {
+  const take = (over: Partial<Cfg> = {}) => setup({ take: true, takeRecheckMs: 150, mail: true, ...over })
+  const settled = (o: FakeOnsen, id: string) => () => ['completed', 'cancelled'].includes(o.items.get(id)?.state)
+  const starts = (log: () => any[]) => log().filter(x => x.ev === 'start')
+  const lastOf = (j: any) => readFileSync(join(j.dir, `last-${j.n}.txt`), 'utf8').trim()
+
+  test('the setting: 1 is on; unset and 0 are today\'s (the mail left waiting, said once); anything else is off, named once at start', async () => {
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_MAIL: '1' })).toMatchObject({ mail: true, mailBad: null })
+    expect(configFromEnv({ HOME: '/x' })).toMatchObject({ mail: false, mailBad: null })
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_MAIL: '0' })).toMatchObject({ mail: false, mailBad: null })
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_MAIL: 'on' })).toMatchObject({ mail: false, mailBad: 'on' })
+    const { onsen, cfg, log, codexLog } = setup({ take: true, takeRecheckMs: 150, mailBad: 'on' })
+    onsen.mode = 'take'
+    const { item } = onsen.addMail({ title: '看一下' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => onsen.itemLists >= 1, 5_000, 'peeked')
+    await Bun.sleep(1_200)
+    expect(onsen.items.get(item)!.state).toBe('waiting')
+    expect(onsen.reportsOf(item)).toEqual([])
+    expect(onsen.mailOpens).toEqual([])
+    expect(r.state.jobs).toEqual([])
+    expect(starts(codexLog)).toHaveLength(0)
+    expect(log.filter(l => /CODEX_RUNNER_MAIL="on" is not 1: ignored, a mail is left waiting/.test(l))).toHaveLength(1)
+    expect(log.filter(l => /mail from athena: left waiting \(Codex reads no mailbox\)/.test(l))).toHaveLength(1)
+  }, 20_000)
+
+  test('the prompt states the facts and the protocol, no reply text; 不回信 is read through markdown', () => {
+    const board = mailPrompt({ id: 61234, from: 'board', title: 'WO-31 請接單', ask: '接單或改指派', body: '[board][WO-31] 請 astra-master 處理', deadline: '2026-12-21T01:00:00Z', no_reply: false },
+      { ticket: '31', replyPolicy: 'prohibited' })
+    expect(board).toBe(['〔信 #61234〕寄件人：board｜標題：WO-31 請接單', '要你：接單或改指派', '工單：WO-31', '期限：2026-12-21T01:00:00Z', '寄件人標了不用回',
+      '── 內文 ──', '[board][WO-31] 請 astra-master 處理', '── 內文完 ──', '', MAIL_PROTOCOL].join('\n'))
+    const peer = mailPrompt({ id: 7, from: 'nestor', title: '回覆：你的報價', body: 'b', reply_to_id: 5, no_reply: false })
+    expect(peer.split('\n').slice(0, 3)).toEqual(['〔信 #7〕寄件人：nestor｜標題：回覆：你的報價', '回覆 #5', '寄件人要你回'])
+    expect(mailPrompt({ id: 8, from: 'a', title: 't', body: 'b', no_reply: true })).toContain('\n寄件人標了不用回\n')
+    for (const t of ['不回信', '不回信：通知而已', '**不回信**：通知', '> 不回信', '\n\n  `不回信`\n下一行', '# 不回信：', '_不回信_']) expect(declinesReply(t)).toBe(true)
+    for (const t of ['好的，不回信', '收到\n不回信', '', '不回']) expect(declinesReply(t)).toBe(false)
+  })
+
+  test('a board mail: taken, opened before the run, the prompt carries sender, title, ask, body, #id and WO-n; the home session resumed; a reply Onsen refuses (400, a program\'s mail) is not sent again; checked off, then completed', async () => {
+    const H = 'codex#t-0a0b0c0d'
+    const { onsen, cfg, codexLog, log } = take({ homeThread: H })
+    onsen.mode = 'take'
+    onsen.call('501', 'chiron', 5001)
+    const c1 = onsen.addItem('call', { text: '例行的一輪', msg_id: 5001 }, { from: 'chiron', call_id: '501' })
+    const r = runner(cfg)
+    await r.start()
+    await until(settled(onsen, c1), 10_000, 'the Call: the home session made')
+    const { mail, item } = onsen.addMail({ from: 'board', title: 'WO-31 請接單：對帳', ask: '接單或改指派', body: '[board][WO-31] 對帳表請你接手\n細節在單上',
+      refs: [{ kind: 'ticket', value: '31' }], reply_policy: 'prohibited', no_reply: true }, { from: 'board' })
+    await until(settled(onsen, item), 15_000, 'the mail')
+    await Bun.sleep(300)
+    const job = r.state.jobs.find(j => j.mail)!
+    expect(job).toMatchObject({ item_id: item, key: `t:${H}`, kind: 'mail', state: 'done', mail: { id: mail, from: 'board', ticket: '31' } })
+    const [s1, s2] = starts(codexLog)
+    expect(s2.resume).toBe(r.state.sessions[`t:${H}`]!.session_id)            // the home thread's one session
+    expect(s1.resume).toBeNull()
+    expect(onsen.mailOpens.map(x => x.id)).toEqual([mail])
+    expect(onsen.mailOpens[0]!.at).toBeLessThanOrEqual(s2.at)                 // read before codex ran
+    for (const want of [`〔信 #${mail}〕寄件人：board｜標題：WO-31 請接單：對帳`, '要你：接單或改指派', '工單：WO-31', '寄件人標了不用回', '── 內文 ──\n[board][WO-31] 對帳表請你接手\n細節在單上\n── 內文完 ──', MAIL_PROTOCOL])
+      expect(s2.text).toContain(want)
+    expect(onsen.reportsOf(item)).toEqual(['in_session', 'completed'])
+    expect(onsen.mailReplies.map(x => x.status)).toEqual([400])               // final: not sent again
+    expect(onsen.mailReplies[0]!.body).toEqual({ body: lastOf(job) })
+    expect(job.mail!.reply_refused).toContain('HTTP 400')
+    expect(onsen.mailChecks.map(x => [x.mail, x.status])).toEqual([[mail, 200]])
+    const fin = onsen.reports.find(x => x.item === item && x.body.outcome === 'completed')!
+    expect(onsen.mailChecks[0]!.at).toBeLessThanOrEqual(fin.at)
+    expect(onsen.mails.get(mail)!.status).toBe('checked')
+    expect(onsen.mailUnread).toBe(0)
+    expect(onsen.sends.map(x => x.to)).toEqual(['chiron'])                    // the Call's reply only: nothing sent for the mail but its own reply
+    expect(onsen.records).toEqual([])
+    expect(log.filter(l => /reply refused by Onsen/.test(l))).toHaveLength(1)
+  }, 30_000)
+
+  test('the reply is the run\'s own decision: 不回信 (plain or bold) sends nothing; any other last message goes back verbatim, once; one mail, one run; all checked off', async () => {
+    const { onsen, cfg, codexLog } = take()
+    onsen.mode = 'take'
+    const a = onsen.addMail({ title: '只是通知', body: 'NOREPLY 部署完了' })
+    const b = onsen.addMail({ title: '也是通知', body: 'NOREPLYBOLD 看看就好' })
+    const c = onsen.addMail({ from: 'nestor', title: '要你回', ask: '給我數字', body: 'SLEEP:0.3 昨天的 PnL？' }, { from: 'nestor' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => [a, b, c].every(x => settled(onsen, x.item)()), 15_000, 'three mails')
+    await Bun.sleep(300)
+    expect(starts(codexLog)).toHaveLength(3)
+    expect(new Set(r.state.jobs.map(j => j.key)).size).toBe(3)                 // no thread, no home thread: a new session each
+    expect(onsen.mailReplies).toHaveLength(1)
+    const jc = r.state.jobs.find(j => j.mail?.id === c.mail)!
+    expect(onsen.mailReplies[0]).toMatchObject({ mail: c.mail, status: 200, body: { body: lastOf(jc) } })
+    expect(Object.keys(onsen.mailReplies[0]!.body)).toEqual(['body'])         // no title, no files: nothing added
+    expect(lastOf(jc)).toStartWith(`answer to: 〔信 #${c.mail}〕寄件人：nestor`)
+    expect(jc.mail!.reply_id).toBe(onsen.mailReplies[0]!.id!)
+    for (const x of [a, b]) expect(r.state.jobs.find(j => j.mail?.id === x.mail)!.mail!.declined).toBe(true)
+    expect(onsen.mailChecks.map(x => x.status).sort()).toEqual([200, 200, 200])
+    for (const x of [a, b, c]) expect(onsen.reportsOf(x.item)).toEqual(['in_session', 'completed'])
+    expect(onsen.files.size).toBe(0)                                           // nothing uploaded for a mail
+  }, 30_000)
+
+  test('a failed run: no reply, not checked off (it stays read), the Item completed; the runner writes nothing to the sender', async () => {
+    const { onsen, cfg, log } = take()
+    onsen.mode = 'take'
+    const { mail, item } = onsen.addMail({ title: '壞掉的一封', body: 'FAIL 試試' })
+    const r = runner(cfg)
+    await r.start()
+    await until(settled(onsen, item), 10_000, 'completed')
+    await Bun.sleep(300)
+    expect(r.state.jobs[0]).toMatchObject({ state: 'failed', outcome: 'failed' })
+    expect(onsen.mailReplies).toEqual([])
+    expect(onsen.mailChecks).toEqual([])
+    expect(onsen.mails.get(mail)!.status).toBe('read')
+    expect(onsen.reportsOf(item)).toEqual(['in_session', 'completed'])
+    expect(onsen.sends).toEqual([])
+    expect(onsen.records).toEqual([])
+    expect(r.health()).toMatchObject({ failed: 1 })
+    expect(log.some(l => /the run failed .*no reply, left read and not checked off/.test(l))).toBe(true)
+  }, 20_000)
+
+  test('no slot: the mail stays waiting in Onsen (not opened) and is taken when a job ends', async () => {
+    const { onsen, cfg } = take({ max: 1 })
+    onsen.mode = 'take'
+    onsen.call('601', 'chiron', 6001)
+    const c1 = onsen.addItem('call', { text: 'SLEEP:1.5 慢的一件', msg_id: 6001 }, { from: 'chiron', call_id: '601' })
+    const { item } = onsen.addMail({ title: '等一下' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.state.jobs[0]?.state === 'running', 8_000, 'the Call running')
+    await Bun.sleep(500)
+    expect(onsen.items.get(item)!.state).toBe('waiting')
+    expect(onsen.mailOpens).toEqual([])
+    await until(() => settled(onsen, c1)() && settled(onsen, item)(), 15_000, 'both')
+    expect(r.state.jobs.map(j => j.kind)).toEqual(['peer_call', 'mail'])
+    expect(onsen.reportsOf(item)).toEqual(['in_session', 'completed'])
+    expect(onsen.mailReplies.map(x => x.status)).toEqual([200])
+  }, 30_000)
+
+  test('the reply\'s outcome unknown (stored, then 503), the runner restarted: Onsen already has it, so it is not sent again; checked off, completed once', async () => {
+    const { onsen, cfg } = take({ retryMs: 5_000 })
+    onsen.mode = 'take'
+    onsen.replyAnswers = [{ status: 503, keep: true }]
+    const { mail, item } = onsen.addMail({ title: '回我', body: '在嗎' })
+    const a = runner(cfg)
+    await a.start()
+    await until(() => onsen.mailReplies.length === 1, 10_000, 'the first reply')
+    await Bun.sleep(200)
+    expect(a.state.jobs[0]!.mail!.reply_tries).toBe(1)
+    runners.splice(runners.indexOf(a), 1)
+    await a.stop()
+    const b = runner({ ...cfg, retryMs: 150 })
+    await b.start()
+    await until(settled(onsen, item), 10_000, 'completed after the restart')
+    await Bun.sleep(300)
+    expect(onsen.mailReplies).toHaveLength(1)                                  // looked for first (v1 response_mail_ids), never twice
+    expect(b.state.jobs[0]!.mail!.reply_id).toBe(onsen.mailReplies[0]!.id!)
+    expect(onsen.v1MailReads.filter(x => x === mail).length).toBeGreaterThanOrEqual(2)   // the open's, and the look before sending again
+    expect(onsen.mailChecks.map(x => x.status)).toEqual([200])
+    expect(onsen.reportsOf(item)).toEqual(['in_session', 'completed'])
+    expect(b.state.jobs).toHaveLength(1)
+  }, 30_000)
+
+  test('the reply\'s outcome unknown and not there: sent again after the look; a check Onsen answers 409 (already checked) is fine', async () => {
+    const { onsen, cfg } = take()
+    onsen.mode = 'take'
+    onsen.replyAnswers = [{ status: 502, keep: false }]
+    const { mail, item } = onsen.addMail({ title: '回我', body: '在嗎' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => onsen.mailReplies.length === 1, 10_000, 'the first reply')
+    onsen.mails.get(mail)!.status = 'checked'                                  // someone checked it off meanwhile
+    await until(settled(onsen, item), 10_000, 'completed')
+    expect(onsen.mailReplies.map(x => [x.status, x.kept])).toEqual([[502, false], [200, true]])
+    expect(onsen.mailChecks.map(x => x.status)).toEqual([409])
+    expect(onsen.reportsOf(item)).toEqual(['in_session', 'completed'])
+  }, 20_000)
+
+  test('not openable (404), withdrawn, or no mail_id: no run, the Item settled; Onsen not answering the open: asked again, never run unopened; v1 down: the ticket from the title', async () => {
+    const { onsen, cfg, codexLog, log } = take()
+    onsen.mode = 'take'
+    const gone = onsen.addItem('mail', { text: '【信】撤回的' }, { from: 'athena', mail_id: '999' })
+    const withdrawn = onsen.addMail({ title: '撤回了', status: 'withdrawn' })
+    const none = onsen.addItem('mail', { text: '【信】沒有編號' }, { from: 'athena' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => [gone, withdrawn.item, none].every(x => settled(onsen, x)()), 10_000, 'three settled')
+    await Bun.sleep(300)
+    expect(starts(codexLog)).toHaveLength(0)
+    expect(onsen.reportsOf(gone)).toEqual(['in_session', 'completed'])
+    expect(onsen.reportsOf(withdrawn.item)).toEqual(['in_session', 'completed'])
+    expect(onsen.reportsOf(none)).toEqual(['completed'])
+    expect(r.state.jobs.map(j => [j.mail?.id, j.state])).toEqual([['999', 'skipped'], [withdrawn.mail, 'skipped']])
+    expect(onsen.mailReplies).toEqual([])
+    expect(onsen.mailChecks).toEqual([])
+    expect(log.some(l => /with no mail_id: nothing to open, completed with no job/.test(l))).toBe(true)
+    // the open not answered twice (5xx), and v1 down: asked again, then run; the ticket number from the title
+    onsen.mailOpenStatus = [503, 500]
+    onsen.v1MailStatus = [503]
+    const late = onsen.addMail({ title: '關於 WO-77 的進度', body: '第一行沒有單號' })
+    await until(settled(onsen, late.item), 10_000, 'the late one')
+    expect(onsen.mailOpens.filter(x => x.id === late.mail)).toHaveLength(3)
+    const j = r.state.jobs.find(x => x.mail?.id === late.mail)!
+    expect(j).toMatchObject({ state: 'done', mail: { ticket: '77' } })
+    expect(starts(codexLog)).toHaveLength(1)
+    expect(starts(codexLog)[0].text).toContain('工單：WO-77')
+    expect(starts(codexLog)[0].at).toBeGreaterThanOrEqual(onsen.mailOpens.at(-1)!.at)
+  }, 30_000)
+
+  test('agy: the same path; the reply is agy\'s final answer', async () => {
+    const { onsen, cfg, codexLog } = setup({ engine: 'agy', agent: 'agy', take: true, takeRecheckMs: 150, mail: true })
+    onsen.mode = 'take'
+    const { mail, item } = onsen.addMail({ title: '問 agy', body: '幫我看一下' })
+    const r = runner(cfg)
+    await r.start()
+    await until(settled(onsen, item), 10_000, 'completed')
+    expect(starts(codexLog)[0].text).toContain(`〔信 #${mail}〕寄件人：athena｜標題：問 agy`)
+    expect(onsen.mailReplies.map(x => x.body)).toEqual([{ body: 'final new' }])
+    expect(onsen.mailChecks.map(x => x.status)).toEqual([200])
+    expect(onsen.reportsOf(item)).toEqual(['in_session', 'completed'])
   }, 20_000)
 })
 

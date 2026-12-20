@@ -9,6 +9,7 @@
 //   KID          leave a `sleep 30` behind in its process group and end (its pid in the log)
 //   NOTES:<n>    n commentary messages (phase commentary) 0.4 s apart, before the rest
 //   TMUX:<a,b,…> run `tmux a b …` through PATH (the runner's shim; logged)   TMUXSOCK:<name>  leave a unix socket <TMUX_TMPDIR>/tmux-<uid>/<name>
+//   NOREPLY      the last message starts with the line 不回信…          NOREPLYBOLD  …with **不回信**：… (WO-240, a mail run)
 // FAKE_CODEX_LIVE: a folder holding one file per running fake (the test counts them).
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:net'
@@ -97,7 +98,9 @@ async function main(): Promise<void> {
   }
   const many = /MANY:(\d+)/.exec(text)
   if (many) for (let i = 1; i <= Number(many[1]); i++) writeFileSync(join(dir, `f${String(i).padStart(2, '0')}.txt`), `file ${i}`)
-  const answer = `answer to: ${text.split('\n')[0]} | session=${session} | resumed=${resume ? 'yes' : 'no'} | images=${images.length}`
+  // NOREPLY / NOREPLYBOLD (WO-240): the last message's first line declines a mail's reply (plain, or in markdown bold)
+  const lead = /\bNOREPLYBOLD\b/.test(text) ? '**不回信**：這封是通知\n' : /\bNOREPLY\b/.test(text) ? '不回信（這封不用回）\n' : ''
+  const answer = `${lead}answer to: ${text.split('\n')[0]} | session=${session} | resumed=${resume ? 'yes' : 'no'} | images=${images.length}`
   console.log(JSON.stringify({ type: 'item.completed', item: { id: 'item_0', type: 'agent_message', text: answer } }))
   if (!/\bNOLAST\b/.test(text) && out) writeFileSync(out, (process.env.FAKE_CODEX_ANSWER ?? '') + answer)
   console.log(JSON.stringify({ type: 'turn.completed', usage: {} }))
