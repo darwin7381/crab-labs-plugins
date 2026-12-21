@@ -57,6 +57,8 @@
 //             symlink (one login, one refresh token; Codex writes through the link and locks auth.lock, linked too). `--setup` makes it.
 //
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
+import { personCanProbe } from '../usage-wall.ts'
+import { groupProbe } from './group-probe.ts'
 import { canRotate, rotate, loginIdentity, newEpisode, publishWall, recordTransition, usageWall, type Episode } from './runner-wall.ts'
 export { usageWall } from './runner-wall.ts'
 import { agyArgv, readAgyEvents } from './agy.ts'
@@ -506,6 +508,7 @@ export type Job = {
   run_model?: string | null
   run_walls?: number
   shared_ok?: string
+  wall_fresh?: boolean
   /** Number of forwards shown in this run (older state used true). Later forwards stay for the next run. */
   wall_list?: number | true
   /** WO-237: this job reads the answer to a Call this member made (that Call's id); its reaction goes where that Call was made for */
@@ -931,6 +934,7 @@ export class CodexRunner {
   private wallTimer?: ReturnType<typeof setTimeout>
   private sendingWallNotices = false
   private rotating = false
+  private checking = false
   private forwarding = new Set<string>()
   private reporting = new Set<string>()
   private stopped = false
@@ -1166,7 +1170,7 @@ export class CodexRunner {
     const thread = r.session.startsWith('t:') ? r.session.slice(2) : null
     const j: Job = { id: `j${++this.state.seq}`, source: 'call', kind: 'wake', key: r.session, thread, thread_given: !!thread, text, attachments: [],
       state: 'queued', received_at: this.iso(), call_id: null, number: null, caller: this.cfg.agent, wake: { id: r.id, label: r.label, what } }
-    this.state.jobs.push(j)
+    this.enqueue(j)
     this.log('info', `${j.id}: wake (${what}) ${r.id} 「${r.label}」 → session ${r.session}${this.state.sessions[r.session] ? '' : ' (not known here: a new one)'}`)
     this.changed(j)
     this.pump()
@@ -1517,8 +1521,11 @@ export class CodexRunner {
   /** Both pull and take go through here once per new item. A refused job or a renewed claim never comes back as fresh input. */
   private enqueue(j: Job, itemId?: string): void {
     this.fromItem(j, itemId)
-    if (this.walled() && (j.source === 'say' || (j.source === 'person' && !j.answer_to)
-      || j.kind === 'peer_call' || j.kind === 'answer-call')) j.wall_probe = 'probe_retry'
+    if (this.walled()) {
+      if (j.source === 'say' || (j.source === 'person' && !j.answer_to)
+        || j.kind === 'peer_call' || j.kind === 'answer-call') j.wall_probe = 'probe_retry'
+      else j.wall_fresh = true
+    }
     this.state.jobs.push(j)
   }
   /** WO-236 + WO-212: the job a message's work is in (a merged message's is the run it joined) */
@@ -1700,9 +1707,10 @@ export class CodexRunner {
     const wall = this.walled()
     if (wall) {
       if (this.state.episode?.pending) return
-      // Jobs waiting on quota can occupy every ordinary slot. Allow a fresh message or Call through
-      // to pump's single probe slot. Other work stays in Onsen unless a timed or login probe is due.
-      if (row.kind !== 'message' && row.kind !== 'control' && row.kind !== 'call' && !this.wallDue()) {
+      // A new program item is eligible at the one-minute pace. A renewed
+      // claim (handled above) never gets a second fresh grant.
+      if (row.kind !== 'message' && row.kind !== 'control' && row.kind !== 'call'
+        && !this.wallDue() && !this.programCanProbe()) {
         if (this.cfg.wallForward && row.call_id && row.kind === 'alert' && critical(p.text)) await this.forwardRow(row)
         return
       }
@@ -1863,19 +1871,48 @@ export class CodexRunner {
     this.changed()
     this.publishWall()
   }
+  private programCanProbe(): boolean {
+    const last = Date.parse(this.state.wall_last_at ?? '')
+    return personCanProbe(last || null, this.now())
+  }
   private nextWallProbe(): number {
     const s = this.state
-    // Before probes existed the saved wall had only a reset. Give it one attempt on upgrade.
-    if (!s.wall_last_at) return 0
-    return Math.min(Date.parse(s.walled_until!), Date.parse(s.wall_last_at) + this.cfg.wallProbeMs) || 0
+    const checked = Date.parse(s.episode?.checked_at ?? '') || 0
+    const last = Math.max(checked, Date.parse(s.wall_last_at ?? '') || 0)
+    if (!last) return 0
+    const reset = Date.parse(s.walled_until!)
+    return Math.min(reset > checked ? reset : Infinity, last + this.cfg.wallProbeMs)
   }
   private wallDue(): WallProbe | null {
     const auth = loginIdentity(this.cfg)
+    const ep = this.state.episode
     if (auth && this.state.wall_auth !== undefined && auth !== this.state.wall_auth) return 'probe_after_switch'
-    if (this.now() >= Date.parse(this.state.walled_until!)) return 'probe_after_reset'
+    if (ep?.restart_wanted) return 'probe_retry'
+    const reset = Date.parse(this.state.walled_until!)
+    if (this.now() >= reset && reset > (Date.parse(ep?.checked_at ?? '') || 0)) return 'probe_after_reset'
     return this.now() >= this.nextWallProbe() ? 'probe_retry' : null
   }
-  /** One timer even after many refusals. Once due, an empty queue stays eligible for the next real item. */
+  /** A scratch OK grants one offer. A queued job confirms it before we
+   * release siblings or tell the owner. No job here: remember the provisional
+   * clear so the next real refusal can still reopen this same episode. */
+  private async checkGroup(): Promise<void> {
+    if (this.checking) return
+    this.checking = true
+    const s = this.state, ep = s.episode!, walls = ep.walls
+    const auth = loginIdentity(this.cfg), model = this.cfg.model
+    const since = Date.parse(s.wall_last_at ?? '') || 0
+    const result = await groupProbe(this.cfg, this.childEnv(), auth, since).catch(() => 'unknown' as const)
+    this.checking = false
+    if (this.stopped || !this.walled() || ep !== s.episode || ep.walls !== walls || ep.blind_at
+      || model !== this.cfg.model || loginIdentity(this.cfg) !== auth || this.busy().some(j => j.wall_probe)) return
+    ep.checked_at = this.iso()
+    s.wall_auth = auth
+    this.save()
+    this.armWallCheck()
+    if (result === 'walled') return
+    if (s.jobs.some(j => j.state === 'queued')) this.pump(result)
+    else if (result === 'ok') this.clearWall('probe_retry')
+  }
   private armWallCheck(): void {
     clearTimeout(this.wallTimer)
     const left = this.nextWallProbe() - this.now()
@@ -1898,11 +1935,22 @@ export class CodexRunner {
       x.state = 'queued'; x.merged_into = undefined; x.why = undefined; x.outcome = undefined; x.timed_out = undefined
       x.ended_at = undefined; x.progress_sent = undefined
       if (x.own_text !== undefined) { x.text = x.own_text; x.own_text = undefined }
-      x.wall_probe = undefined; x.wall_list = undefined; x.updated_at = this.iso()
+      x.wall_probe = undefined; x.wall_fresh = undefined; x.wall_list = undefined; x.updated_at = this.iso()
     }
     j.merged = undefined; j.parts = undefined
-    const s = this.state
-    if (first) {
+    const s = this.state, prior = s.episode
+    const provisional = j.shared_ok ?? (prior?.cleared_by === 'probe_retry' && !prior.confirmed_at ? prior.cleared_at : null)
+    j.shared_ok = undefined
+    const reopen = prior && provisional && this.now() - Date.parse(provisional) < 1800_000
+    if (reopen) {
+      prior.reopened++
+      prior.cleared_at = prior.cleared_by = undefined
+      s.walled_since = prior.since
+      // A CLI turn is a fresh process. Relaunch it once on the same
+      // conversation, preserving attachments, the claim and session id.
+      if (prior.restarted_at) prior.blind_at = this.iso()
+      else prior.restart_wanted = true
+    } else if (first) {
       const ep = newEpisode(this.cfg.agent, this.iso())
       ep.events = s.episode?.events ?? []
       s.episode = ep
@@ -1918,7 +1966,7 @@ export class CodexRunner {
     if (!s.episode!.pending) this.tellWall(switched ? '登入已變更，立即重試。' : '')
     this.closeSpanIfIdle('interrupted')
     this.log('warn', `${j.id}: usage limit: ${back.length} job(s) wait, reset ${iso}, next timed probe ${this.iso(this.nextWallProbe())}`)
-    if (first) this.transition()
+    if (first || reopen) this.transition()
     else { this.changed(); this.publishWall() }
     this.armWallCheck()
     this.alertsWaiting.clear()                                     // peek re-lists them under the new rules
@@ -1943,7 +1991,7 @@ export class CodexRunner {
       this.log('info', `local account check: ${outcome}`)
       this.changed()
     }
-    if (this.cfg.wallForward && this.wallDue() !== 'probe_after_switch') await this.forwardQueued()
+    if (this.cfg.wallForward && !ep.restart_wanted && this.wallDue() !== 'probe_after_switch') await this.forwardQueued()
     if (this.stopped) return
     queueMicrotask(() => this.pump())
     if (this.take?.canReceive) this.peek?.reset()
@@ -1964,7 +2012,7 @@ export class CodexRunner {
     this.wallNotice('clear', `✅ ${this.cfg.agent} 的 ${this.name} 用量上限解除，已恢復處理排隊的工作。`)
     clearTimeout(this.wallTimer)
     s.walled_until = s.walled_since = s.walled_note = s.wall_last_at = s.wall_auth = null
-    for (const x of s.jobs) x.wall_probe = undefined
+    for (const x of s.jobs) { x.wall_probe = undefined; x.wall_fresh = undefined }
     this.transition()
     if (this.take?.canReceive) this.peek!.reset()
   }
@@ -2045,13 +2093,14 @@ export class CodexRunner {
   }
   // ---------------------------------------------------------------- at most N at once, one per conversation
   busy(): Job[] { return this.state.jobs.filter(j => BUSY.has(j.state)) }
-  pump(): void {
+  pump(grant?: 'ok' | 'unknown'): void {
     if (this.stopped) return
     const wall = this.walled()
     if (!wall && this.cfg.priority) this.collapseQueuedAlerts()
     const busy = this.busy()
     if (wall && (this.state.episode?.pending || this.forwarding.size || busy.some(j => j.wall_probe) || codexHomeReady(this.cfg))) return
-    const due = wall ? this.wallDue() : null
+    const ep = this.state.episode
+    const due = wall ? grant ? 'probe_retry' : this.wallDue() : null
     const keys = new Set(busy.map(j => j.key))
     let free = this.cfg.max - busy.length
     // PRIORITY: a person's message, a Call, a mail before alerts and schedules (each group in the order it came; a schedule is not starved by
@@ -2059,12 +2108,28 @@ export class CodexRunner {
     // and a person's message, a Call, a mail before the member's own wakes (12-20 20:1xZ: Nestor's release order behind 17 wakes)
     const low = (j: Job) => j.kind === 'alert' || j.kind === 'scheduled'
     const order = this.cfg.priority ? [...this.state.jobs.filter(j => !low(j) && !j.wake), ...this.state.jobs.filter(j => !!j.wake), ...this.state.jobs.filter(low)] : this.state.jobs
-    for (const j of order) {
+    const canOffer = (j: Job) => j.state === 'queued' && !keys.has(j.key)
+    const fresh = wall && order.find(j => canOffer(j) && (j.wall_probe || (j.wall_fresh && this.programCanProbe())))
+    if (due && free > 0 && !grant && !fresh && !ep?.blind_at && !ep?.restart_wanted) {
+      const queued = order.some(canOffer)
+      // Login / reset and pre-upgrade wall files can run one real job
+      // immediately. Timers share a scratch turn, even on an empty queue.
+      if (!queued || (due === 'probe_retry' && this.state.wall_last_at)) {
+        if (!queued && this.take?.canReceive) this.peek!.reset()
+        void this.checkGroup()
+        return
+      }
+    }
+    for (const j of fresh ? [fresh] : order) {
       if (free <= 0) break
       if (j.state !== 'queued' || keys.has(j.key)) continue
       if (wall) {
-        if (!due && !j.wall_probe) continue
-        j.wall_probe = due ?? j.wall_probe
+        if (!due && !fresh) continue
+        j.wall_probe = due ?? 'probe_retry'
+        j.wall_fresh = undefined
+        j.shared_ok = grant === 'ok' ? this.iso() : undefined
+        if (ep) ep.checked_at = this.iso()
+        if (due === 'probe_after_switch') this.state.wall_auth = loginIdentity(this.cfg)
         this.log('info', `${j.id}: usage limit: ${j.wall_probe}`)
         void this.begin(j)
         return
@@ -2529,7 +2594,12 @@ export class CodexRunner {
     this.stats.runs++
     this.procs.set(j.id, child)
     this.log('info', `${j.id}: ${this.cfg.engine} ${j.resumed ? `resume ${j.resumed}` : 'new session'} in ${j.dir} (run ${j.n}, pid ${j.pid}, ${j.images?.length ?? 0} image(s))`)
-    this.changed(j)
+    const ep = this.state.episode
+    if (j.wall_probe && ep?.restart_wanted && child.pid) {
+      ep.restart_wanted = false
+      ep.restarted_at = this.iso()
+      this.transition()
+    } else this.changed(j)
     child.on('error', e => { if (j.state === 'running') { j.why = `無法啟動 ${this.cfg.engine}（${e.message}）`; this.exited(j, null, null) } })
     child.on('exit', (code, signal) => this.exited(j, code, signal))
     this.armTimeout(j)
