@@ -939,9 +939,6 @@ export function parseLstart(s: string): number | undefined {
   return Math.floor(new Date(+x[6], mon, +x[2], +x[3], +x[4], +x[5]).getTime() / 1000)
 }
 
-// This launcher is copied on its own. Cache just the resolved name that ps needs for each runtime TZ.
-const psTimeZones = new Map<string | undefined, string>()
-
 /** a process's start, epoch seconds: Linux /proc/<pid>/stat field 22 + btime; else (or if that fails) `ps -o lstart=` with LC_ALL=C */
 export function processStartEpoch(pid: number, platform: string = process.platform): number | undefined {
   if (platform === 'linux') {
@@ -954,15 +951,9 @@ export function processStartEpoch(pid: number, platform: string = process.platfo
       if (Number.isFinite(ticks) && btime) return Math.floor(btime + ticks / hz)
     } catch {}
   }
-  // ps prints local time in its TZ and parseLstart reads it in this runtime's: give ps this runtime's zone (bun test runs in UTC)
-  const key = process.env.TZ
-  let tz = psTimeZones.get(key)
-  if (!tz) {
-    try {
-      tz = Intl.DateTimeFormat().resolvedOptions().timeZone
-      psTimeZones.set(key, tz)
-    } catch {}
-  }
+  // Give ps the same local zone parseLstart uses. Bun's zone can change while process.env.TZ stays undefined.
+  let tz: string | undefined
+  try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone } catch {}
   const r = run('ps', ['-o', 'lstart=', '-p', String(pid)], { ...process.env, LC_ALL: 'C', LANG: 'C', ...(tz ? { TZ: tz } : {}) })
   return r.code === 0 ? parseLstart(r.stdout) : undefined
 }

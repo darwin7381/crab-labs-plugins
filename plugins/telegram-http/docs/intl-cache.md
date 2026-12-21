@@ -9,11 +9,13 @@
 `new Intl.DateTimeFormat()` 各呼叫 3,000 次後強制 GC，64 B 和 160 B 的存活配置增量都是 0。
 這些結果只涵蓋上述執行環境。
 
-請用 [dateTimeFormat](../intl-cache.ts) 取得格式器。固定格式可以直接存成模組常數。
+需要指定語系或時區時，請用 [dateTimeFormat](../intl-cache.ts) 取得格式器。固定格式可以直接存成模組常數。
 動態時區要傳入當次解析出的值，例如 `process.env.LANES_TZ || 'Asia/Taipei'`。
 快取鍵包含語系和依名稱排序的選項，時間戳只傳給格式器。替換日期的 `toLocale*` 時要明列
 原本顯示的欄位，因為這些方法和建構式的預設欄位不同。單檔部署的 [fleet-launch](../fleet-launch.ts)
-只需要時區名稱，依 `TZ` 在檔內快取。可用 [靜態測試](../intl-cache-static.test.ts) 檢查各外掛。
+每次呼叫 `ps` 前都用 `Intl.DateTimeFormat().resolvedOptions().timeZone` 取得當下的時區，
+因為即使 `process.env.TZ` 沒變，Bun 的實際時區仍可能改變。
+可用 [靜態測試](../intl-cache-static.test.ts) 檢查各外掛。
 
 ## 在 macOS 重測
 
