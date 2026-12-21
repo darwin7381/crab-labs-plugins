@@ -19,7 +19,7 @@ import { appendFileSync, fstatSync, mkdirSync, readdirSync, rmSync, statSync, wr
 import { join } from 'node:path'
 
 const argv = process.argv.slice(2)
-let dir = '', out = '', resume: string | null = null, text = ''
+let dir = '', out = '', resume: string | null = null, forkOf: string | null = null, text = ''
 const images: string[] = []
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i]!
@@ -29,6 +29,7 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === '-i') images.push(argv[++i]!)
   else if (a === '-s') i++
   else if (a === 'resume') resume = argv[++i]!
+  else if (a === 'fork') forkOf = argv[++i]!                              // a new session from that one's context (CODEX_RUNNER_FORK)
 }
 const log = (o: Record<string, unknown>): void => { if (process.env.FAKE_CODEX_LOG) appendFileSync(process.env.FAKE_CODEX_LOG, JSON.stringify(o) + '\n') }
 let stdinNull = false
@@ -37,7 +38,7 @@ const live = process.env.FAKE_CODEX_LIVE
 let liveNow = 0
 if (live) { mkdirSync(live, { recursive: true }); writeFileSync(join(live, String(process.pid)), ''); liveNow = readdirSync(live).length }
 const session = resume ?? `sess-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
-log({ ev: 'start', pid: process.pid, cwd: process.cwd(), argv, dir, out, resume, images, text, stdin_null: stdinNull, live: liveNow, at: Date.now(),
+log({ ev: 'start', pid: process.pid, cwd: process.cwd(), argv, dir, out, resume, fork: forkOf, images, text, stdin_null: stdinNull, live: liveNow, at: Date.now(),
   codex_home: process.env.CODEX_HOME ?? null, home: process.env.HOME ?? null,
   runner_env: Object.keys(process.env).filter(k => /^(CODEX_RUNNER_|ONSEN_)/.test(k) && k !== 'CODEX_RUNNER_TMUX_LABEL'),
   tmux_tmpdir: process.env.TMUX_TMPDIR ?? null, tmpdir: process.env.TMPDIR ?? null, tmux: process.env.TMUX ?? null, tmux_pane: process.env.TMUX_PANE ?? null,

@@ -2196,7 +2196,7 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
 
   test('a Call that came after three alerts of one monitor runs first; then only the newest of them runs, the older two are completed with a runner note and no run; another monitor\'s alert after it', async () => {
     const H = 'codex#t-0a0b0c0d'
-    const { onsen, cfg, codexLog } = take({ max: 2, homeThread: H, priority: true })
+    const { onsen, cfg, codexLog } = take({ max: 2, homeThread: H, priority: true, mergeCalls: true })   // as astra-master runs
     onsen.mode = 'take'
     for (const c of ['801', '802', '803', '804']) onsen.call(c, 'alert-dispatcher', null)
     onsen.call('810', 'nestor', 8100)
@@ -2209,19 +2209,18 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     await r.start()
     await until(() => [a1, a2, a3, c1, b1].every(id => settled(onsen, id)()), 25_000, 'all settled')
     const ran = starts(codexLog).map((x: any) => String(x.text ?? x.prompt ?? ''))
-    expect(ran).toHaveLength(3)
-    expect(ran[0]).toContain('真錢線')                                           // the Call first
-    expect(ran[1]).toContain('alert 103')                                        // the newest of the monitor, not 101 or 102
-    expect(ran[2]).toContain('alert 201')
-    expect(ran.join('\n')).not.toContain('alert 101')
-    expect(ran.join('\n')).not.toContain('alert 102')
-    for (const [id, call] of [[a1, '801'], [a2, '802']] as const) {
+    // 12-21 (Chiron mesh 57046): an alert is as urgent as a Call, so they run in the order they came; the monitor's older alerts still merge
+    const all = ran.join('\n----\n')
+    expect(ran.length).toBeLessThanOrEqual(3)
+    for (const w of ['真錢線', 'alert 103', 'alert 201']) expect(all).toContain(w)
+    expect(ran.join('\n')).not.toContain('alert 102')                         // merged into 103 while both waited (101 ran at once: nothing was ahead of it)
+    for (const [id, call] of [[a2, '802']] as const) {
       expect(onsen.reportsOf(id)).toEqual(['completed'])                         // never failed, never in a session
       const put = onsen.resultPuts.find(p => p.call === call)!
       expect(put.body.result.body.text).toContain('Call 803')
       expect(put.body.result.outcome).toBeUndefined()
     }
-    expect(r.state.jobs.map(j => j.item_id)).toEqual([c1, a3, b1])
+    expect(r.state.jobs.filter(j => j.state === 'done').map(j => j.item_id).sort()).toEqual([a1, c1, a3, b1].sort())
   }, 40_000)
 
   test('schedule fires wait with alerts behind a Call; two fires of one schedule: only the newer runs, the older completed with a runner note; another schedule after', async () => {
@@ -2380,12 +2379,47 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     onsen.call('864', 'nestor', 8640)
     const c3 = onsen.addItem('call', { text: '額度回來了', msg_id: 8640 }, { from: 'nestor', call_id: '864' })
     await until(() => settled(onsen, c3)(), 15_000, 'the next Call done')
-    const last = codexLog().filter((x: any) => x.ev === 'start').at(-1)
-    expect(last.text).toContain('runner 把 3 件轉給 nestor 處理')
-    expect(last.text).toContain('sandwich-duke 的呼叫 Call 862')
+    const runs = codexLog().filter((x: any) => x.ev === 'start').slice(1).map((x: any) => String(x.text))   // after the limit lifted
+    const listed = runs.find(t => t.includes('runner 把 3 件轉給 nestor 處理'))   // the first run after it (the waiting warning alert may run too)
+    expect(listed).toBeTruthy()
+    expect(listed).toContain('sandwich-duke 的呼叫 Call 862')
     expect(r.state.wall_forwarded).toEqual([])
     expect(r.state.walled_until).toBeNull()
   }, 40_000)
+
+  test('CODEX_RUNNER_FORK=1: a Call and an alert for a session whose run goes on start at once in a fork of it (the running run untouched); their answers go out; the session\'s next run starts with what the fork answered', async () => {
+    const H = 'codex#t-0a0b0c0d'
+    const { onsen, cfg, codexLog } = take({ max: 3, homeThread: H, priority: true, mergeCalls: true, fork: true })
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_FORK: '1' }).fork).toBe(true)
+    onsen.mode = 'take'
+    onsen.call('871', 'nestor', 8710); onsen.call('872', 'nestor', 8720); onsen.call('873', 'alert-dispatcher', null); onsen.call('874', 'nestor', 8740)
+    const c1 = onsen.addItem('call', { text: 'SLEEP:4 長的一跑', msg_id: 8710 }, { from: 'nestor', call_id: '871' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => codexLog().filter((x: any) => x.ev === 'start').length === 1, 10_000, 'the first run')
+    const t0 = Date.now()
+    const c2 = onsen.addItem('call', { text: '放行令', msg_id: 8720 }, { from: 'nestor', call_id: '872' })
+    const a1 = onsen.addItem('alert', { text: alert(701, 'gm', 'n', 'c').replace('warning', 'critical') }, { from: 'alert-dispatcher', call_id: '873' })
+    await until(() => codexLog().filter((x: any) => x.ev === 'start').length === 2, 5_000, 'the fork started while the first still runs')
+    expect(Date.now() - t0).toBeLessThan(5_000)
+    const fork = codexLog().filter((x: any) => x.ev === 'start')[1]
+    const first = codexLog().filter((x: any) => x.ev === 'start')[0]
+    expect(fork.fork).toBeTruthy()                                              // codex exec … fork <the session>
+    expect(fork.text).toContain('還在進行，這是另開的一段')
+    expect(fork.text).toContain('放行令')
+    await until(() => settled(onsen, c2)() && settled(onsen, a1)(), 10_000, 'the forks done')
+    expect(settled(onsen, c1)()).toBe(false)                                    // the first run still going: not killed
+    expect(codexLog().filter((x: any) => x.ev === 'start' && x.fork).map((x: any) => x.text).join('\n')).toContain('alert 701')   // in the same fork or the next one
+    expect(onsen.sends.some(x => x.to === 'nestor' && x.payload.reply_to_id === 8720)).toBe(true)
+    await until(() => settled(onsen, c1)(), 15_000, 'the first run done')
+    const c3 = onsen.addItem('call', { text: '下一件', msg_id: 8740 }, { from: 'nestor', call_id: '874' })
+    await until(() => settled(onsen, c3)(), 15_000, 'the next run')
+    const next = codexLog().filter((x: any) => x.ev === 'start').at(-1)
+    expect(next.fork).toBeFalsy(); expect(next.resume).toBeTruthy()
+    expect(next.text).toContain('段處理了急事')                                  // the forks' answers (the Call's, the alert's)
+    expect(r.state.sessions[`t:${H}`]!.fork_notes).toEqual([])
+    expect(first.resume ?? null).toBeNull()
+  }, 60_000)
 
   test('alerts already queued when the switch came on: one monitor\'s older ones are merged, never run; unset keeps first in, first out', async () => {
     const H = 'codex#t-0a0b0c0d'

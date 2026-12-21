@@ -168,6 +168,11 @@ export type Cfg = {
    *  member is taken and forwarded to that member as a Call (the original recipient, sender and Call named); the original Call's result
    *  says where it went. The first run after the limit lifts starts with the list of what was forwarded. Unset: they wait in Onsen */
   wallForward?: string | null
+  /** CODEX_RUNNER_FORK=1 (12-21, Chiron mesh 57046; Joey TG nestor:18238: a page alert waited 20 minutes behind a run of the session, a
+   *  Gate transfer stuck 37 minutes): a Call or an alert for a session whose run is going on starts at once in a fork of that session
+   *  (`codex exec fork <session>`: its context up to now, plus the running run's latest steps), never killing the running one; the fork's
+   *  answer goes to its callers as usual, and the session's next run starts with it. Unset: it waits for the running run */
+  fork?: boolean
   /** how often the registrations are looked at (CODEX_RUNNER_WAKE_POLL_S, default 3 s) */
   wakePollMs?: number
   log?:(level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
@@ -244,6 +249,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     priority: (env.CODEX_RUNNER_PRIORITY ?? '').trim() === '1',
     wake: (env.CODEX_RUNNER_WAKE ?? '').trim() === '1',
     mergeCalls: (env.CODEX_RUNNER_MERGE_CALLS ?? '').trim() === '1',
+    fork: (env.CODEX_RUNNER_FORK ?? '').trim() === '1',
     wallForward: MEMBER_NAME_RE.test((env.CODEX_RUNNER_WALL_FORWARD ?? '').trim()) ? env.CODEX_RUNNER_WALL_FORWARD!.trim() : null,
     wakeBad: /^(0|1)?$/.test((env.CODEX_RUNNER_WAKE ?? '').trim()) ? null : env.CODEX_RUNNER_WAKE!.trim().slice(0, 60),
     wakePollMs: Math.max(1, Math.min(60, Number(env.CODEX_RUNNER_WAKE_POLL_S) || 3)) * 1000,
@@ -489,6 +495,10 @@ export type Job = {
   own_text?: string
   /** this run carries the list of what was forwarded during the usage limit (cleared when it completes) */
   wall_list?: boolean
+  /** CODEX_RUNNER_FORK: this run is a fork of its session (codex exec fork <of>) while that session's run <main> goes on */
+  fork?: { of: string; main: string }
+  /** CODEX_RUNNER_FORK: the forks' answers this run started with (put back if the usage limit stops it) */
+  fork_notes?: Array<{ at: string; job: string; text: string }>
   /** WO-237: this job reads the answer to a Call this member made (that Call's id); its reaction goes where that Call was made for */
   answer_to?: string
   /** a schedule's run: the conversation its answer is also written into (CODEX_RUNNER_REPORT_CONVERSATION, set at intake) */
@@ -518,7 +528,9 @@ export type Job = {
 }
 /** one Codex session: an agent's thread (key t:<thread>) or a person's conversation (key say:<chat>: the page's say rows and that chat's
  *  person_message items alike, one conversation; conv:<conversation id> for a person_message with no client chat) */
-export type Sess = { dir: string; conversation_id: string | null; session_id: string | null; runs: number; thread: string | null; first_number: number | null }
+export type Sess = { dir: string; conversation_id: string | null; session_id: string | null; runs: number; thread: string | null; first_number: number | null
+  /** CODEX_RUNNER_FORK: what forks of this session answered while it ran; the session's next run starts with them */
+  fork_notes?: Array<{ at: string; job: string; text: string }> }
 export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, Sess>; says: string[]
   span: { id: string; started_at: string; trigger: any } | null; last_turn: { id: string; outcome: 'done' | 'failed'; ended_at: string } | null
   idle_since: string | null; last_activity_at: string | null
@@ -1017,6 +1029,7 @@ export class CodexRunner {
     else if (this.cfg.mailBad) this.log('warn', `CODEX_RUNNER_MAIL=${JSON.stringify(this.cfg.mailBad)} is not 1: ignored, a mail is left waiting`)
     if (this.cfg.priority) this.log('info', `priority: a person's message, a Call and a mail run before alerts and schedules (${this.reserved()} slot kept for them); queued alerts of one monitor are merged into the newest (CODEX_RUNNER_PRIORITY=1)`)
     else if (this.cfg.priorityBad) this.log('warn', `CODEX_RUNNER_PRIORITY=${JSON.stringify(this.cfg.priorityBad)} is not 1: ignored, first in, first out`)
+    if (this.cfg.fork) this.log('info', `fork: a Call or an alert for a session whose run is going on starts at once in a fork of it (CODEX_RUNNER_FORK=1)`)
     if (this.cfg.wallForward) this.log('info', `wall forward: while the account's usage limit holds, a Call or an alert sent here goes to ${this.cfg.wallForward} (CODEX_RUNNER_WALL_FORWARD)`)
     if (this.cfg.mergeCalls) this.log('info', `merge calls: a Call is taken the moment it comes; a session's queued Calls run together in its next run, its last message each one's result and reply (CODEX_RUNNER_MERGE_CALLS=1)`)
     if (this.cfg.wake) this.log('info', `wake: codex-wake on every run's PATH; a registered background job wakes its session when it ends, and once at its timeout (CODEX_RUNNER_WAKE=1, looked at every ${(this.cfg.wakePollMs ?? 3000) / 1000} s)`)
@@ -1608,8 +1621,7 @@ export class CodexRunner {
    *  them (it would wait behind every Call anyway), nor does a wake (a local job, not an Onsen item). 12-20 20:1xZ: 17 wakes and an alert
    *  queued held every slot, and Nestor's Calls (one a real-money release) stayed waiting in Onsen for 45 minutes */
   private highSlots(): number {
-    const lowKind = (j: Job) => j.kind === 'alert' || j.kind === 'scheduled'
-    return this.cfg.max - this.state.jobs.filter(j => OPEN.has(j.state) && !j.wake && (BUSY.has(j.state) || !lowKind(j))).length
+    return this.cfg.max - this.state.jobs.filter(j => OPEN.has(j.state) && !j.wake && (BUSY.has(j.state) || j.kind !== 'scheduled')).length
   }
   /** CODEX_RUNNER_PRIORITY=1: the slots an alert or a schedule may not take (one, when there is more than one): a person's message, a Call or a
    *  mail that comes in always finds a slot, and runs as soon as the job in its session ends */
@@ -1674,7 +1686,7 @@ export class CodexRunner {
       if (this.cfg.wallForward && row.call_id && (row.kind === 'call' || (row.kind === 'alert' && critical(row.payload?.text)))) await this.forwardRow(row)
       return
     }
-    if ((row.kind === 'alert' || row.kind === 'schedule') && this.cfg.priority) {   // PRIORITY: an alert or a schedule's fire waits its turn (takeAlerts)
+    if (row.kind === 'schedule' && this.cfg.priority) {           // PRIORITY: a schedule's fire waits its turn (takeAlerts); an alert is a Call (Chiron 57046)
       this.alertsWaiting.set(row.id, row)
       this.soonAlerts()
       return
@@ -1682,8 +1694,8 @@ export class CodexRunner {
     if (row.kind === 'message' || row.kind === 'control') {
       if (row.edit_of_item_id) return this.settleRow(row, 'completed', `person_edit of message ${p.message_id ?? '?'} (item ${row.edit_of_item_id})`)
       if (p.form_id != null && p.say !== true) return this.settleRow(row, 'completed', `form ${p.form_id}: a form answer, not a message`)
-    } else if (!(this.cfg.mergeCalls && row.kind === 'call')
-      && (this.cfg.priority && row.kind !== 'schedule' && row.kind !== 'alert' ? this.highSlots() : this.openSlots()) <= (row.kind === 'schedule' ? this.reserved() : 0)) return   // stays waiting (queued in Onsen) until a job ends (after() looks again)
+    } else if (!(this.cfg.mergeCalls && (row.kind === 'call' || row.kind === 'alert'))
+      && (this.cfg.priority && row.kind !== 'schedule' ? this.highSlots() : this.openSlots()) <= (row.kind === 'schedule' ? this.reserved() : 0)) return   // stays waiting (queued in Onsen) until a job ends (after() looks again)
     if (!(await this.takeRows([row])).has(row.id)) return
     await this.takeWork(this.items.takeGiven(row.id) ?? row)
   }
@@ -1721,7 +1733,7 @@ export class CodexRunner {
    *  Calls' result a runner note naming the Call they were merged into. Monitors in the order their oldest alert came */
   private async takeAlerts(): Promise<void> {
     if (this.stopped || this.alertTaking || !this.alertsWaiting.size || !this.take?.canReceive) return
-    if (this.openSlots() <= this.reserved() || this.state.jobs.some(j => (j.kind === 'alert' || j.kind === 'scheduled') && j.state === 'queued')) return
+    if (this.openSlots() <= this.reserved() || this.state.jobs.some(j => j.kind === 'scheduled' && j.state === 'queued')) return
     this.alertTaking = true
     try {
       const groups = new Map<string, InboxItem[]>()
@@ -1817,6 +1829,8 @@ export class CodexRunner {
       this.changed(x)
     }
     j.merged = undefined; j.parts = undefined
+    if (j.fork_notes?.length) { const sess = this.state.sessions[j.key]; if (sess) sess.fork_notes = [...j.fork_notes, ...(sess.fork_notes ?? [])]; j.fork_notes = undefined }
+    j.fork = undefined
     this.state.walled_since ??= this.iso()
     this.state.walled_until = iso
     this.state.walled_note = cut(error, 300)
@@ -1873,20 +1887,55 @@ export class CodexRunner {
     if (this.stopped || this.walled()) return
     if (this.cfg.priority) this.collapseQueuedAlerts()
     const busy = this.busy()
-    const keys = new Set(busy.map(j => j.key))
+    const keys = new Set(busy.filter(j => !j.fork).map(j => j.key))
+    const forked = new Set(busy.filter(j => j.fork).map(j => j.key))
     let free = this.cfg.max - busy.length
     // PRIORITY: a person's message, a Call, a mail before alerts and schedules (each group in the order it came; a schedule is not starved by
     // alerts, nor an alert by schedules)
     // and a person's message, a Call, a mail before the member's own wakes (12-20 20:1xZ: Nestor's release order behind 17 wakes)
-    const low = (j: Job) => j.kind === 'alert' || j.kind === 'scheduled'
+    const low = (j: Job) => j.kind === 'scheduled'                // Chiron 57046: an alert is as urgent as a Call
     const order = this.cfg.priority ? [...this.state.jobs.filter(j => !low(j) && !j.wake), ...this.state.jobs.filter(j => !!j.wake), ...this.state.jobs.filter(low)] : this.state.jobs
     for (const j of order) {
       if (free <= 0) break
-      if (j.state !== 'queued' || keys.has(j.key)) continue
+      if (j.state !== 'queued') continue
+      if (keys.has(j.key)) {
+        // CODEX_RUNNER_FORK: the session is running; a Call or an alert starts now in a fork of it (one fork at a time per session)
+        if (!this.cfg.fork || this.cfg.engine === 'agy' || !this.forkable(j) || forked.has(j.key)) continue   // agy has no fork
+        const main = busy.find(b => b.key === j.key && !b.fork)
+        // the session's id: known after its first run, else from the running first run's own events (thread.started)
+        const sid = this.state.sessions[j.key]?.session_id ?? (main?.dir && main.n ? readEvents(join(main.dir, '.codex-runner', `run-${main.n}.jsonl`)).session : null)
+        if (!main || !sid) continue
+        j.fork = { of: sid, main: main.id }
+        forked.add(j.key)
+        free--
+        void this.begin(j)
+        continue
+      }
       keys.add(j.key)
       free--
+      j.fork = undefined
       void this.begin(j)
     }
+  }
+  /** CODEX_RUNNER_FORK: what may start in a fork while its session runs: an agent's Call or an alert (not a #dev item, a mail, a wake, a schedule) */
+  private forkable(j: Job): boolean {
+    return j.source === 'call' && !j.mail && !j.wake && j.kind !== 'scheduled' && !devAsk(j.text)
+  }
+  /** CODEX_RUNNER_FORK: the running run's latest steps, for the fork to know what the other run is doing (its messages and commands) */
+  private runTail(main: Job | undefined, max = 10): string[] {
+    if (!main?.dir || !main.n) return []
+    let text = ''
+    try { text = readFileSync(join(main.dir, '.codex-runner', `run-${main.n}.jsonl`), 'utf8') } catch { return [] }
+    const out: string[] = []
+    for (const line of text.split('\n').slice(-400)) {
+      let e: any
+      try { e = JSON.parse(line) } catch { continue }
+      const it = e?.item
+      if (e?.type !== 'item.completed' || !it) continue
+      if (it.type === 'agent_message' && it.text) out.push(`- 說：${cut(String(it.text).replace(/\s+/g, ' '), 240)}`)
+      else if (it.type === 'command_execution' && it.command) out.push(`- 跑：${cut(String(it.command).replace(/\s+/g, ' '), 200)}`)
+    }
+    return out.slice(-max)
   }
   private openSpan(j: Job): void {
     if (this.state.span) return
@@ -1974,9 +2023,9 @@ export class CodexRunner {
    *  Calls, the member's own wakes, schedule fires, alerts, in that order, each its own section. Its last message is each Call's and each
    *  fire's result (and each caller's reply); alerts and wakes are answered to no one */
   private async mergeTurn(j: Job): Promise<void> {
-    await this.pullLow(j)
+    if (!j.fork) await this.pullLow(j)                              // a fork reads the urgent ones only (Calls, alerts)
     if (this.cfg.priority) this.collapseQueuedAlerts()
-    const more = this.state.jobs.filter(x => x !== j && x.key === j.key && x.state === 'queued' && this.turnKind(x))
+    const more = this.state.jobs.filter(x => x !== j && x.key === j.key && x.state === 'queued' && this.turnKind(x) && (!j.fork || this.forkable(x)))
     if (!more.length) return
     const kinds = ['call', 'wake', 'schedule', 'alert'] as const
     const all = [j, ...more]
@@ -2005,14 +2054,27 @@ export class CodexRunner {
     j.state = 'starting'
     if (j.source === 'person') this.mergeQueued(j)
     if (this.cfg.mergeCalls && this.turnKind(j)) await this.mergeTurn(j)   // one run reads everything queued for its session
-    if (this.state.wall_forwarded?.length && !this.walled()) {        // WALL_FORWARD: the first run after the limit lifts reads what went elsewhere
+    else if (j.wake) this.mergeWakes(j)
+    if (j.fork) {                                                   // CODEX_RUNNER_FORK: what the other run of this session is doing
+      const main = this.state.jobs.find(x => x.id === j.fork!.main)
+      j.own_text ??= j.text
+      j.text = [`〔你同一段思路的另一跑（${j.fork.main}，${main?.started_at?.slice(11, 16) ?? '?'}Z 起）還在進行，這是另開的一段，先處理下面這件急的；不要去動另一跑正在做的事，要協調就寫在檔案或回覆裡〕`,
+        ...(this.runTail(main).length ? ['另一跑最近的步驟：', ...this.runTail(main)] : []), '', j.text].join('\n')
+    } else if (this.state.sessions[j.key]?.fork_notes?.length) {    // CODEX_RUNNER_FORK: what the forks answered while this session ran
+      const notes = this.state.sessions[j.key]!.fork_notes!
+      this.state.sessions[j.key]!.fork_notes = []
+      j.fork_notes = notes
+      j.own_text ??= j.text
+      j.text = [`〔你上一跑進行時，另開的 ${notes.length} 段處理了急事，它們的最後一段是：〕`,
+        ...notes.map(n => `── ${n.at.slice(11, 16)}Z（${n.job}）──\n${n.text}`), '', j.text].join('\n')
+    }
+    if (!j.fork && this.state.wall_forwarded?.length && !this.walled()) {        // WALL_FORWARD: the first run after the limit lifts reads what went elsewhere
       const w = this.state.wall_forwarded
       j.own_text ??= j.text
       j.text = [`〔你的 Codex 用量到上限那段時間（到 ${w[0]!.until}），runner 把 ${w.length} 件轉給 ${w[0]!.to} 處理〕`,
         ...w.map(f => `- ${f.at.slice(0, 16).replace('T', ' ')}Z ${f.from} 的${f.kind === 'alert' ? '警報' : '呼叫'}${f.call_id ? ` Call ${f.call_id}` : ''}：${f.line}`), '', j.text].join('\n')
       j.wall_list = true
     }
-    else if (j.wake) this.mergeWakes(j)
     // WO-212: the Item is in the session now (its Call reads running); the messages merged into this run with it
     for (const x of [j, ...(j.merged ?? []).map(id => this.state.jobs.find(y => y.id === id))]) if (x?.item_id) this.items.report(x.item_id, 'in_session', { session_id: 'main' })
     this.openSpan(j)
@@ -2259,7 +2321,7 @@ export class CodexRunner {
     if (this.cfg.engine === 'agy') return agyArgv(j.dir!, j.resumed ?? null, this.cfg.model, effort, text, j.images ?? [], this.cfg.sandbox === 'danger-full-access')
     const model = [...(this.cfg.model ? ['-m', this.cfg.model] : []), ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : []),
       ...(j.dev ? ['-c', 'sandbox_workspace_write.network_access=true'] : [])]   // #dev: 127.0.0.1 and the throwaway PG (it opens the internet too)
-    return ['exec', '--skip-git-repo-check', '-s', this.cfg.sandbox, '-C', j.dir!, ...model, ...(j.resumed ? ['resume', j.resumed] : []), ...out, ...imgs, '--', text]
+    return ['exec', '--skip-git-repo-check', '-s', this.cfg.sandbox, '-C', j.dir!, ...model, ...(j.fork ? ['fork', j.fork.of] : j.resumed ? ['resume', j.resumed] : []), ...out, ...imgs, '--', text]
   }
   /** the fixed opening of every #dev item (Chiron mesh 13257) */
   devBrief(j: Job): string {
@@ -2445,6 +2507,10 @@ export class CodexRunner {
     if (ok) {
       if (this.state.walled_until) { this.log('info', `${j.id}: completed: the usage limit has lifted`); this.state.walled_until = this.state.walled_since = this.state.walled_note = null }
       if (j.wall_list) this.state.wall_forwarded = []
+      if (j.fork && last) {                                         // CODEX_RUNNER_FORK: the session's next run starts with what this fork answered
+        const sess = this.state.sessions[j.key]
+        if (sess) (sess.fork_notes ??= []).push({ at: this.iso(), job: j.id, text: cut(last, 3000) })
+      }
       j.outcome = 'completed'
       j.result_text = last || '（Codex 沒有留下最後一則訊息）'
       const made = madeBy(j.dir!, j.before ?? {}, j.dev ? 'repo' : undefined)
