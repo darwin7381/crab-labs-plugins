@@ -59,6 +59,7 @@
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
 import { agyArgv, readAgyEvents } from './agy.ts'
 import { readRegs, writeReg, type WakeReg } from './codex-wake.ts'
+import { AppClient, startBroker, execLine, type Rpc } from './resident.ts'
 import { serviceJson, warnWrite } from '../outbound-log.ts'
 import { serviceFetch, stderrLog, type HttpLog } from '../service-http.ts'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
@@ -179,6 +180,12 @@ export type Cfg = {
    *  wait for the time Codex gave). 12-22, Chiron mesh 57181 (WO-198, as Claude members do): 12-20 23:07Z astra-master and kot-astra waited
    *  for Codex's 12-27 00:41Z, the limit had lifted long before, 6 h 45 min stopped until someone restarted them */
   wallProbeMs?: number
+  /** CODEX_RUNNER_RESIDENT (on unless 0; a Codex member with a home thread): the member is one resident conversation, as a Claude member is
+   *  (12-22, Chiron mesh 57181; Joey TG chiron:3678). Its app-server (app-broker.ts, outlives a restart) holds one thread; whatever comes
+   *  while a turn goes on (a person's message, a Call, an alert, a mail, a wake, a schedule) is steered into that turn at once, else it
+   *  starts one. Each item is answered by the member with the fleet tool `answer` (to its tag), or, left unanswered, as below. A #dev item
+   *  still runs on its own (codex exec, its own clone) */
+  resident?: boolean
   log?:(level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
 }
 /** the #dev repo shortcuts: name → local path (Chiron mesh 13257: a shortcut, never a list that refuses the others) */
@@ -231,12 +238,14 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     host: (env.ONSEN_HOST || '').trim() || hostname().replace(/\.local$/, ''),
     root, stateDir, logFile: env.CODEX_RUNNER_LOG || join(stateDir, 'runner.log'),
     codexBin: env.CODEX_BIN || 'codex', sandbox: env.CODEX_RUNNER_SANDBOX || 'workspace-write',
-    max: Math.floor(num(env.CODEX_RUNNER_MAX, 3)), timeoutMs: num(env.CODEX_RUNNER_TIMEOUT_S, 1800) * 1000,
+    // 12-22 (Chiron mesh 57181): a run is stopped only when it has been silent this long (no event, no file written in its folder), never by
+    // the clock (1800 s stopped runs still working: am 8, ka 12, j416 with Nestor's Call 27821). CODEX_RUNNER_STALL_S; TIMEOUT_S read as the same
+    max: Math.floor(num(env.CODEX_RUNNER_MAX, 3)), timeoutMs: num(env.CODEX_RUNNER_STALL_S ?? env.CODEX_RUNNER_TIMEOUT_S, 1200) * 1000,
     killGraceMs: num(env.CODEX_RUNNER_KILL_GRACE_S, 10) * 1000, waitS: num(env.CODEX_RUNNER_WAIT_S, 25),
     maxFiles: 20, maxFileBytes: 25 * 1024 * 1024, lookupDelayMs: 35_000, retryMs: 15_000, adoptPollMs: 2_000,
     ...(engine === 'agy' ? { codexHome: null, childHome: null } : codexHomes(env, root)), authFrom: env.CODEX_RUNNER_AUTH_FROM || join(home, '.codex'),
     fleetRules: (env.CODEX_RUNNER_FLEET_RULES ?? '').trim() === 'off' ? null : ((env.CODEX_RUNNER_FLEET_RULES ?? '').trim() || join(home, '.claude', 'CLAUDE.md')),
-    devTimeoutMs: num(env.CODEX_RUNNER_DEV_TIMEOUT_S, 3600) * 1000,
+    devTimeoutMs: num(env.CODEX_RUNNER_DEV_STALL_S ?? env.CODEX_RUNNER_DEV_TIMEOUT_S, 1800) * 1000,
     devRepos: devRepos(env.CODEX_RUNNER_DEV_REPOS, home),
     devPg: (env.CODEX_RUNNER_DEV_PG || 'postgresql://postgres@127.0.0.1:55432').trim(),
     devBench: (env.CODEX_RUNNER_DEV_BENCH || '').trim().replace(/\/+$/, ''), devBenchTokens: (env.CODEX_RUNNER_DEV_BENCH_TOKENS || '').trim().replace(/\/+$/, ''),
@@ -258,6 +267,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     wallForward: MEMBER_NAME_RE.test((env.CODEX_RUNNER_WALL_FORWARD ?? '').trim()) ? env.CODEX_RUNNER_WALL_FORWARD!.trim() : null,
     wakeBad: /^(0|1)?$/.test((env.CODEX_RUNNER_WAKE ?? '').trim()) ? null : env.CODEX_RUNNER_WAKE!.trim().slice(0, 60),
     wakePollMs: Math.max(1, Math.min(60, Number(env.CODEX_RUNNER_WAKE_POLL_S) || 3)) * 1000,
+    resident: onUnless0(env.CODEX_RUNNER_RESIDENT),
     wallProbeMs: /^(0|off)$/i.test((env.CODEX_RUNNER_WALL_PROBE_S ?? '').trim()) ? 0 : Math.max(5, num(env.CODEX_RUNNER_WALL_PROBE_S, 60)) * 1000,
     priorityBad: /^(0|1)?$/.test((env.CODEX_RUNNER_PRIORITY ?? '').trim()) ? null : env.CODEX_RUNNER_PRIORITY!.trim().slice(0, 60),
     tmuxBin: tmuxBinOf(env), tmuxRoot: ((env.CODEX_RUNNER_TMUX_ROOT ?? '').trim() || '/tmp').replace(/\/+$/, '') || '/tmp',
@@ -501,6 +511,9 @@ export type Job = {
   own_text?: string
   /** this run carries the list of what was forwarded during the usage limit (cleared when it completes) */
   wall_list?: boolean
+  /** CODEX_RUNNER_RESIDENT: this job is in the member's resident thread (no process of its own); reminded: a turn ended with it unanswered
+   *  and the next one listed it */
+  resident?: boolean; reminded?: boolean
   /** CODEX_RUNNER_FORK: this run is a fork of its session (codex exec fork <of>) while that session's run <main> goes on */
   fork?: { of: string; main: string }
   /** CODEX_RUNNER_FORK: the forks' answers this run started with (put back if the usage limit stops it) */
@@ -544,7 +557,11 @@ export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, S
    *  walled_until; nothing new is taken; the jobs it stopped wait, not failed */
   walled_until?: string | null; walled_since?: string | null; walled_note?: string | null
   /** CODEX_RUNNER_WALL_FORWARD: what was forwarded while walled (listed at the start of the first run after) */
-  wall_forwarded?: Array<{ at: string; from: string; kind: string; call_id: string | null; line: string; to: string; until: string }> } & ItemsState
+  wall_forwarded?: Array<{ at: string; from: string; kind: string; call_id: string | null; line: string; to: string; until: string }>
+  /** CODEX_RUNNER_RESIDENT: the member's one thread; the app-server instance it is loaded in; the turn going on and the jobs in it */
+  resident?: ResState } & ItemsState
+export type ResState = { thread_id: string | null; instance: string | null; turn_id: string | null; turn_jobs: string[]; turn_started_at: string | null
+  last_text: string; last_event_at: string | null; turns: number; reminder: boolean; interrupt_why: string | null }
 const BUSY: ReadonlySet<JobState> = new Set(['starting', 'running', 'finishing'])
 const OPEN: ReadonlySet<JobState> = new Set(['lookup', 'queued', 'starting', 'running', 'finishing'])
 const KEEP_DONE = 200
@@ -1071,6 +1088,7 @@ export class CodexRunner {
     if (this.cfg.keepMs > 0) this.later(60_000, () => void this.sweepLoop())
     if (this.cfg.wake) this.later(this.cfg.wakePollMs ?? 3000, () => this.wakeLoop())
     this.later(2_000, () => this.controlLoop())
+    if (this.residentOn()) { void this.resConnect(); void this.answerServe(); this.later(this.stallEvery(), () => void this.resStallLoop()) }
     if (this.walled()) {                                            // the usage limit from before the restart: still waiting for it to lift
       this.log('warn', `the account's usage limit: nothing starts or is taken until ${this.state.walled_until}${this.probes() ? ' or the minute\'s probe finds it lifted' : ''}`)
       this.later(Date.parse(this.state.walled_until!) - this.now() + 1_000, () => this.pump())
@@ -1262,6 +1280,8 @@ export class CodexRunner {
     this.timers.clear()
     this.formsOn = false
     this.formsWake?.()
+    this.app?.close()
+    try { this.answerSrv?.stop(true) } catch {}
     await Promise.allSettled([this.puller.stop(), this.formsLoop, this.pullerStopping])
     this.save(true)
     if (o.offline !== false) {
@@ -1703,7 +1723,7 @@ export class CodexRunner {
       if (this.cfg.wallForward && row.call_id && (row.kind === 'call' || (row.kind === 'alert' && critical(row.payload?.text)))) await this.forwardRow(row)
       return
     }
-    if (row.kind === 'schedule' && this.cfg.priority) {           // PRIORITY: a schedule's fire waits its turn (takeAlerts); an alert is a Call (Chiron 57046)
+    if (row.kind === 'schedule' && this.cfg.priority && !this.residentOn()) {   // PRIORITY: a schedule's fire waits its turn (takeAlerts); an alert is a Call (Chiron 57046)
       this.alertsWaiting.set(row.id, row)
       this.soonAlerts()
       return
@@ -1711,7 +1731,7 @@ export class CodexRunner {
     if (row.kind === 'message' || row.kind === 'control') {
       if (row.edit_of_item_id) return this.settleRow(row, 'completed', `person_edit of message ${p.message_id ?? '?'} (item ${row.edit_of_item_id})`)
       if (p.form_id != null && p.say !== true) return this.settleRow(row, 'completed', `form ${p.form_id}: a form answer, not a message`)
-    } else if (!(this.cfg.mergeCalls && (row.kind === 'call' || row.kind === 'alert'))
+    } else if (!this.residentOn() && !(this.cfg.mergeCalls && (row.kind === 'call' || row.kind === 'alert'))
       && (this.cfg.priority && row.kind !== 'schedule' ? this.highSlots() : this.openSlots()) <= (row.kind === 'schedule' ? this.reserved() : 0)) return   // stays waiting (queued in Onsen) until a job ends (after() looks again)
     if (!(await this.takeRows([row])).has(row.id)) return
     await this.takeWork(this.items.takeGiven(row.id) ?? row)
@@ -1901,6 +1921,19 @@ export class CodexRunner {
     if (this.stopped || !this.walled() || this.probingWall) return
     this.probingWall = true
     try {
+      if (this.residentOn() && this.app && !this.app.closed) {     // the resident app-server says it without a run (account/rateLimits/read)
+        let r: any = null
+        try { r = await this.app.request('account/rateLimits/read', {}, 30_000) } catch (e) { this.log('warn', `usage-limit probe: ${e}`) }
+        if (r && r.ordinaryUsageAllowed === true && !((r.rateLimits?.primary?.usedPercent ?? 0) >= 100)) {
+          this.log('info', `the account's usage limit has lifted (the app-server says ordinary use is allowed): starting again`)
+          this.state.walled_until = this.state.walled_since = this.state.walled_note = null
+          this.save(); this.obs.update(this.observation())
+          if (this.take?.canReceive) this.peek?.reset()
+          this.pump()
+          return
+        }
+        if (r) return
+      }
       const dir = join(this.cfg.stateDir, 'wall-probe')
       mkdirSync(dir, { recursive: true, mode: 0o700 })
       const out = join(dir, 'events.jsonl')
@@ -1927,8 +1960,286 @@ export class CodexRunner {
         return
       } else if (this.walled()) this.log('warn', `usage-limit probe: exit ${code}${ev.error ? `: ${cut(ev.error, 160)}` : ''}; looked at again in ${dur(this.cfg.wallProbeMs!)}`)
     } catch (e) { this.log('warn', `usage-limit probe: ${e}`) }
-    finally { this.probingWall = false }
-    if (this.walled() && !this.stopped) this.later(this.cfg.wallProbeMs!, () => void this.probeWall())
+    finally {
+      this.probingWall = false
+      if (this.walled() && !this.stopped) this.later(this.cfg.wallProbeMs!, () => void this.probeWall())
+    }
+  }
+  // ---------------------------------------------------------------- CODEX_RUNNER_RESIDENT: one resident conversation (Chiron mesh 57181)
+  private app: AppClient | null = null
+  private appConnecting: Promise<boolean> | null = null
+  private feedChain: Promise<void> = Promise.resolve()
+  private answerSrv: { stop: (force?: boolean) => void } | null = null
+  private resSavedAt = 0
+  residentOn(): boolean { return !!this.cfg.resident && this.cfg.engine !== 'agy' && !!this.cfg.homeThread }
+  private res(): ResState {
+    return this.state.resident ??= { thread_id: null, instance: null, turn_id: null, turn_jobs: [], turn_started_at: null, last_text: '', last_event_at: null,
+      turns: 0, reminder: false, interrupt_why: null }
+  }
+  /** the home thread's session (its folder is the resident thread's working folder) */
+  private homeSess(): Sess {
+    const key = `t:${this.cfg.homeThread}`
+    return this.state.sessions[key] ??= { dir: join(this.cfg.root, folderOf(`home-${this.cfg.agent}`)), conversation_id: null, session_id: null, runs: 0,
+      thread: this.cfg.homeThread ?? null, first_number: null }
+  }
+  appSock(): string { return join(this.cfg.tmuxRoot, `cxa-${this.cfg.agent}.sock`.slice(0, 60)) }
+  answerSock(): string { return join(this.cfg.tmuxRoot, `cxr-${this.cfg.agent}.sock`.slice(0, 60)) }
+  private stallEvery(): number { return Math.max(50, Math.min(30_000, Math.floor(this.cfg.timeoutMs / 4))) }
+  /** the app-server's arguments: the fleet tools (`answer` and the Onsen ones) as an MCP server of its own */
+  appArgs(): string[] {
+    const env = { CODEX_RUNNER_ANSWER_SOCK: this.answerSock(), FLEET_MCP_AGENT: this.cfg.agent, FLEET_MCP_CREDENTIAL_FILE: this.cfg.credentialFile,
+      FLEET_MCP_ONSEN_BASE: this.cfg.base, HOME: homedir() }
+    const toml = (v: unknown): string => JSON.stringify(v)
+    return ['-c', `mcp_servers.fleet.command=${toml(process.execPath)}`, '-c', `mcp_servers.fleet.args=${toml(['run', join(import.meta.dir, 'fleet-mcp.ts')])}`,
+      '-c', `mcp_servers.fleet.env={${Object.entries(env).map(([k, v]) => `${k}=${toml(v)}`).join(', ')}}`,
+      ...(this.cfg.model ? ['-c', `model=${toml(this.cfg.model)}`] : [])]
+  }
+  /** connect to the member's app-server (app-broker: started when nothing listens); a new instance gets the thread loaded, and a turn that
+   *  was going in the old one is listed again in a new turn */
+  async resConnect(): Promise<boolean> {
+    if (this.app && !this.app.closed && this.app.hello) return true
+    if (this.appConnecting) return this.appConnecting
+    this.appConnecting = (async (): Promise<boolean> => {
+      const sock = this.appSock()
+      const client = new AppClient(sock, m => this.resMessage(m), () => { if (!this.stopped) { this.log('warn', 'resident: the app-server connection closed: connecting again'); this.later(1_000, () => void this.resConnect()) } })
+      let hello = existsSync(sock) ? await client.open(3_000) : null
+      if (!hello) {
+        const env = this.childEnv({ id: 'res', key: `t:${this.cfg.homeThread}` } as Job)
+        mkdirSync(join(this.tmuxDir({ id: 'res' } as Job), 'tmp'), { recursive: true, mode: 0o700 })
+        mkdirSync(this.homeSess().dir, { recursive: true, mode: 0o700 })
+        const pid = startBroker({ sock, codexBin: this.cfg.codexBin, args: this.appArgs(), env, cwd: this.homeSess().dir, log: join(this.cfg.stateDir, 'app-broker.log') })
+        this.log('info', `resident: app-broker started (pid ${pid}) at ${sock}`)
+        for (let i = 0; i < 100 && !hello && !this.stopped; i++) { await Bun.sleep(100); if (existsSync(sock)) hello = await client.open(3_000) }
+      }
+      if (!hello || this.stopped) { if (!this.stopped) this.log('error', `resident: no app-server at ${sock} (see ${join(this.cfg.stateDir, 'app-broker.log')}); trying again in 10 s`); client.close(); this.later(10_000, () => void this.resConnect()); return false }
+      this.app = client
+      const rs = this.res()
+      if (rs.instance !== hello.instance) {
+        const lost = rs.turn_id !== null
+        try { await this.resThread() } catch (e) { this.log('error', `resident: the thread could not be loaded: ${e}`); client.close(); this.app = null; this.later(10_000, () => void this.resConnect()); return false }
+        rs.instance = hello.instance
+        if (lost) { rs.turn_id = null; this.resRemind('codex-runner 重新啟動時，app-server 也換了一個，上一回合被中斷了') }
+      }
+      this.log('info', `resident: app-server ${hello.instance.slice(0, 8)} (pid ${hello.pid}), thread ${rs.thread_id}${rs.turn_id ? `, turn ${rs.turn_id} going on` : ''}`)
+      this.save()
+      this.pump()
+      return true
+    })().finally(() => { this.appConnecting = null })
+    return this.appConnecting
+  }
+  /** the member's thread in this app-server: the one it had (or the home session's `codex exec` session: the same history), else a new one */
+  private async resThread(): Promise<void> {
+    const rs = this.res(), app = this.app!
+    const base = { cwd: this.homeSess().dir, approvalPolicy: 'never', sandbox: this.cfg.sandbox, ...(this.cfg.model ? { model: this.cfg.model } : {}) }
+    const id = rs.thread_id ?? this.homeSess().session_id ?? null
+    if (id) {
+      try { const r = await app.request('thread/resume', { threadId: id, ...base, excludeTurns: true }, 120_000); rs.thread_id = r?.thread?.id ?? id; return }
+      catch (e) { this.log('warn', `resident: thread ${id} not resumed (${e instanceof Error ? e.message : e}): a new one`) }
+    }
+    const r = await app.request('thread/start', base, 120_000)
+    rs.thread_id = r.thread.id
+    this.log('info', `resident: new thread ${rs.thread_id}`)
+  }
+  /** what the app-server says */
+  private resMessage(m: Rpc): void {
+    if (m.id !== undefined && m.method) {                         // it asks something (an approval, a question): no one to ask here
+      this.log('warn', `resident: the app-server asked ${m.method}: declined (approval policy never, no one to ask)`)
+      this.app?.respond(m.id, null, { code: -32000, message: 'codex-runner: no one to ask' })
+      return
+    }
+    const rs = this.res(), p = m.params ?? {}
+    if (p.threadId && rs.thread_id && p.threadId !== rs.thread_id) return
+    if (!p.threadId && m.method !== 'error') return
+    rs.last_event_at = this.iso()
+    const line = execLine(m)
+    if (line) for (const id of rs.turn_jobs) {
+      const j = this.state.jobs.find(x => x.id === id)
+      if (j && j.state === 'running' && j.dir && j.n) try { appendFileSync(join(j.dir, '.codex-runner', `run-${j.n}.jsonl`), line + '\n') } catch {}
+    }
+    if (m.method === 'turn/started' && !rs.turn_id && p.turn?.id) rs.turn_id = p.turn.id
+    else if (m.method === 'item/completed' && p.item?.type === 'agentMessage' && (!rs.turn_id || p.turnId === rs.turn_id)) rs.last_text = String(p.item.text ?? '')
+    else if (m.method === 'turn/completed' && p.turn?.id && p.turn.id === rs.turn_id) { this.resTurnEnd(p.turn); return }
+    if (this.now() - this.resSavedAt > 5_000) { this.resSavedAt = this.now(); this.save() }
+  }
+  /** one job into the thread: steered into the turn going on, else a turn of its own (one at a time, in the order they came) */
+  private resFeed(j: Job): void {
+    this.feedChain = this.feedChain.then(() => this.resInput(j)).catch(e => {
+      this.log('error', `${j.id}: not given to the resident thread: ${e instanceof Error ? e.message : e}; waiting again`)
+      if (j.state === 'running' || j.state === 'starting') { j.state = 'queued'; this.res().turn_jobs = this.res().turn_jobs.filter(x => x !== j.id); this.changed(j) }
+      this.later(5_000, () => this.pump())
+    })
+  }
+  private async resInput(j: Job): Promise<void> {
+    if (this.stopped || j.state !== 'starting') return
+    if (!(await this.resConnect())) { j.state = 'queued'; this.changed(j); return }
+    const rs = this.res(), app = this.app!
+    j.resident = true
+    j.state = 'running'
+    this.stats.runs++
+    mkdirSync(join(j.dir!, '.codex-runner'), { recursive: true, mode: 0o700 })
+    const input = [{ type: 'text', text: this.resText(j), text_elements: [] }, ...(j.images ?? []).map(path => ({ type: 'localImage', path }))]
+    rs.turn_jobs.push(j.id)
+    let how = ''
+    if (rs.turn_id) {
+      try { await app.request('turn/steer', { threadId: rs.thread_id, expectedTurnId: rs.turn_id, input }); how = `steered into turn ${rs.turn_id}` }
+      catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        if (!/expected active turn|no active turn|not active|no turn/i.test(msg)) { rs.turn_jobs = rs.turn_jobs.filter(x => x !== j.id); throw e }
+        this.log('info', `${j.id}: turn ${rs.turn_id} ended just now (${cut(msg, 120)}): a new turn`)
+        if (rs.turn_id) { const ended = rs.turn_id; rs.turn_id = null; void ended }
+      }
+    }
+    if (!how) {
+      const keep = rs.turn_jobs.filter(x => x === j.id)
+      const r = await app.request('turn/start', { threadId: rs.thread_id, input, ...(this.cfg.effort ? { effort: this.cfg.effort } : {}) }, 120_000)
+        .catch(e => { rs.turn_jobs = rs.turn_jobs.filter(x => x !== j.id); throw e })
+      if (rs.turn_id && rs.turn_id === r?.turn?.id) how = `steered into turn ${rs.turn_id}`   // it was going after all: the input joined it
+      else { rs.turn_id = r?.turn?.id ?? null; rs.turn_jobs = keep; rs.turn_started_at = this.iso(); rs.last_text = ''; rs.reminder = false; rs.interrupt_why = null; rs.turns++; how = `turn ${rs.turn_id} started` }
+    }
+    rs.last_event_at = this.iso()
+    this.log('info', `${j.id}: ${how} (resident thread ${rs.thread_id}, ${j.images?.length ?? 0} image(s))`)
+    this.changed(j)
+    if (this.cfg.progress && j.source === 'person' && j.conversation_id) this.watchProgress(j, j.n)
+  }
+  /** who a job is from, in a line (the tag's header and the answer tool's reply) */
+  private resWho(j: Job): string {
+    if (j.wake) return `背景工作叫醒 ${j.wake.id}「${j.wake.label}」`
+    if (j.mail) return `${j.caller ?? '?'} 的信 #${j.mail.id}${j.mail.title ? `「${cut(j.mail.title, 60)}」` : ''}`
+    if (j.source === 'person') return `${j.caller ?? '對方'} 的訊息${j.conversation_id ? `（對話 ${j.conversation_id}）` : ''}`
+    const what = j.kind === 'alert' ? '警報' : j.kind === 'scheduled' ? '排程' : '呼叫'
+    return `${j.caller ?? '?'} 的${what}${j.call_id ? ` Call ${j.call_id}` : ''}`
+  }
+  private resText(j: Job): string {
+    const head = j.wake ? `〔#${j.id}｜${this.resWho(j)}｜${this.iso().slice(11, 16)}Z｜不用回〕`
+      : `〔#${j.id}｜${this.resWho(j)}｜${(j.received_at ?? this.iso()).slice(11, 16)}Z｜處理完用 fleet 的 answer 工具回這一件：to="#${j.id}"${j.mail ? '；不回信就寫「不回信」' : ''}〕`
+    return [head, this.promptText(j)].join('\n')
+  }
+  /** the member answered a job (the answer tool) */
+  resAnswer(to: string, text: string): { ok: boolean; message: string } {
+    const id = String(to ?? '').trim().replace(/^#/, '')
+    const j = this.state.jobs.find(x => x.id === id)
+    if (!j || !j.resident) return { ok: false, message: `沒有 #${id} 這一件（代號在每一件開頭的〔#j…〕）` }
+    if (j.state !== 'running') return { ok: false, message: `#${id} 已經回過了，或已經結束（${j.state}）` }
+    if (j.wake) { this.resFinish(j, String(text ?? ''), 'completed'); return { ok: true, message: `#${id} 是叫醒，不用回；記下了` } }
+    const body = String(text ?? '').trim()
+    if (!body) return { ok: false, message: '回覆是空的' }
+    this.resFinish(j, body, 'completed')
+    return { ok: true, message: `#${id} 的回覆交給 runner 送出（${this.resWho(j)}）` }
+  }
+  private resFinish(j: Job, text: string, outcome: 'completed' | 'failed'): void {
+    if (j.state !== 'running') return
+    j.ended_at = this.iso(); j.outcome = outcome
+    j.result_text = text || (outcome === 'completed' ? '（Codex 沒有留下最後一則訊息）' : `${this.name} 這一件沒做完。`)
+    j.files = []; j.skipped_files = []
+    if (outcome === 'completed' && j.result_text.length > RESULT_ATTACH_AT && j.dir && j.n) {
+      try { writeFileSync(join(j.dir, `last-${j.n}.txt`), j.result_text, { mode: 0o600 }); j.files = [`last-${j.n}.txt`] } catch {}
+    }
+    j.state = 'finishing'
+    this.log('info', `${j.id}: answered in the resident thread (${outcome})`)
+    this.changed(j)
+    void this.report(j)
+  }
+  /** a turn ended: what nobody answered */
+  private resTurnEnd(turn: any): void {
+    const rs = this.res()
+    const jobs = rs.turn_jobs.map(id => this.state.jobs.find(x => x.id === id)).filter((x): x is Job => !!x)
+    const open = jobs.filter(x => x.state === 'running')
+    const last = rs.last_text, status = String(turn.status ?? ''), err = String(turn.error?.message ?? '')
+    const why = rs.interrupt_why, wasReminder = rs.reminder
+    rs.turn_id = null; rs.interrupt_why = null; rs.reminder = false; rs.last_event_at = this.iso()
+    this.log('info', `resident: turn ${turn.id} ${status}${err ? ` (${cut(err, 160)})` : ''}: ${jobs.length} job(s), ${open.length} not answered`)
+    for (const x of open.filter(x => x.wake)) this.resFinish(x, last, 'completed')
+    const left = open.filter(x => !x.wake)
+    if (status === 'failed') {
+      const wall = usageWall(err, this.now())
+      if (wall) { this.resWall(left, wall, err); return }
+      for (const x of left) this.resFinish(x, [`${this.name} 這一件沒做完：這一回合出錯（${cut(err, 300) || 'failed'}）。`, last ? `\n做到的最後一段：\n${cut(last, 4000)}` : ''].join('\n').trim(), 'failed')
+    } else if (left.length) {
+      if (status === 'completed' && !why && left.length === 1 && jobs.length === 1 && last) this.resFinish(left[0]!, last, 'completed')   // one item, its turn's last word
+      else if (wasReminder || left.every(x => x.reminded)) for (const x of left) {
+        if (last) this.resFinish(x, last, 'completed')
+        else this.resFinish(x, `${this.name} 這一件沒有回覆（回合結束，提醒過一次也沒回）。`, 'failed')
+      } else {
+        rs.turn_jobs = []
+        this.resRemind(why ? `上一回合${why}，runner 中斷了它` : '這一回合結束了', left)
+      }
+    }
+    if (!rs.turn_id) rs.turn_jobs = rs.turn_jobs.filter(id => this.state.jobs.find(x => x.id === id)?.state === 'running')
+    this.save()
+    this.closeSpanIfIdle('done')
+    this.pump()
+  }
+  /** a new turn that lists what is still not answered */
+  private resRemind(why: string, jobs?: Job[]): void {
+    const rs = this.res()
+    const left = (jobs ?? rs.turn_jobs.map(id => this.state.jobs.find(x => x.id === id)).filter((x): x is Job => !!x)).filter(x => x.state === 'running' && !x.wake)
+    if (!left.length) { rs.turn_jobs = []; return }
+    for (const x of left) x.reminded = true
+    const text = [`〔runner：${why}，下面 ${left.length} 件還沒回。每一件用 fleet 的 answer 工具回一則（to=代號）；不用回的信寫「不回信」〕`,
+      ...left.map(x => `- #${x.id} ${this.resWho(x)}：${cut((x.own_text ?? x.text).split('\n').find(l => l.trim()) ?? '', 120)}`)].join('\n')
+    this.feedChain = this.feedChain.then(async () => {
+      if (!(await this.resConnect())) return
+      const r = await this.app!.request('turn/start', { threadId: rs.thread_id, input: [{ type: 'text', text, text_elements: [] }] }, 120_000)
+      if (!rs.turn_id || rs.turn_id !== r?.turn?.id) { rs.turn_id = r?.turn?.id ?? null; rs.turn_started_at = this.iso(); rs.last_text = ''; rs.turns++ }
+      rs.turn_jobs = [...new Set([...rs.turn_jobs, ...left.map(x => x.id)])]
+      rs.reminder = true; rs.interrupt_why = null; rs.last_event_at = this.iso()
+      this.log('info', `resident: turn ${rs.turn_id} lists ${left.length} job(s) not answered (${why})`)
+      this.save()
+    }).catch(e => this.log('error', `resident: the reminder turn did not start: ${e}`))
+  }
+  /** the account's usage limit in the resident thread: its jobs wait (not failed), nothing starts until the probe finds it lifted */
+  private resWall(jobs: Job[], until: number, error: string): void {
+    for (const x of jobs) { x.state = 'queued'; x.resident = undefined; x.reminded = undefined; x.ended_at = undefined; this.changed(x) }
+    this.res().turn_jobs = []
+    this.state.walled_since ??= this.iso()
+    this.state.walled_until = new Date(until).toISOString()
+    this.state.walled_note = cut(error, 300)
+    this.log('warn', `resident: the account's usage limit (${cut(error, 200)}): ${jobs.length} job(s) wait; nothing starts or is taken until ${this.state.walled_until} or the probe finds it lifted`)
+    this.save()
+    this.obs.update(this.observation())
+    this.later(Math.max(1_000, until - this.now() + 1_000), () => this.pump())
+    if (this.probes()) this.later(this.cfg.wallProbeMs!, () => void this.probeWall())
+    if (this.cfg.wallForward) void this.forwardQueued()
+    if (this.take?.canReceive) this.peek?.reset()
+  }
+  /** a turn silent for the limit (no event from the app-server, nothing written in its folder) is interrupted; what it had not answered is
+   *  listed in the next turn (the member hears why) */
+  private async resStallLoop(): Promise<void> {
+    try {
+      const rs = this.res()
+      if (rs.turn_id && this.app && !this.app.closed) {
+        let at = Date.parse(rs.last_event_at ?? rs.turn_started_at ?? '') || this.now()
+        if (this.now() - at >= this.cfg.timeoutMs) at = Math.max(at, lastUsed(this.homeSess().dir))
+        if (this.now() - at >= this.cfg.timeoutMs && !rs.interrupt_why) {
+          rs.interrupt_why = `${dur(this.cfg.timeoutMs)}沒有任何動靜（沒有新事件、資料夾裡沒有寫入）`
+          this.log('warn', `resident: turn ${rs.turn_id} silent for ${Math.round(this.cfg.timeoutMs / 1000)} s: interrupted`)
+          this.save()
+          try { await this.app.request('turn/interrupt', { threadId: rs.thread_id, turnId: rs.turn_id }, 30_000) } catch (e) { this.log('warn', `resident: turn/interrupt: ${e}`) }
+        }
+      }
+    } catch (e) { this.log('warn', `resident: stall check: ${e}`) }
+    this.later(this.stallEvery(), () => void this.resStallLoop())
+  }
+  /** the answer tool's way in (fleet-mcp.ts → this socket): POST /answer {to, text} */
+  private async answerServe(): Promise<void> {
+    const path = this.answerSock()
+    try { rmSync(path, { force: true }) } catch {}
+    try {
+      this.answerSrv = Bun.serve({ unix: path, fetch: async req => {
+        const u = new URL(req.url)
+        if (req.method === 'POST' && u.pathname === '/answer') {
+          let b: any = {}
+          try { b = await req.json() } catch {}
+          const r = this.resAnswer(String(b.to ?? ''), String(b.text ?? ''))
+          return Response.json(r, { status: r.ok ? 200 : 400 })
+        }
+        if (req.method === 'GET' && u.pathname === '/open') {
+          const rs = this.res()
+          return Response.json({ open: rs.turn_jobs.map(id => this.state.jobs.find(x => x.id === id)).filter((x): x is Job => !!x && x.state === 'running' && !x.wake).map(x => ({ to: `#${x.id}`, who: this.resWho(x) })) })
+        }
+        return new Response('not found', { status: 404 })
+      } }) as unknown as { stop: (force?: boolean) => void }
+    } catch (e) { this.log('error', `resident: the answer socket ${path} did not open: ${e}`) }
   }
   /** before walled_until nothing starts and nothing new is taken */
   walled(): boolean {
@@ -1940,8 +2251,10 @@ export class CodexRunner {
   busy(): Job[] { return this.state.jobs.filter(j => BUSY.has(j.state)) }
   pump(): void {
     if (this.stopped || this.walled()) return
-    if (this.cfg.priority) this.collapseQueuedAlerts()
-    const busy = this.busy()
+    if (this.residentOn()) {                                        // one resident conversation: everything goes in now (a #dev item runs on its own)
+      for (const j of this.state.jobs) if (j.state === 'queued' && !devAsk(j.text)) void this.begin(j)
+    } else if (this.cfg.priority) this.collapseQueuedAlerts()
+    const busy = this.busy().filter(j => !j.resident)
     const keys = new Set(busy.filter(j => !j.fork).map(j => j.key))
     let free = this.cfg.max - busy.length
     // PRIORITY: a person's message, a Call, a mail before alerts and schedules (each group in the order it came; a schedule is not starved by
@@ -1952,6 +2265,7 @@ export class CodexRunner {
     for (const j of order) {
       if (free <= 0) break
       if (j.state !== 'queued') continue
+      if (this.residentOn() && !devAsk(j.text)) continue
       if (keys.has(j.key)) {
         // CODEX_RUNNER_FORK: the session is running; a Call or an alert starts now in a fork of it, beside any fork already going (12-21
         // 21:40Z: an alert waited 5.5 minutes behind a fork that ran 28; the slots, CODEX_RUNNER_MAX, are the only bound)
@@ -2106,8 +2420,11 @@ export class CodexRunner {
   /** accept → folder and attachments → running → codex */
   private async begin(j: Job): Promise<void> {
     j.state = 'starting'
-    if (j.source === 'person') this.mergeQueued(j)
-    if (this.cfg.mergeCalls && this.turnKind(j)) await this.mergeTurn(j)   // one run reads everything queued for its session
+    const res = this.residentOn() && !devAsk(j.text)              // CODEX_RUNNER_RESIDENT: into the resident thread, each item on its own
+    if (res) j.fork = undefined
+    else if (j.source === 'person') this.mergeQueued(j)
+    if (res) {}
+    else if (this.cfg.mergeCalls && this.turnKind(j)) await this.mergeTurn(j)   // one run reads everything queued for its session
     else if (j.wake) this.mergeWakes(j)
     if (j.fork) {                                                   // CODEX_RUNNER_FORK: what the other run of this session is doing
       const main = this.state.jobs.find(x => x.id === j.fork!.main)
@@ -2140,7 +2457,7 @@ export class CodexRunner {
         if (o === 'stopped') return                                 // still 'starting' on disk: queued again at the next start
         if (o === 'gone') { j.state = 'skipped'; this.log('info', `${j.id}: ${j.why}: no run`); this.after(j); return }
       }
-      const conv = await this.session(j)
+      const conv = res ? this.homeSess() : await this.session(j)
       if (j.source === 'call') {
         const ok = await this.callState(j, 'accepted')
         if (ok === 'gone') { j.state = 'skipped'; j.why = 'the Call is over (cancelled, or done elsewhere) before it started'; this.log('info', `${j.id}: ${j.why}`); this.after(j); return }
@@ -2155,11 +2472,11 @@ export class CodexRunner {
       }
       await this.fetchAttachments(j)
       const ask = devAsk(j.text)
-      if (ask) this.prepareDev(j, ask)                              // the clone and its branch, before Codex starts (it never pushes)
+      if (ask && !res) this.prepareDev(j, ask)                      // the clone and its branch, before Codex starts (it never pushes)
       conv.runs++
       j.n = conv.runs
       j.resumed = conv.session_id
-      j.before = snapshot(conv.dir, j.dev ? 'repo' : undefined)
+      j.before = res ? {} : snapshot(conv.dir, j.dev ? 'repo' : undefined)
       j.started_at = this.iso()
       if (this.stopped) return                                      // stopping: still 'starting' on disk, queued again at the next start
       const notReady = codexHomeReady(this.cfg)                     // Codex's own home missing: this item fails with the note, never runs elsewhere
@@ -2167,7 +2484,8 @@ export class CodexRunner {
       if (j.source === 'call') await this.callState(j, 'running')
       else void this.facts(j, ['in_session', 'seen'])
       if (this.stopped) return
-      this.spawnRun(j)
+      if (res) this.resFeed(j)
+      else this.spawnRun(j)
     } catch (e) {
       this.log('error', `${j.id}: could not start: ${e instanceof Error ? e.message : e}`)
       j.started_at ??= this.iso()
@@ -2360,9 +2678,8 @@ export class CodexRunner {
   // ---------------------------------------------------------------- the run
   /** new: exec <options> --json -o <last> [-i …] -- <text>; resume: exec <options> resume <session> --json -o <last> [-i …] -- <text> (resume takes
    *  --json, -o and -i after its name; -s and -C only before it). `--` keeps the text from being read as one more image (-i takes several). */
-  argv(j: Job): string[] {
-    const out = ['--json', '-o', join(j.dir!, `last-${j.n}.txt`)]
-    const imgs = (j.images ?? []).flatMap(p => ['-i', p])
+  /** what the model reads for a job (its text, what it replies to, the notes on its attachments; a #dev item's fixed opening) */
+  promptText(j: Job): string {
     // a person's message may have no text (a photo with no caption); one with neither text nor attachments says its kind
     const head = j.text.trim() || (j.source === 'person' && !j.attachments.length ? `（一則沒有文字的 ${j.kind ?? 'text'} 訊息）` : '（只有附件）')
     const brief = j.dev ? [this.devBrief(j), ''] : []
@@ -2370,7 +2687,12 @@ export class CodexRunner {
       ? [`（這段時間收到 ${j.parts.length} 則，照時間排；全部看完，回一則答案，每一則都要回應到）`,
         ...j.parts.flatMap(p => ['', `[${taipei(p.at)} 訊息 ${p.mid}]`, p.text.trim() || '（只有附件）', ...(p.context ?? [])])]
       : [head, ...(j.context?.length ? ['', ...j.context] : [])]
-    const text = [...brief, ...body, ...(j.notes?.length ? ['', ...j.notes.map(n => `（${n}）`)] : [])].join('\n')
+    return [...brief, ...body, ...(j.notes?.length ? ['', ...j.notes.map(n => `（${n}）`)] : [])].join('\n')
+  }
+  argv(j: Job): string[] {
+    const out = ['--json', '-o', join(j.dir!, `last-${j.n}.txt`)]
+    const imgs = (j.images ?? []).flatMap(p => ['-i', p])
+    const text = this.promptText(j)
     const effort = j.dev ? this.cfg.devEffort ?? this.cfg.effort : this.cfg.effort     // Chiron #200750: #dev at max, the rest as set
     if (this.cfg.engine === 'agy') return agyArgv(j.dir!, j.resumed ?? null, this.cfg.model, effort, text, j.images ?? [], this.cfg.sandbox === 'danger-full-access')
     const model = [...(this.cfg.model ? ['-m', this.cfg.model] : []), ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : []),
@@ -2499,18 +2821,31 @@ export class CodexRunner {
     this.later(everyMs, tick)
   }
   private limit(j: Job): number { return j.dev ? this.cfg.devTimeoutMs : this.cfg.timeoutMs }
+  /** 12-22 (Chiron mesh 57181): stopped only when silent for its limit (no event in its run file, nothing written in its folder), never by
+   *  the clock */
   private armTimeout(j: Job): void {
-    const left = Date.parse(j.started_at!) + this.limit(j) - this.now()
-    this.later(left, () => {
+    const every = Math.max(50, Math.min(30_000, Math.floor(this.limit(j) / 4)))
+    const check = (): void => {
       if (j.state !== 'running' || !j.pid) return
+      let at = Date.parse(j.started_at!) || 0
+      try { at = Math.max(at, statSync(join(j.dir!, '.codex-runner', `run-${j.n}.jsonl`)).mtimeMs) } catch {}
+      if (this.now() - at < this.limit(j)) return void this.later(every, check)
+      if (j.dir) at = Math.max(at, lastUsed(j.dir))
+      if (this.now() - at < this.limit(j)) return void this.later(every, check)
+      this.stopSilent(j)
+    }
+    this.later(every, check)
+  }
+  private stopSilent(j: Job): void {
+    {
       j.timed_out = true
-      this.log('warn', `${j.id}: ${Math.round(this.limit(j) / 1000)} s without finishing: SIGTERM to its process group, SIGKILL in ${this.cfg.killGraceMs / 1000} s`)
+      this.log('warn', `${j.id}: ${Math.round(this.limit(j) / 1000)} s with no event and nothing written: SIGTERM to its process group, SIGKILL in ${this.cfg.killGraceMs / 1000} s`)
       this.save()
       const pid = j.pid                                       // this run's: a #dev continuation gets a new pid before the SIGKILL fires
       killGroup(pid, 'SIGTERM')
       this.later(this.cfg.killGraceMs, () => killGroup(pid, 'SIGKILL'))   // the whole group: what codex started dies with it
       // an adopted run has no exit event: the poll sees it go
-    })
+    }
   }
   /** the process ended (its exit event, or the poll of an adopted one): what it left decides */
   private exited(j: Job, code: number | null, signal: string | null): void {
@@ -2544,7 +2879,7 @@ export class CodexRunner {
       conv.runs++
       j.n = conv.runs
       j.resumed = ev.session ?? conv.session_id
-      j.text = `時間到了（${dur(this.limit(j))}），你被停下來了。請在同一個分支接著把剩下的做完，做完照原本的格式回覆（commit 清單、跑過的、跑不了的、要負責人定的）。`
+      j.text = `你 ${dur(this.limit(j))}沒有任何動靜，被停下來了。請在同一個分支接著把剩下的做完，做完照原本的格式回覆（commit 清單、跑過的、跑不了的、要負責人定的）。`
       j.started_at = this.iso()
       this.log('info', `${j.id}: #dev stopped at its limit: going on once in the same session (run ${j.n})`)
       this.changed(j)
@@ -2587,7 +2922,7 @@ export class CodexRunner {
       j.outcome = 'failed'
       let stderr = ''
       try { stderr = readFileSync(join(meta, `run-${j.n}.stderr`), 'utf8') } catch {}
-      const why = j.why ?? (j.timed_out ? `超過 ${dur(this.limit(j))}沒結束，已停止`
+      const why = j.why ?? (j.timed_out ? `${dur(this.limit(j))}沒有任何動靜（沒有新事件、資料夾裡沒有寫入），已停止`
         : adopted ? `codex-runner 重新啟動時，這一件的 ${this.cfg.engine} 程序已經不在，事件裡也沒有完成的紀錄`
           : signal ? `${this.cfg.engine} 被 ${signal} 結束` : code === 0 && noLast ? `${this.cfg.engine} 結束了，但沒有留下最後一則訊息` : `${this.cfg.engine} 結束碼 ${code}`)
       const t = tail(stderr.trim(), 30, 3000)
@@ -3111,6 +3446,7 @@ export class CodexRunner {
     for (const j of this.state.jobs) {
       if (j.state === 'starting') { j.state = 'queued'; n++ }
       else if (j.state === 'lookup') this.later(Math.max(0, Date.parse(j.lookup_at ?? this.iso()) - this.now()), () => void this.lookup(j))
+      else if (j.state === 'running' && j.resident) n++               // in the resident thread: its app-server (app-broker) outlives this process
       else if (j.state === 'running') {
         n++
         if (alive(j.pid)) {

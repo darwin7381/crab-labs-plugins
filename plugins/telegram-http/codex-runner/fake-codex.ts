@@ -18,6 +18,7 @@ import { createServer } from 'node:net'
 import { appendFileSync, existsSync, fstatSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+if (process.argv[2] === 'app-server') { await import('./fake-app-server.ts'); await new Promise(() => {}) }   // the resident member's app-server
 const argv = process.argv.slice(2)
 let dir = '', out = '', resume: string | null = null, forkOf: string | null = null, text = ''
 const images: string[] = []

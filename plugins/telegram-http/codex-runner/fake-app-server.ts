@@ -1,0 +1,138 @@
+// A stand-in for `codex app-server` (stdio JSON-RPC) in the tests: fake-codex.ts runs this when its first argument is app-server.
+// Each input's text decides what the "model" does:
+//   SLEEP:n   a command that takes n seconds (events before and after)
+//   HANG      nothing more happens until the turn is interrupted
+//   LIMIT     (or <CODEX_HOME>/LIMIT exists) the turn fails with Codex's usage-limit text
+//   NOANSWER  the item is not answered with the answer tool
+//   otherwise the item is answered (answer tool → the runner's socket) with "answer to: <its first line>"
+// A reminder turn (〔runner：…〕) answers each listed #j… with "late answer"; a wake (｜不用回〕) is not answered.
+import { appendFileSync, existsSync } from 'node:fs'
+import { join } from 'node:path'
+
+const LOG = process.env.FAKE_CODEX_LOG
+const log = (o: Record<string, unknown>): void => { if (LOG) appendFileSync(LOG, JSON.stringify({ ...o, at: Date.now(), pid: process.pid }) + '\n') }
+const args = process.argv.slice(3)
+const envArg = args.find(a => a.startsWith('mcp_servers.fleet.env=')) ?? ''
+const SOCK = /CODEX_RUNNER_ANSWER_SOCK="([^"]+)"/.exec(envArg)?.[1] ?? ''
+const limited = (t: string): boolean => /\bLIMIT\b/.test(t) || existsSync(join(process.env.CODEX_HOME ?? '/nonexistent', 'LIMIT'))
+const send = (m: unknown): void => { process.stdout.write(JSON.stringify(m) + '\n') }
+const note = (method: string, params: Record<string, unknown>): void => send({ method, params })
+log({ ev: 'app-start', args, sock: SOCK })
+
+let thread = `th-${process.pid}`
+let n = 0
+type Turn = { id: string; queue: string[]; interrupted: boolean; done: boolean }
+let active: Turn | null = null
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+
+async function answer(to: string, text: string): Promise<void> {
+  if (!SOCK) return
+  try {
+    const r = await fetch('http://runner/answer', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ to, text }), unix: SOCK } as any)
+    log({ ev: 'answer', to, status: r.status, reply: await r.text() })
+  } catch (e) { log({ ev: 'answer-error', to, error: String(e) }) }
+}
+async function run(t: Turn): Promise<void> {
+  note('turn/started', { threadId: thread, turn: { id: t.id, status: 'inProgress' } })
+  const tags: string[] = []
+  while (t.queue.length && !t.interrupted) if (await step(t, t.queue.shift()!, tags) === 'over') return
+  t.done = true
+  if (active === t) active = null
+  if (t.interrupted) { log({ ev: 'interrupted', turn: t.id }); note('turn/completed', { threadId: thread, turn: { id: t.id, status: 'interrupted', error: null } }); return }
+  note('item/completed', { threadId: thread, turnId: t.id, item: { type: 'agentMessage', id: `a${++n}`, text: `turn done: ${tags.join(' ')}` } })
+  note('turn/completed', { threadId: thread, turn: { id: t.id, status: 'completed', error: null } })
+}
+/** one input; what was steered in meanwhile is handled between the parts of a long command (as the model sees a steer after its tool call) */
+async function step(t: Turn, text: string, tags: string[]): Promise<'ok' | 'over'> {
+  {
+    note('item/completed', { threadId: thread, turnId: t.id, item: { type: 'userMessage', id: `u${++n}`, content: [{ type: 'text', text }] } })
+    if (/^〔runner：/.test(text)) {                               // a reminder: each listed one answered late (NEVER: not even then)
+      for (const m of text.matchAll(/^- #(j\d+)/gm)) if (!/NEVER/.test(text)) { await answer(`#${m[1]}`, `late answer ${m[1]}`); tags.push(m[1]!) }
+      note('item/completed', { threadId: thread, turnId: t.id, item: { type: 'agentMessage', id: `a${++n}`, text: 'reminder handled' } })
+      return 'ok'
+    }
+    if (limited(text)) {
+      const m = "You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 27th, 2099 8:41 AM."
+      note('error', { threadId: thread, turnId: t.id, error: { message: m }, willRetry: false })
+      t.done = true; active = null
+      note('turn/completed', { threadId: thread, turn: { id: t.id, status: 'failed', error: { message: m } } })
+      return 'over'
+    }
+    const s = /SLEEP:(\d+(?:\.\d+)?)/.exec(text)
+    if (s) {
+      note('item/started', { threadId: thread, turnId: t.id, item: { type: 'commandExecution', id: `c${++n}`, command: `sleep ${s[1]}`, status: 'inProgress' } })
+      const end = Date.now() + Number(s[1]) * 1000
+      while (Date.now() < end && !t.interrupted) {
+        await sleep(50)
+        while (t.queue.length && !t.interrupted) if (await step(t, t.queue.shift()!, tags) === 'over') return 'over'
+      }
+      note('item/completed', { threadId: thread, turnId: t.id, item: { type: 'commandExecution', id: `c${n}`, command: `sleep ${s[1]}`, status: 'completed', exitCode: 0, aggregatedOutput: '' } })
+    }
+    if (/\bHANG\b/.test(text)) while (!t.interrupted) await sleep(50)
+    if (t.interrupted) return 'ok'
+    const tag = /〔#(j\d+)/.exec(text)?.[1]
+    if (tag) {
+      tags.push(tag)
+      const first = text.split('\n').slice(1).find(l => l.trim()) ?? ''
+      if (!/｜不用回〕/.test(text) && !/NOANSWER/.test(text)) await answer(`#${tag}`, `answer to: ${first}`)
+    }
+    note('item/completed', { threadId: thread, turnId: t.id, item: { type: 'agentMessage', id: `a${++n}`, text: `handled ${tag ?? '?'}` } })
+    await sleep(30)
+  }
+  return 'ok'
+}
+const textOf = (input: any[]): string => (input ?? []).filter(i => i.type === 'text').map(i => i.text).join('\n')
+
+let buf = ''
+process.stdin.on('data', d => {
+  buf += d.toString()
+  let i: number
+  while ((i = buf.indexOf('\n')) >= 0) {
+    const line = buf.slice(0, i); buf = buf.slice(i + 1)
+    if (!line.trim()) continue
+    const m = JSON.parse(line)
+    if (m.id === undefined) continue
+    const p = m.params ?? {}
+    const ok = (result: unknown): void => send({ id: m.id, result })
+    const bad = (message: string): void => send({ id: m.id, error: { code: -32600, message } })
+    switch (m.method) {
+      case 'initialize': ok({ userAgent: 'fake-app-server' }); break
+      case 'thread/start': log({ ev: 'thread', method: m.method, cwd: p.cwd, sandbox: p.sandbox, approval: p.approvalPolicy }); ok({ thread: { id: thread } }); break
+      case 'thread/resume':
+        log({ ev: 'thread', method: m.method, id: p.threadId })
+        if (String(p.threadId).startsWith('gone')) { bad(`no rollout found for thread id ${p.threadId}`); break }
+        thread = p.threadId; ok({ thread: { id: thread } }); break
+      case 'turn/start': {
+        const text = textOf(p.input)
+        if (active && !active.done) { active.queue.push(text); log({ ev: 'steer', via: 'start', text, turn: active.id }); ok({ turn: { id: active.id, status: 'inProgress' } }); break }
+        const t: Turn = { id: `turn-${++n}`, queue: [text], interrupted: false, done: false }
+        active = t
+        log({ ev: 'turn-start', text, turn: t.id })
+        ok({ turn: { id: t.id, status: 'inProgress' } })
+        void run(t)
+        break
+      }
+      case 'turn/steer': {
+        if (!active || active.done) { bad('no active turn to steer'); break }
+        if (p.expectedTurnId !== active.id) { bad(`expected active turn id \`${p.expectedTurnId}\` but found \`${active.id}\``); break }
+        const text = textOf(p.input)
+        active.queue.push(text)
+        log({ ev: 'steer', text, turn: active.id })
+        ok({ turnId: active.id })
+        break
+      }
+      case 'turn/interrupt':
+        log({ ev: 'interrupt', turn: p.turnId })
+        if (active && active.id === p.turnId) active.interrupted = true
+        ok({})
+        break
+      case 'account/rateLimits/read': {
+        const lim = limited('')
+        ok({ ordinaryUsageAllowed: !lim, rateLimits: { primary: { usedPercent: lim ? 100 : 10 } } })
+        break
+      }
+      default: bad(`fake-app-server: ${m.method} not known`)
+    }
+  }
+})
+process.stdin.on('end', () => process.exit(0))

@@ -354,6 +354,7 @@ afterEach(async () => {
   for (const o of onsens.splice(0)) o.stop()
   for (const d of tmps.splice(0)) {
     for (const f of [join(d, 'live')]) if (existsSync(f)) for (const pid of readdirSync(f)) { try { process.kill(Number(pid), 'SIGKILL') } catch {} }
+    try { for (const l of readFileSync(join(d, 'codex.log'), 'utf8').split('\n')) if (l.includes('"app-start"')) try { process.kill(JSON.parse(l).pid, 'SIGKILL') } catch {} } catch {}   // resident app-servers (their brokers end with them)
     rmSync(d, { recursive: true, force: true })
   }
 })
@@ -372,7 +373,7 @@ function setup(over: Partial<Cfg> = {}, o?: FakeOnsen): { onsen: FakeOnsen; cfg:
   const cfg: Cfg = { ...configFromEnv({ HOME: dir, CODEX_RUNNER_ENGINE: over.engine }), agyBin: join(import.meta.dir, 'fake-agy.ts'),
     tmuxBin: fakeTmux, tmuxRoot: join(dir, 'tmuxroot'), base: onsen.base, credentialFile: join(dir, 'cred'), host: 'macmini', root: join(dir, 'onsen-codex'),
     stateDir: join(dir, 'onsen-codex', '.runner'), logFile: join(dir, 'runner.log'), codexBin: FAKE, waitS: 1, retryMs: 150, adoptPollMs: 100,
-    lookupDelayMs: 200, heartbeatMs: 300, declareRetryMs: 100, log: (l, m) => { log.push(`${l} ${m}`) }, mail: false, wake: false, progress: false, wallProbeMs: 0, ...over }
+    lookupDelayMs: 200, heartbeatMs: 300, declareRetryMs: 100, log: (l, m) => { log.push(`${l} ${m}`) }, mail: false, wake: false, progress: false, wallProbeMs: 0, resident: false, ...over }
   if (cfg.codexHome && !('codexHome' in over)) {                              // Codex's own home, as --setup leaves it (a stand-in login)
     mkdirSync(cfg.childHome!, { recursive: true })
     writeFileSync(join(cfg.codexHome, 'config.toml'), cleanConfig(''))
@@ -493,7 +494,7 @@ describe('#dev items (Chiron mesh 13257)', () => {
     const starts = codexLog().filter(x => x.ev === 'start')
     expect(starts.length).toBe(2)
     expect(starts[1].resume).toBeTruthy()
-    expect(starts[1].text).toContain('時間到了')
+    expect(starts[1].text).toContain('沒有任何動靜，被停下來了')                 // 12-22 (Chiron mesh 57181): silence, not the clock
     expect(log.some(l => /going on once in the same session/.test(l))).toBe(true)
   }, 40_000)
 })
@@ -791,7 +792,7 @@ describe('a Call', () => {
     await r.start()
     await until(done(onsen, '95'), 10_000, 'Call 95')
     expect(onsen.statesOf('95')).toEqual(['accepted', 'running', 'failed'])
-    expect(onsen.puts.at(-1)!.result.body.text).toContain('超過 1 秒沒結束，已停止')
+    expect(onsen.puts.at(-1)!.result.body.text).toContain('1 秒沒有任何動靜（沒有新事件、資料夾裡沒有寫入），已停止')
     const pid = codexLog().find(x => x.ev === 'start').pid
     let gone = false
     try { process.kill(pid, 0) } catch { gone = true }
@@ -1541,7 +1542,7 @@ describe('the folder', () => {
   test('configuration from the environment: the defaults', () => {
     const c = configFromEnv({ HOME: '/h', ONSEN_HOST: 'macmini' })
     expect(c).toMatchObject({ agent: 'codex', base: 'https://core.kbro.ai/api/onsen', credentialFile: '/h/.config/mesh/codex.credential', host: 'macmini',
-      root: '/h/onsen-codex', stateDir: '/h/onsen-codex/.runner', max: 3, timeoutMs: 1_800_000, killGraceMs: 10_000, sandbox: 'workspace-write', codexBin: 'codex' })
+      root: '/h/onsen-codex', stateDir: '/h/onsen-codex/.runner', max: 3, timeoutMs: 1_200_000, killGraceMs: 10_000, sandbox: 'workspace-write', codexBin: 'codex' })
     const d = configFromEnv({ HOME: '/h', CODEX_RUNNER_MAX: '2', CODEX_RUNNER_TIMEOUT_S: '60', ONSEN_BASE: 'http://x/api/onsen/', CODEX_RUNNER_CREDENTIAL_FILE: '/c' })
     expect(d).toMatchObject({ max: 2, timeoutMs: 60_000, base: 'http://x/api/onsen', credentialFile: '/c' })
   })
@@ -2867,4 +2868,131 @@ test('text-only recipient gets no files on a scheduled report, retry or DM, with
     expect(rec.body).toContain('answer to:')
   }
   expect(onsen.records.find(x => x.conversation_id === '264')?.attachment_file_ids?.length).toBe(1)
+})
+
+describe('CODEX_RUNNER_RESIDENT (12-22, Chiron mesh 57181; Joey TG chiron:3678): one resident conversation, as a Claude member', () => {
+  const H = 'codex#t-0a0b0c0d'
+  const take = (over: Partial<Cfg> = {}) => setup({ take: true, takeRecheckMs: 150, homeThread: H, resident: true, ...over })
+  const settled = (o: FakeOnsen, id: string) => () => ['completed', 'cancelled'].includes(o.items.get(id)?.state)
+  const ev = (log: () => any[], e: string) => log().filter((x: any) => x.ev === e)
+  const replyTo = (o: FakeOnsen, mid: number) => o.sends.find(x => x.payload.reply_to_id === mid)
+
+  test('the setting: on unless 0; only a Codex member with a home thread', () => {
+    expect(configFromEnv({ HOME: '/x' }).resident).toBe(true)
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_RESIDENT: '0' }).resident).toBe(false)
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_STALL_S: '900' }).timeoutMs).toBe(900_000)
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_TIMEOUT_S: '600' }).timeoutMs).toBe(600_000)
+    expect(configFromEnv({ HOME: '/x' }).timeoutMs).toBe(1_200_000)
+  })
+
+  test('a Call that comes while a turn goes on is steered into it at once and answered by the member before that turn ends; the first is answered after', async () => {
+    const { onsen, cfg, codexLog } = take()
+    onsen.mode = 'take'
+    onsen.call('901', 'nestor', 9010); onsen.call('902', 'nestor', 9020); onsen.call('903', 'alert-dispatcher', null)
+    const c1 = onsen.addItem('call', { text: 'SLEEP:3 長的一件', msg_id: 9010 }, { from: 'nestor', call_id: '901' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => ev(codexLog, 'turn-start').length === 1, 15_000, 'the first turn')
+    const t0 = Date.now()
+    const c2 = onsen.addItem('call', { text: '放行令', msg_id: 9020 }, { from: 'nestor', call_id: '902' })
+    const a1 = onsen.addItem('alert', { text: '【警報 critical】alert 1：gm / n / c = 1' }, { from: 'alert-dispatcher', call_id: '903' })
+    await until(() => ev(codexLog, 'steer').length >= 2, 5_000, 'both steered into the turn')
+    expect(Date.now() - t0).toBeLessThan(5_000)
+    expect(ev(codexLog, 'turn-start')).toHaveLength(1)                          // one conversation: no second run, no fork
+    expect(ev(codexLog, 'steer')[0].text).toContain('nestor 的呼叫 Call 902')
+    expect(ev(codexLog, 'steer')[0].text).toContain('to="#j')
+    await until(() => settled(onsen, c2)() && settled(onsen, a1)(), 10_000, 'the steered ones answered')
+    expect(settled(onsen, c1)()).toBe(false)                                    // the long one still going
+    expect(replyTo(onsen, 9020)?.payload.text).toContain('answer to: 放行令')
+    await until(settled(onsen, c1), 15_000, 'the long one answered')
+    expect(replyTo(onsen, 9010)?.payload.text).toContain('answer to: SLEEP:3')
+    expect(ev(codexLog, 'app-start')).toHaveLength(1)
+    const t = ev(codexLog, 'thread')[0]
+    expect([t.method, t.approval, t.sandbox]).toEqual(['thread/start', 'never', cfg.sandbox])
+    expect(ev(codexLog, 'app-start')[0].args.join(' ')).toContain('mcp_servers.fleet.command=')
+  }, 60_000)
+
+  test('one item its turn did not answer: the turn\'s last word is its answer; two: a next turn lists them and they are answered there', async () => {
+    const { onsen, cfg, codexLog } = take()
+    onsen.mode = 'take'
+    onsen.call('911', 'nestor', 9110); onsen.call('912', 'nestor', 9120); onsen.call('913', 'nestor', 9130)
+    const c1 = onsen.addItem('call', { text: 'NOANSWER 一件', msg_id: 9110 }, { from: 'nestor', call_id: '911' })
+    const r = runner(cfg)
+    await r.start()
+    await until(settled(onsen, c1), 15_000, 'the lone one')
+    expect(replyTo(onsen, 9110)?.payload.text).toContain('turn done:')
+    const c2 = onsen.addItem('call', { text: 'SLEEP:1.5 NOANSWER 甲', msg_id: 9120 }, { from: 'nestor', call_id: '912' })
+    await until(() => ev(codexLog, 'turn-start').length === 2, 10_000, 'its turn')
+    const c3 = onsen.addItem('call', { text: 'NOANSWER 乙', msg_id: 9130 }, { from: 'nestor', call_id: '913' })
+    await until(() => settled(onsen, c2)() && settled(onsen, c3)(), 20_000, 'both answered in the reminder turn')
+    const remind = ev(codexLog, 'turn-start').at(-1)
+    expect(remind.text).toContain('〔runner：這一回合結束了，下面 2 件還沒回')
+    expect(replyTo(onsen, 9120)?.payload.text).toContain('late answer')
+    expect(replyTo(onsen, 9130)?.payload.text).toContain('late answer')
+  }, 60_000)
+
+  test('a turn silent for the limit is interrupted (not the clock); what it had not answered is listed in the next turn', async () => {
+    const { onsen, cfg, codexLog } = take({ timeoutMs: 800 })
+    onsen.mode = 'take'
+    onsen.call('921', 'nestor', 9210)
+    const c1 = onsen.addItem('call', { text: 'HANG 卡住的一件', msg_id: 9210 }, { from: 'nestor', call_id: '921' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => ev(codexLog, 'interrupt').length === 1, 15_000, 'interrupted')
+    await until(settled(onsen, c1), 15_000, 'answered after')
+    expect(ev(codexLog, 'turn-start').at(-1).text).toContain('沒有任何動靜')
+    expect(replyTo(onsen, 9210)?.payload.text).toContain('late answer')
+  }, 60_000)
+
+  test('a restart of the runner keeps the turn going (the app-server is the broker\'s): the same instance, the answer still lands', async () => {
+    const { onsen, cfg, codexLog } = take()
+    onsen.mode = 'take'
+    onsen.call('931', 'nestor', 9310)
+    const c1 = onsen.addItem('call', { text: 'SLEEP:2.5 跨過重開的一件', msg_id: 9310 }, { from: 'nestor', call_id: '931' })
+    const r1 = runner(cfg)
+    await r1.start()
+    await until(() => ev(codexLog, 'turn-start').length === 1, 15_000, 'the turn')
+    await r1.stop({ offline: false })
+    const r2 = runner(cfg)
+    await r2.start()
+    await until(settled(onsen, c1), 20_000, 'answered after the restart')
+    expect(ev(codexLog, 'app-start')).toHaveLength(1)                           // the same app-server
+    expect(ev(codexLog, 'turn-start')).toHaveLength(1)                          // the same turn
+    expect(replyTo(onsen, 9310)?.payload.text).toContain('answer to:')
+  }, 60_000)
+
+  test('a person\'s message, a mail and a wake go into the same turn: the person\'s conversation and the mail get the member\'s own answers; the wake answers no one', async () => {
+    const { onsen, cfg, codexLog } = take({ mail: true, wake: true, wakePollMs: 100 })
+    onsen.mode = 'take'
+    onsen.call('951', 'nestor', 9510)
+    const c1 = onsen.addItem('call', { text: 'SLEEP:2.5 長的', msg_id: 9510 }, { from: 'nestor', call_id: '951' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => ev(codexLog, 'turn-start').length === 1, 15_000, 'the turn')
+    const m1 = onsen.addItem('message', pm(9520, { text: 'Joey 的一句' }), { from: 'joey' })
+    const { item: mi } = onsen.addMail({ title: '看一下這個' })
+    await until(() => settled(onsen, m1)() && settled(onsen, mi)(), 15_000, 'the message and the mail answered')
+    expect(ev(codexLog, 'turn-start')).toHaveLength(1)
+    expect(onsen.records.find(x => x.conversation_id === '7001')?.body).toContain('answer to: Joey 的一句')
+    expect(onsen.mailReplies[0]?.body?.body).toContain('answer to:')
+    await until(settled(onsen, c1), 15_000, 'the long one')
+    expect(onsen.reportsOf(m1)).toEqual(['in_session', 'completed'])
+  }, 60_000)
+
+  test('the usage limit in the resident thread: its job waits (not failed); the app-server says when it lifted, the job goes in again', async () => {
+    const { onsen, cfg, codexLog } = take({ wallProbeMs: 300 })
+    writeFileSync(join(cfg.codexHome!, 'LIMIT'), '')
+    onsen.mode = 'take'
+    onsen.call('941', 'nestor', 9410)
+    const c1 = onsen.addItem('call', { text: '撞額度時的一件', msg_id: 9410 }, { from: 'nestor', call_id: '941' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => !!r.state.walled_until, 15_000, 'walled')
+    expect(r.state.jobs[0]).toMatchObject({ state: 'queued' })
+    expect(onsen.sends).toHaveLength(0)
+    rmSync(join(cfg.codexHome!, 'LIMIT'))
+    await until(settled(onsen, c1), 15_000, 'answered after it lifted')
+    expect(r.state.walled_until).toBeNull()
+    expect(ev(codexLog, 'turn-start')).toHaveLength(2)
+  }, 60_000)
 })
