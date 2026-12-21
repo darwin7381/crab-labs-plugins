@@ -12,7 +12,7 @@ tar -C "$dev/codex-accounts" -cf - DEPLOY.md tools/{codex-swap,codex_quota,quota
 git -C "$dev/codex-accounts" archive 87cfc6b tools/{codex-swap,quota-poller}.py quota-pwa/{server.py,static/app.js} | tar -x -C "$T/old-accounts"
 (cd "$dev/jcs-usage-wall" && tar -cf - tools/harness/usage_wall.py tools/harness/tests/test_usage_wall*.py) | tar -x -C "$T/jcs"
 git -C "$dev/jcs-usage-wall" show b76edfa:tools/harness/usage_wall.py > "$T/base/usage_wall.py"
-(cd "$wall" && tar -cf - plugins/telegram-http/{*.ts,codex-runner/*.ts,codex-runner/runner-gate.py,bunfig.toml,package.json}) | tar -x -C "$T"
+(cd "$wall" && tar -cf - plugins/telegram-http/{*.ts,codex-runner/*.ts,codex-runner/runner-gate.py,test-fixtures/status-v1-check.ts,bunfig.toml,package.json}) | tar -x -C "$T"
 plugin="$T/plugins/telegram-http"
 ln -s "$wall/plugins/telegram-http/node_modules" "$plugin/node_modules"
 # The archived tests have no .git. Use the same immutable blob they request.

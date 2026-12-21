@@ -6,6 +6,7 @@ import { configFromEnv, CodexRunner, readEvents, setupCodexHome } from './codex-
 import { loginIdentity, newEpisode, publishWall, usageWall, failureText } from './codex-runner/runner-wall.ts'
 import { groupProbe, probeResult } from './codex-runner/group-probe.ts'
 import { readAgyEvents } from './codex-runner/agy.ts'
+import { checkObservation } from './test-fixtures/status-v1-check.ts'
 import { readWallState } from './usage-wall.ts'
 import { runners, lines, str, nd, iso, far, until, cli, fixture, mockLogin } from './runner-review-fixture.ts'
 
@@ -354,7 +355,16 @@ test('N19 held visible without exhausting slots',async()=>{
   await until(()=>j.state==='held')
   const o=r.observation()
   expect([o.queue.pending,r.openSlots(),o.held_item_ids]).toEqual([1,1,[j.item_id]])
-  expect(o.sessions[0].blockers.length).toBeGreaterThan(0)
+  const status = (o:any) => checkObservation(Object.fromEntries(Object.entries(o)
+    .filter(([k])=>k!=='connector' && k!=='held_item_ids')))
+  expect(status(o)).toEqual([])
+  expect(o.sessions[0].blockers[0].reason).toBe('input_required')
+  const other=f.queue(r,'slow','unrelated')
+  r.pump()
+  await until(()=>other.state==='running')
+  expect(status(r.observation())).toEqual([])
+  await until(()=>other.state==='done')
+  expect(r.observation().sessions[0].blockers[0].reason).toBe('input_required')
   let taken=0
   r.takeRows=async()=>{taken++;return new Set()}
   await r.routeItem({id:'33',number:33,kind:'call',version:1,from:'other',payload:{text:'new'},call_id:'44'})
