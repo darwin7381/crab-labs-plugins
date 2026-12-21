@@ -537,6 +537,7 @@ export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, S
   idle_since: string | null; last_activity_at: string | null
   /** The reset time is a probe deadline. Keep the episode (and the bridge's blocker) until a probe gets through. */
   walled_until?: string | null; walled_since?: string | null; walled_note?: string | null
+  last_probe?: { key:string; at:number }
   wall_last_at?: string | null; wall_auth?: string | null
   generation?: number; verified_at?: number; verified_model?: string; verified_account?: string | null
   observed_login?: string | null
@@ -1975,42 +1976,55 @@ export class CodexRunner {
     if (this.now() >= reset && reset > (Date.parse(ep?.checked_at ?? '') || 0)) return 'probe_after_reset'
     return this.now() >= this.nextWallProbe() ? 'probe_retry' : null
   }
-  /** Only a clean, independent OK can open the queue. A real turn merely
-   * confirms an already opened episode for notification and blind tracking. */
+  /** Every distinct rejected route must pass on one stable login. */
   private async checkGroup(): Promise<void> {
     const s = this.state, ep = s.episode
     if (this.stopped || !ep || !this.walled() || this.checking || this.rotating || this.checkingLogin || s.login_check) return
-    const spec = this.probeTarget(), auth = loginIdentity(this.cfg), walls = ep.walls
-    const changed = auth !== s.wall_auth || (ep.model_key && spec.id !== ep.model_key)
-    const blind = !!ep.blind_at && !ep.expedite && !changed && this.wallDue() !== 'probe_after_reset'
-    this.checking = {ep,auth,model:spec.id,walls}
+    const auth = loginIdentity(this.cfg), version = loginVersion(this.cfg), walls = ep.walls
+    const specs = () => (ep.targets?.length ? ep.targets : [ep.refused_job]).map(id => {
+      const job = s.jobs.find(x => x.id === id)
+      const cwd = job?.dir ?? this.cfg.root, dev = !!job?.dev
+      return { job:id,cwd,dev,...effectiveModel(this.cfg,cwd,dev) }
+    })
+    const targets = specs()
+    const newest = targets.at(-1)!
+    const key = fingerprint(JSON.stringify([auth,version?.split(':')[0],targets.map(t => t.revision)]))
+    if (s.last_probe?.key === key && this.now() < s.last_probe.at + this.cfg.wallProbeMs &&
+        this.wallDue() !== 'probe_after_reset') return
+    s.last_probe = {key,at:this.now()}
+    this.checking = {ep,auth,model:newest.id,walls}
     ep.expedite = false
     ep.checked_at = this.iso()
     if (!this.save()) return
-    const result = await groupProbe(this.cfg,this.childEnv(),auth,Date.parse(s.wall_last_at ?? '') || 0,
-      spec.cwd,spec.dev).catch(() => 'unknown' as const)
-    this.checking = undefined
-    if (this.stopped || !this.walled()) return
-    if (ep !== s.episode || walls !== ep.walls || auth !== loginIdentity(this.cfg)
-        || spec.revision !== this.probeTarget().revision) { this.pump(); return }
-    if (result === 'invalid_login') {
-      this.invalidLogin(ep.refused_job)
-      this.pump()
-      return
+    try {
+      const results = new Map<string,Awaited<ReturnType<typeof groupProbe>>>()
+      for (const t of targets) {
+        if (results.has(t.revision)) continue
+        const result = await groupProbe(this.cfg,this.childEnv(),auth,0,t.cwd,t.dev).catch(()=>'unknown' as const)
+        if (this.stopped || !this.walled() || ep !== s.episode || walls !== ep.walls ||
+            auth !== loginIdentity(this.cfg) || version !== loginVersion(this.cfg) ||
+            specs().some((x,i) => x.revision !== targets[i]?.revision)) return
+        if (result === 'invalid_login') { this.invalidLogin(t.job); return }
+        results.set(t.revision,result)
+      }
+      const denied = targets.find(t => results.get(t.revision) === 'walled')
+      const spec = denied ?? newest
+      if (auth !== s.wall_auth || ep.model_key !== spec.id) ep.reset = undefined
+      s.wall_auth = auth
+      ep.refused_job = spec.job
+      ep.model_key = spec.id
+      ep.config_key = spec.revision
+      if ([...results.values()].every(result => result === 'ok')) this.clearWall()
+      else {
+        ep.pending = !!denied && canRotate(this.cfg,auth)
+        this.save()
+        this.armWallCheck()
+        if (this.cfg.wallForward && !ep.pending) void this.forwardQueued()
+      }
+    } finally {
+      this.checking = undefined
+      if (!this.stopped) this.pump()
     }
-    if (changed) ep.reset = undefined
-    s.wall_auth = auth
-    ep.model_key = spec.id
-    ep.config_key = spec.revision
-    if (result === 'ok' && !blind) {
-      this.clearWall()
-      this.pump()
-      return
-    }
-    if (result === 'walled' && canRotate(this.cfg,auth)) ep.pending = true
-    this.save()
-    this.armWallCheck()
-    if (ep.pending || this.cfg.wallForward) void this.resolveWall()
   }
   private armWallCheck(): void {
     clearTimeout(this.wallTimer)
@@ -2090,7 +2104,6 @@ export class CodexRunner {
     if (interrupted && j) this.interrupt(j,ep.id)
     const target = effectiveModel(this.cfg,j?.dir,!!j?.dev)
     if (j && !(ep.targets ??= []).includes(j.id)) ep.targets.push(j.id)
-    ep.approvals = {}
     s.walled_until = iso
     s.walled_note = 'usage_limit'
     s.wall_last_at = this.iso()
@@ -2126,16 +2139,13 @@ export class CodexRunner {
       const target = this.probeTarget()
       const valid = target.valid && ep.model_key === target.id && (!ep.config_key || ep.config_key === target.revision)
       const outcome = refused && valid ? await rotate(this.cfg, refused, ep.reset,
-        s.verified_model === target.id && s.verified_account === refused ? s.verified_at : 0, target.id) : 'unknown'
+        s.verified_model === target.id && s.verified_account === refused ? s.verified_at : 0, target.id, target.files) : 'unknown'
       if (!valid) ep.expedite = true
       if (this.rotating !== attempt) return
       this.rotating = undefined
       if (this.stopped || s.episode !== ep || !this.walled()) return
       if (refused !== s.wall_auth) return this.resolveWall()
       ep.pending = false
-      const changed = this.wallDue() === 'probe_after_switch'
-      this.tellWall(changed ? '登入已變更，立即重試。' : outcome === 'full'
-        ? '本機可用帳號的額度全滿。' : outcome === 'cooldown' ? '備援帳號在冷卻中，等待確認額度。' : '無法確認有可用的備援帳號。')
       this.log('info', `local account check: ${outcome}`)
       this.changed()
     }
@@ -3064,6 +3074,12 @@ export class CodexRunner {
     j.generation = this.state.generation ?? 0
     j.run_auth = loginIdentity(this.cfg)
     const model = effectiveModel(this.cfg,j.dir,!!j.dev)
+    if (!model.valid) {
+      this.hold(j,'無法確認工作與試探的模型設定，請核對專案的供應商與 profile。')
+      this.changed(j)
+      this.pump()
+      return
+    }
     j.run_model = model.id
     j.run_config = model.revision
     if (!this.save()) return
@@ -3288,7 +3304,7 @@ export class CodexRunner {
     const ok = ev.completed && !ev.failed && !j.timed_out && !j.why && !noLast && (!agy || agy.completed) && (adopted ? ev.completed && !!last : code === 0)
     // Only a completed turn on the login and model we still use can release other jobs.
     const fresh = j.run_auth === loginIdentity(this.cfg) && j.run_model === modelIdentity(this.cfg,j.dir)
-    if (ok && fresh && j.generation === (this.state.generation ?? 0)) {
+    if (ok && fresh && !ev.uncertain && (agy || last === ev.answer) && j.generation === (this.state.generation ?? 0)) {
       delete this.state.repaired_login
       this.state.verified_at = this.now() / 1000
       this.state.verified_model = j.run_model ?? undefined

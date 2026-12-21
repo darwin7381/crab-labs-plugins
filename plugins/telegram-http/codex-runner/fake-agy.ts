@@ -24,7 +24,6 @@ function say(line: string) {
 }
 
 if (text === 'Reply with the single word OK.') {
-  log('probe')
   emit({ event: 'result', result: { status: 'SUCCESS', response: 'OK' } })
   process.exit(0)
 }

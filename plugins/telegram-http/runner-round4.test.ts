@@ -73,7 +73,7 @@ for (const engine of ['codex','agy']) test('X02 '+engine+' lease loss and takeov
   expect(g.runs()).toHaveLength(0)
   expect(f.effects()).toHaveLength(1)
 })
-test('X15 daemon without tmux can consume same-name runner during Claude staleness',()=>{
+test('X15 daemon without tmux cannot consume same-name runner during Claude staleness',()=>{
   const f=fixture(),r=f.open(),now=Date.now()
   f.wall(r);publishWall(f.cfg,r.state,now)
   const id={agent:f.cfg.agent,transcriptDirs:[join(f.home,'claude-projects')]}
@@ -137,4 +137,114 @@ test('X16 refused owner notice survives restart and review is auditable',async()
   expect(s.state.jobs[0].review.acknowledged).toBeTruthy()
   expect(s.observation().queue.pending).toBe(0)
   expect(f.runs().length).toBe(2)
+})
+for(const engine of ['codex','agy']) test('X12 X30 '+engine+' scratch rejects writes outside its directory before tool events',async()=>{
+  const f=fixture(engine),r=f.open()
+  const target=engine==='agy'?"log('probes','agy')":"log('probes',model)"
+  patchCLI(f,cli.replace(target,target+"\n    log('probe-effects','ran')"))
+  expect(await groupProbe(f.cfg,r.childEnv(),loginIdentity(f.cfg),0)).toBe('unknown')
+  expect(lines(join(f.home,'probe-effects'))).toEqual([])
+  const seq=nd({type:'turn.started'},{type:'new_event'},{type:'item.completed',item:{type:'agent_message',text:'OK'}},{type:'turn.completed'})
+  expect(probeResult('codex',seq,true)).toBe('unknown')
+})
+test('X14 local quota diagnostics vs CLI HTTP status',()=>{
+  expect(usageWall('quota exceeded: local temp directory full',1)).toBeNull()
+  expect(usageWall('unexpected status 429 Too Many Requests',1)).not.toBeNull()
+})
+test('X10 12 new Calls share at most one due probe',async()=>{
+  const f=fixture(),r=f.open()
+  f.wall(r)
+  const now=Date.now()+61000;f.cfg.now=()=>now
+  writeFileSync(join(f.cfg.codexHome,'config.toml'),'model="blocked"')
+  for(let i=1;i<=12;i++){
+    const row={...fakeRow(r,'work'),id:String(100+i),call_id:String(i),number:i}
+    r.items.taken(row,{})
+    await r.takeWork(row)
+    await until(()=>probes(f).length===1 && !r.checking)
+  }
+  expect([probes(f).length,f.runs().length,r.walled()]).toEqual([1,0,true])
+})
+
+test('X11 other model OK cannot release a blocked model',async()=>{
+  const f=fixture(),r=f.open()
+  const a=f.queue(r,'refuse repeat','aaaa'),b=f.queue(r,'slow refuse repeat','bbbb')
+  const real=r.session.bind(r)
+  r.session=async (j:any)=>{
+    const s=await real(j)
+    mkdirSync(join(s.dir,'.codex'),{recursive:true})
+    writeFileSync(join(s.dir,'.codex/config.toml'),j===a?'model="blocked"':'model="free-other"')
+    return s
+  }
+  r.pump();await until(()=>r.walled() && r.state.episode.walls===2)
+  expect(a.run_model).not.toBe(b.run_model)
+  await r.checkGroup()
+  expect([probes(f).length,f.runs().length,r.walled()]).toEqual([2,2,true])
+})
+
+test('X24 old scratch OK cannot clear after same-email login replacement',async()=>{
+  const f=fixture(),r=f.open()
+  f.wall(r)
+  patchCLI(f,cli.replace("log('probes',model)",`log('probes',model)
+    for _ in range(250):
+        if (root/'release').exists(): break
+        time.sleep(.01)`))
+  const pending=r.checkGroup()
+  await until(()=>probes(f).length===1)
+  const old=loginIdentity(f.cfg)
+  const {renameSync}=await import('node:fs')
+  writeFileSync(f.login+'.new',mockLogin('first@example.test').replace(':"a"',':"changed"'),{mode:0o600})
+  renameSync(f.login+'.new',f.login)
+  expect(loginIdentity(f.cfg)).toBe(old)
+  writeFileSync(join(f.home,'release'),'')
+  await pending
+  expect(r.walled()).toBe(true)
+})
+
+test('X25 unresolved routes prevent launch',async()=>{
+  const f=fixture(),r=f.open()
+  mkdirSync(join(f.cfg.root,'.codex'),{recursive:true})
+  writeFileSync(join(f.cfg.root,'.codex/config.toml'),'[model_providers.local]\nname="test"')
+  expect(effectiveModel(f.cfg).valid).toBe(false)
+  const a=f.queue(r,'refuse')
+  r.pump();await until(()=>a.state==='held')
+  for(let i=0;i<4;i++)await r.checkGroup()
+  expect([r.walled(),f.runs().length,probes(f).length]).toEqual([false,0,0])
+})
+
+test('X31 model changes during the real auto-runner RPC, old refusal cannot switch login',async()=>{
+  const f=fixture()
+  storeFor(f)
+  f.cfg.swapTool=f.cfg.profileTool
+  const r=f.open(),before=loginIdentity(f.cfg)
+  const config=join(f.cfg.codexHome,'config.toml')
+  writeFileSync(config,'model="original-model"')
+  patchCLI(f,cli.replace("if agy and a[-1]",`if a==['app-server']:
+    slot=Path(os.environ['CODEX_HOME']).name
+    for line in sys.stdin:
+        request=json.loads(line)
+        if 'id' not in request: continue
+        data={}
+        if request['method']=='account/read':
+            data={'account':{'email':slot if '@' in slot else 'first@example.test'}}
+        if request['method']=='account/rateLimits/read':
+            (root/'query').touch()
+            for _ in range(400):
+                if (root/'release').exists(): break
+                time.sleep(.01)
+            data={'rateLimits':{'primary':{'usedPercent':10}}}
+        emit(id=request['id'],result=data)
+    sys.exit()
+if agy and a[-1]`))
+  const j=f.queue(r,'refuse')
+  r.pump()
+  await until(()=>existsSync(join(f.home,'query')))
+  expect(loginIdentity(f.cfg)).toBe(before)
+  expect(r.rotating).toBeTruthy()
+  writeFileSync(config,'model="different-model"')
+  expect(effectiveModel(f.cfg,j.dir).id).not.toBe(j.run_model)
+  writeFileSync(join(f.home,'release'),'')
+  await until(()=>!r.rotating)
+  expect(loginIdentity(f.cfg)).toBe(before)
+  expect(lines(join(f.cfg.codexHome,'swap-log.jsonl'))).toHaveLength(0)
+  await until(()=>!r.checking && !r.busy().length)
 })

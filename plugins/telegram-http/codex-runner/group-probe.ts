@@ -17,23 +17,27 @@ const pending = new Map<string, Promise<Outcome>>()
 export function probeResult(engine: Cfg['engine'], lines: string, cleanExit: boolean, stderr = ''): Outcome {
   const ev = engine === 'agy' ? agyEvents(lines) : turnEvidence('codex', lines)
   if (ev.invalidLogin || (!cleanExit && !ev.started && invalidLoginMessage(stderr))) return 'invalid_login'
-  if (ev.ambiguous) return 'unknown'
+  if (ev.ambiguous || ev.uncertain || ev.effects === 'used') return 'unknown'
   if (usageWall(ev.error, 0) || (!cleanExit && !ev.session && !ev.started && !ev.completed && startupWall(stderr, 0))) return 'walled'
-  return cleanExit && ev.effects !== 'used' && ev.completed && /^ok[.!]?$/i.test(ev.answer) ? 'ok' : 'unknown'
+  return cleanExit && ev.completed && /^ok[.!]?$/i.test(ev.answer) ? 'ok' : 'unknown'
 }
 
 async function scratch(cfg: Cfg, env: NodeJS.ProcessEnv, spec: ReturnType<typeof effectiveModel>): Promise<Outcome> {
   const cwd = mkdtempSync(join(cfg.wallDir, '.probe-'))
   const agy = cfg.engine === 'agy'
-  const args = agy ? agyArgv(cwd, null, spec.model, spec.effort, PROMPT, [])
+  const args = agy ? agyArgv(cwd, null, spec.model, spec.effort, PROMPT, []).filter(a => a !== '--mode' && a !== 'auto')
     : ['exec', '--ephemeral', '--json', '--skip-git-repo-check', '-s', 'read-only',
+        '-c','features.shell_tool=false','-c','features.unified_exec=false','-c','features.hooks=false',
+        '-c','features.apps=false','-c','features.plugins=false','-c','features.image_generation=false',
+        '-c','web_search="disabled"','-c','mcp_servers={}','-c','skills.bundled.enabled=false',
         ...(spec.model ? ['--model', spec.model] : []),
         ...(spec.provider ? ['-c','model_provider='+JSON.stringify(spec.provider)] : []),
         ...(spec.effort ? ['-c','model_reasoning_effort='+JSON.stringify(spec.effort)] : []), '--', PROMPT]
   try {
+    cfg.log?.('info','independent probe started')
     const { stdout } = await run('python3', ['-I','-B',join(import.meta.dir,'runner-gate.py'),'--probe',
       join(cfg.codexHome ?? cfg.stateDir,'.jobs.lock'), agy ? cfg.agyBin : cfg.codexBin, ...args],
-      { cwd, env, timeout: TIMEOUT, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 })
+      { cwd, env:{ HOME:env.HOME, PATH:env.PATH, CODEX_HOME:env.CODEX_HOME, LANG:env.LANG, TMPDIR:cwd }, timeout: TIMEOUT, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 })
     return probeResult(cfg.engine, stdout, true)
   } catch (e: any) {
     return probeResult(cfg.engine, String(e.stdout ?? ''), false, String(e.stderr ?? ''))
@@ -54,7 +58,7 @@ export async function groupProbe(cfg: Cfg, env: NodeJS.ProcessEnv, login: string
   const active = pending.get(key)
   if (active) return active
   const run = scratch(cfg,env,spec).then(got =>
-    loginIdentity(cfg) === login && effectiveModel(cfg,cwd,dev).revision === spec.revision ? got : 'unknown')
+    loginVersion(cfg) === version && loginIdentity(cfg) === login && effectiveModel(cfg,cwd,dev).revision === spec.revision ? got : 'unknown')
   pending.set(key,run)
   try { return await run } finally { pending.delete(key) }
 }

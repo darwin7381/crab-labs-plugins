@@ -14,7 +14,7 @@
 // Every job's own tmux (Chiron mesh 14825): its TMUX_TMPDIR / TMPDIR / no TMUX, the shim's -L, the job's servers killed by socket path at its end.
 // No real tmux anywhere (a stand-in that logs). Run: bun test codex-runner/codex-runner.test.ts
 import { afterEach, describe, expect, test } from 'bun:test'
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -386,7 +386,9 @@ function setup(over: Partial<Cfg> = {}, o?: FakeOnsen): { onsen: FakeOnsen; cfg:
   const cfg: Cfg = { ...configFromEnv({ HOME: dir, CODEX_RUNNER_ENGINE: over.engine }), agyBin: join(import.meta.dir, 'fake-agy.ts'),
     tmuxBin: fakeTmux, tmuxRoot: join(dir, 'tmuxroot'), base: onsen.base, credentialFile: join(dir, 'cred'), host: 'macmini', root: join(dir, 'onsen-codex'),
     stateDir: join(dir, 'onsen-codex', '.runner'), logFile: join(dir, 'runner.log'), codexBin: FAKE, waitS: 1, retryMs: 150, adoptPollMs: 100,
-    lookupDelayMs: 200, heartbeatMs: 300, declareRetryMs: 100, log: (l, m) => { log.push(`${l} ${m}`) }, ...over }
+    lookupDelayMs: 200, heartbeatMs: 300, declareRetryMs: 100, log: (l, m) => {
+      if (m==='independent probe started') appendFileSync(process.env.FAKE_CODEX_LOG!, JSON.stringify({ev:'probe'})+'\n')
+      log.push(`${l} ${m}`) }, ...over }
   if (cfg.codexHome && !('codexHome' in over)) {                              // Codex's own home, as --setup leaves it (a stand-in login)
     mkdirSync(cfg.childHome!, { recursive: true })
     writeFileSync(join(cfg.codexHome, 'config.toml'), cleanConfig(''))

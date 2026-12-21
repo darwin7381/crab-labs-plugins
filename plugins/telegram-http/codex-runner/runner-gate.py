@@ -129,12 +129,66 @@ def main():
     return status if status >= 0 else 128 - status
 
 
+def probe(argv):
+    """Enforce scratch-only writes before executing even a wrapper script."""
+    import shutil
+    binary = shutil.which(argv[0])
+    if not binary:
+        return 125
+    scratch = os.path.realpath('.')
+    os.environ.update(TMPDIR=scratch, TMP=scratch, TEMP=scratch)
+    if sys.platform == 'darwin':
+        policy = ('(version 1)(allow default)(deny file-write*)(allow file-write* (subpath '
+                  + json.dumps(scratch) + '))(deny process-fork)')
+        os.execv('/usr/bin/sandbox-exec', ['sandbox-exec', '-p', policy, *argv])
+    if sys.platform != 'linux':
+        return 125
+    import ctypes as c
+    lib = c.CDLL(None, use_errno=True)
+    # Landlock ABI 3 covers truncate, rename, creation and ordinary writes.
+    if lib.syscall(444, 0, 0, 1) < 3:
+        return 125
+    write = (1 << 1) | sum(1 << i for i in range(4, 15))
+    rules = c.c_uint64(write | 1)
+    fd = lib.syscall(444, c.byref(rules), c.sizeof(rules), 0)
+    if fd < 0:
+        return 125
+
+    def allow(path, rights):
+        import struct
+        target = os.open(path, os.O_PATH)
+        try:
+            rule = struct.pack('=Qi', rights, target)
+            if lib.syscall(445, fd, 1, rule, 0):
+                raise OSError()
+        finally:
+            os.close(target)
+
+    allow(scratch, write)
+    allow(binary, 1)
+    # Script interpreters and the native loader are checked separately.
+    with open(binary, 'rb') as f:
+        first = f.readline(256)
+    if first.startswith(b'#!'):
+        words = first[2:].decode().strip().split()
+        allow(words[0], 1)
+        if os.path.basename(words[0]) == 'env':
+            allow(shutil.which(words[1]), 1)
+    for loader in ('/lib64/ld-linux-x86-64.so.2', '/lib/ld-linux-aarch64.so.1'):
+        if os.path.isfile(loader):
+            allow(loader, 1)
+    if lib.prctl(38, 1, 0, 0, 0) or lib.syscall(446, fd, 0):
+        return 125
+    os.close(fd)
+    os.execvp(binary, argv)
+
+
 if __name__ == '__main__':
     try:
         if sys.argv[1] == '--probe':
             fd = job_lock(sys.argv[2])
             os.set_inheritable(fd, True)
-            os.execvp(sys.argv[3], sys.argv[3:])
+            sys.exit(probe(sys.argv[3:]))
         sys.exit(main())
     except Exception:
         # Never copy CLI arguments, stderr, or environment to the journal.

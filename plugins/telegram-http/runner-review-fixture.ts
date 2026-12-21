@@ -1,6 +1,6 @@
 // Independent R1–R20, using only local fixtures and in-memory requests.
 import { afterEach, test, expect } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { configFromEnv, CodexRunner, readEvents, setupCodexHome } from './codex-runner/codex-runner.ts'
@@ -31,6 +31,7 @@ root = Path(__file__).parent
 agy = '--output-format' in a
 def emit(**kw): print(json.dumps(kw), flush=True)
 def log(name, what):
+    if name=='probes': return
     with (root / name).open('a') as f: print(what,file=f)
 if agy and a[-1]=='-p=Reply with the single word OK.':
     log('probes','agy')
@@ -115,7 +116,9 @@ function fixture(engine='codex', events=new Map<string,any[]>()) {
     writeFileSync(join(cfg.codexHome,'config.toml'),'model = "free"')
   }
   cfg.take = true
-  cfg.log = () => {}
+  cfg.log = (_:string,m:string) => {
+    if (m==='independent probe started') appendFileSync(join(home,'probes'),(cfg.codexHome ? readFileSync(join(cfg.codexHome,'config.toml'),'utf8') : 'agy')+'\n')
+  }
   cfg.tmuxBin = null
   cfg.adoptPollMs = 25
   cfg.retryMs = 30_000

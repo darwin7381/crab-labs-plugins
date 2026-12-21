@@ -16,7 +16,7 @@ export type Episode = {
   id: string; since: string; walls: number; reopened: number
   cleared_at?: string; cleared_by?: 'ok_turn' | 'probe_retry'; confirmed_at?: string
   restarted_at?: string; blind_at?: string
-  targets?: string[]; approvals?: Record<string,string>
+  targets?: string[]
   model_key?: string; config_key?: string; refused_job?: string; expedite?: boolean
   checked_at?: string; pending?: boolean; told?: boolean
   previous?: string; retired?: boolean; notified_clear?: boolean; reset?: number
@@ -52,7 +52,7 @@ export function failureText(e: any): string {
  * diagnostic. Never scan a job's tool logs or return the diagnostic text. */
 export function startupWall(stderr: string, now: number): number | null {
   for (const line of stderr.split('\n')) {
-    if (!/^\s*(?:(?:fatal )?error:\s*)?(?:HTTP\b|429\b|API error:|resource[_ ]exhausted|usage[_ ]limit|rate[_ ]limit|quota\b|you've hit your usage limit)/i.test(line)) continue
+    if (!/^\s*(?:(?:fatal )?error:\s*)?(?:unexpected status 429\b|HTTP\b|429\b|API error:|resource[_ ]exhausted|usage[_ ]limit|rate[_ ]limit|quota\b|you've hit your usage limit)/i.test(line)) continue
     const at = usageWall(line, now)
     if (at) return at
   }
@@ -64,9 +64,9 @@ export function usageWall(error: string | null | undefined, now: number): number
   const e = String(error ?? '')
   const normalized = e.trim().replace(/[_-]+/g, ' ').replace(/^(?:(?:API )?error:\s*)+/i, '')
   // Never search arbitrary error prose for "quota" or "rate limit".
-  const http = /^(?:HTTP(?: status)?[ :=]+)?429\b/i.test(normalized)
+  const http = /^(?:(?:HTTP(?: status)?|unexpected status)[ :=]+)?429\b/i.test(normalized)
   const provider = /^(?:you(?:'ve| have) hit your usage limit|usage limit(?: reached| exceeded)?|rate limit(?:ed| exceeded| reached)?|billing error|insufficient quota|resource exhausted|(?:model )?quota (?:has been |is )?(?:exhausted|exceeded|reached))(?=$|[.:,!(]|\s+(?:resets?|retry|try again|for model|please)\b)/i
-  if (!http && !provider.test(normalized)) return null
+  if (!http && (!provider.test(normalized) || /\b(?:local|temp(?:orary)?|disk|filesystem|directory|storage space|device|cache|ENOSPC)\b/i.test(normalized))) return null
   return providerReset(e, now) ?? now + 3600_000
 }
 
@@ -129,6 +129,7 @@ export const fingerprint = (data: string) => createHash('sha256').update(data).d
 export function effectiveModel(cfg: Cfg, cwd = cfg.root, dev = false) {
   let settings: any = {}, valid = true
   const inputs: string[] = []
+  const files: Array<[string,string|null]> = []
   const codex = cfg.engine === 'codex'
   const paths = [codex ? join(cfg.codexHome ?? cfg.inheritedHome,'config.toml')
     : join(cfg.runnerHome,'.gemini','settings.json')]
@@ -139,10 +140,11 @@ export function effectiveModel(cfg: Cfg, cwd = cfg.root, dev = false) {
   }
   for (const dir of levels) paths.push(codex ? join(dir,'.codex','config.toml') : join(dir,'.gemini','settings.json'))
   for (const path of paths) {
-    if (!existsSync(path)) continue
+    if (!existsSync(path)) { files.push([path,null]); continue }
     try {
       const content = readFileSync(path,'utf8')
       inputs.push(content)
+      files.push([path,fingerprint(content)])
       const layer: any = codex ? Bun.TOML.parse(content) : JSON.parse(content)
       // Never carry project-defined provider secrets or custom routes into
       // another directory. An unresolved override cannot authorize release.
@@ -160,7 +162,7 @@ export function effectiveModel(cfg: Cfg, cwd = cfg.root, dev = false) {
   if ([model,provider,effort].some(x => x != null && (typeof x !== 'string' || !/^[a-zA-Z0-9_.:/-]+$/.test(x)))) valid = false
   const id = fingerprint(JSON.stringify([cfg.engine,provider,model]))
   const revision = fingerprint(JSON.stringify([id,effort,inputs,codex ? cfg.codexBin : cfg.agyBin]))
-  return { id, revision, valid, model, provider, effort }
+  return { id, revision, valid, model, provider, effort, files }
 }
 
 export function modelIdentity(cfg: Cfg, cwd?: string): string {
@@ -249,7 +251,7 @@ export function canRotate(cfg: Cfg, version: string | null | undefined): boolean
 }
 
 type Rotation = 'switched' | 'changed' | 'full' | 'unknown' | 'cooldown'
-export async function rotate(cfg: Cfg, identity: string, reset = 0, confirmed = 0, model = modelIdentity(cfg)): Promise<Rotation> {
+export async function rotate(cfg: Cfg, identity: string, reset = 0, confirmed = 0, model = modelIdentity(cfg), files = effectiveModel(cfg).files): Promise<Rotation> {
   const version = loginVersion(cfg)
   if (!version || identity !== loginIdentity(cfg)) return 'changed'
   if (!canRotate(cfg, identity)) return 'unknown'
@@ -258,7 +260,7 @@ export async function rotate(cfg: Cfg, identity: string, reset = 0, confirmed = 
     // or the exception (which can include stderr).
     const { stdout } = await runFile('python3', ['-B', cfg.swapTool, 'auto-runner', cfg.codexHome!, model, version, String(reset), String(confirmed)], {
       cwd: cfg.runnerHome, maxBuffer: 4096, timeout: 45_000,
-      env: { HOME: cfg.runnerHome, PATH: process.env.PATH, CODEX_BIN: cfg.codexBin },
+      env: { HOME: cfg.runnerHome, PATH: process.env.PATH, CODEX_BIN: cfg.codexBin, RUNNER_CONFIG_FILES:JSON.stringify(files) },
     })
     const status = JSON.parse(stdout).status
     if (status === 'switched' || status === 'changed' || status === 'full' || status === 'cooldown') return status
