@@ -56,7 +56,7 @@
 //             servers, plugins, skills, hooks or memories. --setup installs a private login and lock.
 //
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
-import { personCanProbe } from '../usage-wall.ts'
+import { personCanProbe, wallKey } from '../usage-wall.ts'
 import { groupProbe } from './group-probe.ts'
 import { installProfile, installSessions, resumeProof, sessionHistory } from './profile.ts'
 import { exclusive } from './locks.ts'
@@ -3895,6 +3895,34 @@ async function main(): Promise<void> {
   const cfg = configFromEnv()
   const args = process.argv.slice(2)
   const onsen = new Onsen(cfg.base, cfg.credentialFile)
+  if (args[0] === '--check-downgrade') {
+    const issues = new Set<string>()
+    try {
+      const home = cfg.codexHome ?? cfg.stateDir
+      for (const file of [join(cfg.stateDir,'.runner.lock'),join(home,'.jobs.lock'),join(home,'.runner-owner.lock')])
+        if (exclusive(file) === null) issues.add('runner or CLI active')
+      const s: State = JSON.parse(readFileSync(join(cfg.stateDir,'state.json'),'utf8'))
+      for (const j of s.jobs) {
+        if (OPEN.has(j.state)) issues.add(j.state)
+        if (j.continuation && OPEN.has(j.state)) issues.add('continuation')
+        if (j.delivery && !j.delivery.done) issues.add('pending delivery')
+        if (j.state === 'queued' && (j.started_at || j.n || j.merged_into)) issues.add('prior execution')
+      }
+      if (s.wall_notices?.length || s.item_reports?.length || s.episode?.deferred_clear) issues.add('pending acknowledgements')
+      if (Object.keys(s.forwards ?? {}).length) issues.add('forwarding')
+      if (s.walled_until || s.episode?.pending) issues.add('active wall')
+      if (cfg.codexHome && !privateLogin(cfg)) issues.add('private home')
+      if (s.episode) {
+        const path = join(cfg.wallDir,'runners','.'+wallKey('runner-'+cfg.agent)+'.json.pushed')
+        const mark = JSON.parse(readFileSync(path,'utf8'))
+        if (mark.active !== false || mark.ok !== true || mark.cursor < (s.episode.events?.at(-1)?.updated_at ?? ''))
+          issues.add('BTCC release unconfirmed')
+      }
+    } catch { issues.add('cannot verify journal, locks or BTCC release') }
+    if (issues.size) { console.error([...issues].join(', ')); process.exit(2) }
+    console.log('local downgrade checks passed')
+    return
+  }
   if (args[0] === '--cancel-queued') {                              // the running runner cancels that sender's jobs not started yet (controlTick)
     const from = (args[1] ?? '').trim()
     if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(from)) { console.error('usage: --cancel-queued <sender> [note…]'); process.exit(2) }
