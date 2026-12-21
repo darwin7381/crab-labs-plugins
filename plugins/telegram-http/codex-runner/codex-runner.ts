@@ -531,6 +531,7 @@ export type Job = {
   own_text?: string
   /** Queued: a fresh item gets one attempt. Starting/running: only this job can clear the wall, even after restart. */
   wall_probe?: WallProbe
+  cli_lock?: string
   attempt?: string; generation?: number; process_start?: string; group?: number
   continuation?: string
   run_auth?: string | null
@@ -2856,6 +2857,7 @@ export class CodexRunner {
     const meta = join(j.dir!, '.codex-runner')
     mkdirSync(join(this.tmuxDir(j), 'tmp'), { recursive: true, mode: 0o700 })
     const attempt = j.attempt = crypto.randomUUID()
+    j.cli_lock = join(meta, attempt + '.lock')
     j.pid = null
     j.group = j.process_start = undefined
     j.generation = this.state.generation ?? 0
@@ -2865,7 +2867,8 @@ export class CodexRunner {
     j.run_episode = this.state.episode?.id
     if (!this.save()) return
     const child = spawn('python3', ['-I', '-B', join(import.meta.dir, 'runner-gate.py'), attempt],
-      { cwd: j.dir!, detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: this.childEnv(j) })
+      { cwd: j.dir!, detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: { ...this.childEnv(j),
+        RUNNER_JOBS_LOCK: join(this.cfg.codexHome ?? this.cfg.stateDir, '.jobs.lock'), RUNNER_ATTEMPT_LOCK: j.cli_lock } })
     this.procs.set(j.id, child)
     let diagnostic = ''
     child.stderr.on('data', data => { if (diagnostic.length < 8192) diagnostic += data.toString().slice(0, 8192) })
@@ -2994,6 +2997,31 @@ export class CodexRunner {
   /** the process ended (its exit event, or the poll of an adopted one): what it left decides */
   private exited(j: Job, code: number | null, signal: string | null, startup = ''): void {
     if (j.state !== 'running' || this.stopped) return              // stopped: the next start follows it (restart)
+    if (j.cli_lock) {
+      let fd: number | null = null
+      try { fd = exclusive(j.cli_lock) } catch {}
+      if (fd === null) {
+        this.later(this.cfg.adoptPollMs, () => this.exited(j, code, signal, startup))
+        return
+      }
+      closeSync(fd)
+      // A dead supervisor and an empty process group do not imply success.
+      // Only the wait() record, tied to this attempt, certifies the exit.
+      try {
+        const exit = JSON.parse(readFileSync(j.cli_lock + '.exit', 'utf8'))
+        if (exit.attempt !== j.attempt || !Number.isInteger(exit.status)) throw Error()
+        code = exit.status < 0 ? 128 - exit.status : exit.status
+        if (!signal && exit.status < 0) signal = 'SIG' + -exit.status
+      } catch {
+        if (!j.timed_out) {
+          this.procs.delete(j.id)
+          this.hold(j, 'CLI 已釋放鎖，但缺少可信的退出紀錄，請核對。')
+          this.changed(j)
+          this.pump()
+          return
+        }
+      }
+    }
     this.procs.delete(j.id)
     j.exit = code; j.signal = signal; j.ended_at = this.iso()
     const meta = join(j.dir!, '.codex-runner')

@@ -37,15 +37,21 @@ def reap_detached():
             pass
 
 
+def job_lock(path):
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    return fd
+
+
 def main():
     pid = os.getpid()
     if pid != os.getpgrp():
         return 125
-    # A helper surviving a runner restart still excludes a new login.
-    home = os.getenv('CODEX_HOME')
-    if home:
-        lock = os.open(os.path.join(home, '.jobs.lock'), os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    # The CLI inherits both file descriptions. Loss of either parent
+    # cannot grant a second attempt or exclusive use of this login.
+    lock = job_lock(os.environ.pop('RUNNER_JOBS_LOCK'))
+    attempt_path = os.environ.pop('RUNNER_ATTEMPT_LOCK')
+    attempt_lock = job_lock(attempt_path)
     if sys.platform == 'linux':
         # Reap orphaned children of the CLI, including in minimal containers.
         import ctypes
@@ -62,8 +68,14 @@ def main():
     # runner can verify it again before escalating a timeout to KILL.
     signal.signal(signal.SIGTERM, lambda *_: None)
     with open(request['output'], 'xb') as output:
-        child = subprocess.Popen(request['argv'], stdin=subprocess.DEVNULL, stdout=output)
+        child = subprocess.Popen(request['argv'], stdin=subprocess.DEVNULL, stdout=output,
+                                 pass_fds=(lock, attempt_lock))
         status = child.wait()
+        os.fsync(output.fileno())
+        with open(attempt_path + '.exit', 'x') as record:
+            json.dump({'attempt': sys.argv[1], 'status': status}, record)
+            record.flush()
+            os.fsync(record.fileno())
     if os.getpgrp() == pid:
         os.killpg(pid, signal.SIGTERM)
     if sys.platform == 'linux':
@@ -80,6 +92,10 @@ def main():
 
 if __name__ == '__main__':
     try:
+        if sys.argv[1] == '--probe':
+            fd = job_lock(sys.argv[2])
+            os.set_inheritable(fd, True)
+            os.execvp(sys.argv[3], sys.argv[3:])
         sys.exit(main())
     except Exception:
         # Never copy CLI arguments, stderr, or environment to the journal.
