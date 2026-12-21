@@ -1,4 +1,5 @@
 // Child of the C1 HTTP tests. Both identities live entirely in memory.
+import './fixture-guard.mjs'
 import { appendFileSync, existsSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { mock, spyOn } from 'bun:test'

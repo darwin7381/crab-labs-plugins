@@ -1,13 +1,15 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { freePort, until } from './test-fixtures/tg-daemon.ts'
 import { startOnsenStandin } from './test-fixtures/onsen-standin.ts'
 
+const fixtures = fixtureProcesses(afterEach)
 const release = 'b92b4b4d7d06ef87b88ea60c0d44c711da967500'
 const member = 'adam', chat = '1828', sid = 'a8524a98-c186-401d-8e4d-0a1000000001'
 const headers = { authorization: 'Bearer test-loopback', 'content-type': 'application/json' }
@@ -63,7 +65,7 @@ async function replay(plugin: string, root: string, sentAt: string) {
     mkdirSync(stateDir)
     writeFileSync(join(tokens, String(port)), 'test-loopback')
     if (!inbox) writeFileSync(join(stateDir, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: [chat], groups: {}, pending: {} }))
-    procs.push(Bun.spawn([process.execPath, '--no-env-file', '--preload', join(plugin, 'test-fixtures/item-daemon.ts'),
+    procs.push(fixtures.spawn(['--preload', join(plugin, 'test-fixtures/item-daemon.ts'),
       '--preload', join(plugin, 'test-fixtures/main-peer.ts'), '--preload', join(import.meta.dir, 'test-fixtures/pull-comparison-pane.ts'), join(plugin, 'server.ts')], {
       cwd: plugin, env: { PATH: process.env.PATH, HOME: join(root, 'home'), TMPDIR: root, GIT_ALLOW_PROTOCOL: 'file',
         CRAB_LABS_PLUGINS_ENV: join(root, 'empty-config'), TEST_MAIN_PID: String(process.pid), COMPARISON_PLUGIN: plugin, COMPARISON_PANE: pane,
@@ -73,7 +75,6 @@ async function replay(plugin: string, root: string, sentAt: string) {
         LANES_CLAUDE_BIN: join(plugin, 'test-fixtures/no-claude.sh'), ONSEN_BASE: base + '/api/onsen', FLEET_CORE_BASE: base,
         ONSEN_RECORD: '1', ONSEN_PULL: member, ONSEN_TAKE: 'lab-relay', ONSEN_INBOUND: member, ONSEN_PULL_WAIT_S: '1',
         ONSEN_REGISTRY_CLI: '0', ONSEN_PEER_LOOKUP: '0', HUB_SYNC: '0', USAGE_WALL_READ: '0', MCP_READY_DELAY_MS: '100' },
-      stdout: 'ignore', stderr: 'ignore',
     }))
     const url = 'http://127.0.0.1:' + port
     expect(await until(() => fetch(url + '/healthz').then(r => r.ok).catch(() => false), 10000)).toBe(true)
@@ -129,8 +130,7 @@ async function replay(plugin: string, root: string, sentAt: string) {
     return stableTrace({ channels, commands, acks, control, deliveries })
   } finally {
     await Promise.allSettled(clients.map(c => c.close()))
-    for (const p of procs) p.kill()
-    await Promise.allSettled(procs.map(p => p.exited))
+    await Promise.all(procs.map(p => fixtures.stop(p)))
     onsen.stop()
   }
 }

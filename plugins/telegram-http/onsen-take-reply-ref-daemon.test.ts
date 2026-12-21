@@ -11,8 +11,10 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { until, freePort } from './test-fixtures/tg-daemon.ts'
 
+const fixtures = fixtureProcesses()
 const REF_KEYS = ['btcc_msg_id', 'run_id', 'ticket', 'alert', 'thread', 'op', 'form', 'schedule', 'run', 'incident', 'conversation']
 let oldOnsen = false, takeReady = true
 let ownershipResponse: (() => Response) | undefined
@@ -22,19 +24,18 @@ const stored = new Map<string, number>()
 let seq = 0
 const callOf: Record<string, string> = { 'item-known-v1': '9', '12601': '424', 'm-mwxajn16-1': '431' }      // what the router answers for a reply_to (as the main gave it)
 let onsen: ReturnType<typeof Bun.serve>, tg: ReturnType<typeof Bun.serve>
-let root = '', port = 0, proc: { kill(): void; exited: Promise<number> } | null = null, client: Client | null = null
+let root = '', port = 0, client: Client | null = null
 const health = () => fetch(`http://127.0.0.1:${port}/healthz`).then(r => r.json()).catch(() => null) as Promise<any>
 
 function spawnInbox(listenPort: number, lanes: boolean) {
   const home = join(root, 'home'), ws = join(root, 'ws'), stateDir = mkdtempSync(join(ws, 'inbox-'))
-  return Bun.spawn([process.execPath, '--no-env-file', '--preload', join(import.meta.dir, 'test-fixtures/item-daemon.ts'), join(import.meta.dir, 'server.ts')], {
+  return fixtures.spawn(['--preload', join(import.meta.dir, 'test-fixtures/item-daemon.ts'), join(import.meta.dir, 'server.ts')], {
     cwd: import.meta.dir,
     env: { PATH: process.env.PATH ?? '', HOME: home, TMPDIR: root, GIT_ALLOW_PROTOCOL: 'file', CHANNEL_INBOX_ONLY: '1', TELEGRAM_HTTP_PORT: String(listenPort), TELEGRAM_STATE_DIR: stateDir, AGENT_WORKSPACE_DIR: ws,
       MCP_READY_DELAY_MS: '200', CRAB_LABS_PLUGINS_ENV: join(root, 'no-machine-config'), HUB_SYNC: '0', USAGE_WALL_READ: '0', TYPESAFE_KEY_FILE: join(root, 'no-key'),
       ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_SEND: 'adam',
       MAIL_ONSEN: '1', FLEET_CORE_BASE: `http://127.0.0.1:${onsen.port}`, AGENT_INBOX_SELF: 'adam', GENESIS_LANES: lanes ? '1' : '0', LANES_AGENT: 'adam',
       LANES_TG_PORT: String(tg.port), LANES_DIR: join(root, 'lanes'), MCP_TOKEN_DIR: join(root, 'tok'), AGENT_INBOX_REGISTRY: join(root, 'registry.json') },
-    stdout: 'ignore', stderr: 'ignore',
   })
 }
 
@@ -95,7 +96,7 @@ beforeAll(async () => {
   for (const dir of ['home', 'ws', 'tok']) mkdirSync(join(root, dir), { recursive: true })
   writeFileSync(join(root, 'registry.json'), JSON.stringify({ post: { url: `http://127.0.0.1:${onsen.port}/api/mesh/mailbox/post/inject` }, chiron: { url: 'http://127.0.0.1:9/inject' }, eve: { url: 'http://127.0.0.1:9/inject' }, adam: { url: 'http://127.0.0.1:9/inject' } }))
   port = await freePort()
-  proc = spawnInbox(port, true)
+  spawnInbox(port, true)
   if (!await until(async () => (await health())?.ok === true, 20000)) throw new Error('the agent-inbox daemon did not start')
   client = new Client({ name: 'reply-ref-main', version: '0' }, { capabilities: {} })
   await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`),
@@ -103,7 +104,6 @@ beforeAll(async () => {
 }, 60000)
 afterAll(async () => {
   try { await client?.close() } finally {
-    proc?.kill(); await proc?.exited
     onsen?.stop(true); tg?.stop(true)
     if (root) rmSync(root, { recursive: true, force: true })
   }
@@ -228,7 +228,7 @@ test('an inbox with lanes off accepts a quoted TG lane message with its loopback
     expect((await (await send({})).json()).delivered).toBe(true)
     expect(lastSend()).toMatchObject({ payload: { reply_to_id: 'mesh-701', no_reply: true }, no_reply: true })
     expect(lastSend().refs?.call).toBeUndefined()
-  } finally { inbox.kill(); await inbox.exited }
+  } finally { await fixtures.stop(inbox) }
 }, 30000)
 
 test('a paired lanes-off inbox routes a decision, writes its mail and sends the requested call with the same conversation', async () => {
@@ -256,7 +256,7 @@ test('a paired lanes-off inbox routes a decision, writes its mail and sends the 
     expect(lastSend().no_reply).not.toBe(true)
     expect(lastSend().payload.no_reply).not.toBe(true)
     expect(lastSend().payload.text).toContain(decision.because)
-  } finally { inbox.kill(); await inbox.exited }
+  } finally { await fixtures.stop(inbox) }
 }, 30000)
 
 test('the paired sender can send new messages while a Call result waits for take confirmation', async () => {
@@ -313,7 +313,7 @@ test('the paired main consults TG with inbox lanes off; an unavailable lookup su
     expect(sends).toHaveLength(before)
   } finally {
     ownershipResponse = undefined
-    await sdk.close(); inbox.kill(); await inbox.exited
+    await sdk.close(); await fixtures.stop(inbox)
   }
 }, 30000)
 

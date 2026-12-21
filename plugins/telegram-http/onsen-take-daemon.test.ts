@@ -17,6 +17,7 @@ import { fakeItems } from './test-fixtures/onsen-items.ts'
 import { PeerDeliveries } from './onsen-peer-deliveries.ts'
 import { dm, startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { modelCommandEnv } from './test-fixtures/model-command-env.ts'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { freePort, until } from './test-fixtures/tg-daemon.ts'
 
 const clean: Array<() => Promise<void> | void> = []
@@ -27,25 +28,7 @@ afterEach(async () => {
   }
   if (errors.length) throw new AggregateError(errors, 'daemon fixture cleanup failed')
 })
-async function stopDaemonGroup(child: Bun.Subprocess) {
-  // Each daemon is its own POSIX process group, including its lane processes and their hooks.
-  const signal = (sig: NodeJS.Signals | 0) => {
-    try { process.kill(-child.pid, sig); return true } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code
-      if (code === 'ESRCH') return false
-      if (sig === 0 && code === 'EPERM') return true // the group still exists; poll until it disappears
-      throw e
-    }
-  }
-  const exited = child.exited
-  signal('SIGTERM')
-  const empty = () => !signal(0)
-  if (!await until(empty, 1000)) {
-    signal('SIGKILL')
-    if (!await until(empty, 3000)) throw new Error('fixture process group still alive: ' + child.pid)
-  }
-  await exited
-}
+const fixtures = fixtureProcesses(afterEach)
 async function waitFor(ok: () => boolean | Promise<boolean>, ms = 5000) {
   const end = Date.now() + ms
   while (!await ok() && Date.now() < end) await Bun.sleep(15)
@@ -75,8 +58,8 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
   }
   const journal = (text = readJournal()) => text.trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
   const spawn = () => {
-    const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '--preload', join(import.meta.dir, 'test-fixtures', 'item-daemon.ts'), join(import.meta.dir, 'server.ts')], {
-      cwd: import.meta.dir, stdout: 'ignore', stderr: 'ignore', env: childEnv, detached: true,
+    const child = fixtures.spawn(['--preload', join(import.meta.dir, 'test-fixtures', 'item-daemon.ts'), join(import.meta.dir, 'server.ts')], {
+      cwd: import.meta.dir, env: childEnv,
     })
     clean.push(async () => {
       const draining = child.exitCode === null && existsSync(join(root, 'fixture-lane'))
@@ -91,7 +74,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
             return ![...runs.values()].some(s => s === 'running' || s === 'leased')
           }, 1000)
         }
-      } finally { await stopDaemonGroup(child) }
+      } finally { await fixtures.stop(child) }
       if (draining) journal() // A malformed row in the final snapshot must still fail the test.
     })
     return child
@@ -105,7 +88,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
     return health?.pid === proc.pid
   })
   await ready()
-  const restart = async (whileStopped?: () => void | Promise<void>) => { proc.kill('SIGKILL'); await proc.exited; await whileStopped?.(); proc = spawn(); await ready() }
+  const restart = async (whileStopped?: () => void | Promise<void>) => { await fixtures.stop(proc, true); await whileStopped?.(); proc = spawn(); await ready() }
   return { f, root, lanes, state, proc, base, journal, log, restart }
 }
 

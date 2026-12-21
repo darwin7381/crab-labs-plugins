@@ -1,0 +1,54 @@
+import { afterAll } from 'bun:test'
+import { join } from 'node:path'
+
+const guard = join(import.meta.dir, 'fixture-guard.mjs')
+
+function signalGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
+  try { process.kill(-pid, signal); return true } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ESRCH') return false
+    throw e
+  }
+}
+
+async function stopGroup(p: Bun.Subprocess, force: boolean) {
+  const empty = async (ms: number) => {
+    const deadline = performance.now() + ms
+    while (signalGroup(p.pid, 0)) {
+      if (performance.now() >= deadline) return false
+      await Bun.sleep(20)
+    }
+    return true
+  }
+  // Check the group even if a restart/crash test already killed the leader.
+  if (force || (signalGroup(p.pid, 'SIGTERM') && !await empty(1500))) {
+    signalGroup(p.pid, 'SIGKILL')
+    if (!await empty(2500)) throw Error('fixture process group still alive: ' + p.pid)
+  }
+  await p.exited
+}
+
+// Construct once at file/describe scope, before beforeAll or any async setup.
+// A module-level hook in this shared import would only cover the first file.
+export function fixtureProcesses(teardown: (cleanup: () => Promise<void>) => void = afterAll) {
+  const live = new Set<Bun.Subprocess>()
+  const stop = async (p: Bun.Subprocess, force = false) => {
+    if (!live.has(p)) return
+    await stopGroup(p, force)
+    live.delete(p)
+  }
+  teardown(async () => { await Promise.all([...live].map(p => stop(p))) })
+
+  function spawn(args: string[], { cwd, env, stderr = 'ignore' }: {
+    cwd?: string; env: NodeJS.ProcessEnv; stderr?: 'ignore' | 'pipe'
+  }) {
+    const p = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '--preload', guard, ...args], {
+      cwd, detached: true, stdout: 'ignore', stderr,
+      env: { ...env, FIXTURE_OWNER_PID: String(process.pid), FIXTURE_GROUP_LEADER: '1' },
+    })
+    live.add(p)
+    // Do not keep a numeric group id around for reuse after a normal exit.
+    void p.exited.then(() => { if (!signalGroup(p.pid, 0)) live.delete(p) })
+    return p
+  }
+  return { spawn, stop }
+}
