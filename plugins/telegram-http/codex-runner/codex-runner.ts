@@ -1920,8 +1920,9 @@ export class CodexRunner {
       }
       return
     }
+    if (result !== 'ok') return
     if (s.jobs.some(j => j.state === 'queued')) this.pump(result)
-    else if (result === 'ok') this.clearWall('probe_retry')
+    else this.clearWall('probe_retry')
   }
   private armWallCheck(): void {
     clearTimeout(this.wallTimer)
@@ -2103,7 +2104,7 @@ export class CodexRunner {
   }
   // ---------------------------------------------------------------- at most N at once, one per conversation
   busy(): Job[] { return this.state.jobs.filter(j => BUSY.has(j.state)) }
-  pump(grant?: 'ok' | 'unknown'): void {
+  pump(grant?: 'ok'): void {
     if (this.stopped) return
     const wall = this.walled()
     if (!wall && this.cfg.priority) this.collapseQueuedAlerts()

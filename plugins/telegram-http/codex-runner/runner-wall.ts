@@ -41,11 +41,20 @@ export function usageWall(error: string | null | undefined, now: number): number
 
 /** stat follows the same symlink as the CLI. The local swap command compares the same tuple under its lock. */
 export function loginIdentity(cfg: Cfg): string | null {
-  const path = cfg.engine === 'agy' ? cfg.agyLoginFile : join(cfg.codexHome ?? cfg.inheritedHome, 'auth.json')
-  if (!path) return null
+  if (cfg.engine === 'codex') return version(join(cfg.codexHome ?? cfg.inheritedHome, 'auth.json'))
+  if (cfg.agyLoginFile) return version(cfg.agyLoginFile)
+  // agy 1.6.1 login --status on an empty HOME also consults the unified
+  // session. Keychain-only installs still have the periodic model probe.
+  const root = join(cfg.runnerHome, '.gemini')
+  const primary = version(join(root, 'antigravity-cli', 'antigravity-oauth-token'))
+  const unified = version(join(root, 'antigravity-unified-session'))
+  return primary || unified ? `${primary ?? '-'}|${unified ?? '-'}` : null
+}
+
+function version(path: string): string | null {
   try {
     const s = statSync(path, { bigint: true })
-    return `${s.ino}:${s.mtimeNs}:${s.size}`
+    return s.isFile() ? `${s.ino}:${s.mtimeNs}:${s.size}` : null
   } catch { return null }
 }
 
