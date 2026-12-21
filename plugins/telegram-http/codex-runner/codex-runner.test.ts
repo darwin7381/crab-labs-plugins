@@ -3157,6 +3157,47 @@ print(json.dumps({'status': status, 'private': 'PRIVATE_DETAIL'}))
     expect(next.state.episode?.pending).toBe(false)
   })
 
+  test('4/5 a manual login change bypasses a pending quota scan for the rejected version', async () => {
+    const { cfg, dir, onsen } = setup({ owner: 'ops' })
+    stub(cfg, dir, 'full')
+    writeFileSync(cfg.swapTool, readFileSync(cfg.swapTool, 'utf8') + `
+import time
+for _ in range(100):
+    if (home / 'release').exists(): break
+    time.sleep(.02)
+(home / 'old-done').touch()
+`)
+    onsen.pushPerson(pm(9492, { text: 'LIMIT_ONCE' }))
+    const r = await start(cfg)
+    await until(() => existsSync(join(dir, 'switches')))
+    try {
+      utimesSync(join(cfg.codexHome!, 'auth.json'), 4, 4)
+      r.pump()
+      await until(() => r.stats.completed === 1, 1200, 'recovered before obsolete scan returns')
+    } finally {
+      writeFileSync(join(dir, 'release'), '')
+      await until(() => existsSync(join(dir, 'old-done')))
+    }
+    expect(records(onsen)).toHaveLength(2)
+    expect(records(onsen)[0].body).not.toContain('全滿')
+    expect(r.walled()).toBe(false)
+  })
+
+  test('3/4 with an empty queue a new login can probe while an old scratch turn is pending', async () => {
+    const { cfg, codexLog } = setup({ model: 'fake-slow' })
+    const r = runner(cfg)
+    r.state.walled_until = '2099-01-01T00:00:00Z'
+    r.state.wall_last_at = new Date(Date.now() - 61_000).toISOString()
+    r.state.wall_auth = loginIdentity(cfg)
+    await r.start()
+    await until(() => codexLog().some(x => x.ev === 'probe'))
+    utimesSync(join(cfg.codexHome!, 'auth.json'), 5, 5)
+    r.pump()
+    await until(() => !r.walled(), 900, 'fresh probe without waiting for the old one')
+    expect(codexLog().filter(x => x.ev === 'probe')).toHaveLength(2)
+    expect(bound(cfg)?.cleared_by).toBe('probe_retry')
+  })
+
   test('1/4 late refusal from the old login reoffers a job without rotating the new login', async () => {
     const { cfg, dir, onsen, codexLog } = setup()
     stub(cfg, dir, 'full')
