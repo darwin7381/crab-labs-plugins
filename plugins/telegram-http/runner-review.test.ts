@@ -474,24 +474,16 @@ test('R17 recovery sends no signals after the stored PID fails the CLI identity 
 
 test('R18 two startup checks of the same runner.pid cannot both acquire it',async()=>{
   const d=mkdtempSync(join(tmpdir(),'instance-'))
-  const src=readFileSync(join(import.meta.dir,'codex-runner/codex-runner.ts'),'utf8')
-  const check=src.slice(src.indexOf('function lock(stateDir:'),src.indexOf('async function main():'))
-  expect(check).toContain('runner.pid')
   const script=join(d,'pid-claim.ts')
-  // Pause each temporary copy of the unmodified lock function at the write system call.
   writeFileSync(script,`
-    import {existsSync,readFileSync,writeFileSync as write} from 'node:fs'
+    import {existsSync,writeFileSync} from 'node:fs'
     import {join} from 'node:path'
-    import {spawnSync} from 'node:child_process'
-    function writeFileSync(...args) {
-      write(join(import.meta.dir,'waiting-'+process.argv[2]),'')
-      for (let i=0;i<500 && !existsSync(join(import.meta.dir,'go'));i++) Bun.sleepSync(10)
-      if (!existsSync(join(import.meta.dir,'go'))) throw Error('barrier')
-      write(...args)
-    }
-    ${check}
+    import {lock} from "${join(import.meta.dir,'codex-runner/codex-runner.ts')}"
+    writeFileSync(join(import.meta.dir,'waiting-'+process.argv[2]),'')
+    for (let i=0;i<500 && !existsSync(join(import.meta.dir,'go'));i++) Bun.sleepSync(10)
+    if (!existsSync(join(import.meta.dir,'go'))) throw Error('barrier')
     console.log(lock(import.meta.dir))
-    Bun.sleepSync(200)
+    Bun.sleepSync(300)
   `)
   const workers=['a','b'].map(name=>Bun.spawn([process.execPath,script,name],{cwd:d,stdout:'pipe',stderr:'pipe'}))
   await until(()=>['a','b'].every(name=>existsSync(join(d,'waiting-'+name))))

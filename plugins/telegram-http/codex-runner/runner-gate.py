@@ -1,0 +1,86 @@
+"""One attempt, one process group. The CLI cannot run before the durable grant."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+
+def reap_detached():
+    # Only Linux can give us these children via PR_SET_CHILD_SUBREAPER.
+    # A matching folder or command line alone would also find unrelated jobs.
+    if os.getenv('CODEX_WAKE_DIR') or not hasattr(os, 'pidfd_open'):
+        return
+    me = os.getpid()
+    children = Path(f'/proc/self/task/{me}/children').read_text().split()
+    for value in children:
+        pid = int(value)
+        try:
+            fd = os.pidfd_open(pid)
+            try:
+                def owned():
+                    fields = Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1].split()
+                    return int(fields[1]) == me and int(fields[2]) == pid and fields[0] != 'Z'
+                if owned() and Path(f'/proc/{pid}/cwd').samefile('.'):
+                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+                    print('reaped', pid, flush=True)
+                    time.sleep(.05)
+                    if owned():
+                        signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+
+def main():
+    pid = os.getpid()
+    if pid != os.getpgrp():
+        return 125
+    # A helper surviving a runner restart still excludes a new login.
+    home = os.getenv('CODEX_HOME')
+    if home:
+        lock = os.open(os.path.join(home, '.jobs.lock'), os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    if sys.platform == 'linux':
+        # Reap orphaned children of the CLI, including in minimal containers.
+        import ctypes
+        ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+    print(json.dumps(dict(pid=pid, group=os.getpgrp(), attempt=sys.argv[1])), flush=True)
+    grant = sys.stdin.buffer.readline()
+    if not grant:
+        return 125
+    request = json.loads(grant)
+    if request['attempt'] != sys.argv[1]:
+        return 125
+    os.umask(0o077)
+    # Keep the verified leader alive while its group handles TERM. The
+    # runner can verify it again before escalating a timeout to KILL.
+    signal.signal(signal.SIGTERM, lambda *_: None)
+    with open(request['output'], 'xb') as output:
+        child = subprocess.Popen(request['argv'], stdin=subprocess.DEVNULL, stdout=output)
+        status = child.wait()
+    if os.getpgrp() == pid:
+        os.killpg(pid, signal.SIGTERM)
+    if sys.platform == 'linux':
+        reap_detached()
+        end = time.monotonic() + .15
+        while time.monotonic() < end:
+            try:
+                if not os.waitpid(-pid, os.WNOHANG)[0]:
+                    time.sleep(.005)
+            except ChildProcessError:
+                break
+    return status if status >= 0 else 128 - status
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception:
+        # Never copy CLI arguments, stderr, or environment to the journal.
+        sys.exit(125)

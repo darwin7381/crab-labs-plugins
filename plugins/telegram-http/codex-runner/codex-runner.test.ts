@@ -604,7 +604,7 @@ describe('a long answer (Chiron mesh 13227: over 4000, the Call never completed 
     onsen.push({ sender: 'chiron', payload: { text: '做點事 SLEEP:2', msg_id: 9800 }, dedupe: 'msg:9800', call_id: '9800' })
     const r = runner(cfg)
     await r.start()
-    await until(() => onsen.calls.get('9800')!.state === 'running', 10_000, 'running')
+    await until(() => onsen.calls.get('9800')!.state === 'running' && r.state.jobs[0]?.state === 'running', 10_000, 'running')
     onsen.calls.get('9800')!.state = 'cancelled'
     await until(() => log.some(l => /9800.*no reply sent|the Call took no completed/.test(l)), 15_000, 'over: no reply')
     expect(onsen.sends.length).toBe(0)
@@ -1426,7 +1426,7 @@ describe('restart', () => {
     onsen.push({ sender: 'chiron', payload: { text: 'SLEEP:1.5 IMG:later.png', msg_id: 1001 }, dedupe: 'msg:1001', call_id: '301' })
     const a = runner(cfg)
     await a.start()
-    await until(() => onsen.statesOf('301').includes('running'), 5_000, 'running')
+    await until(() => onsen.statesOf('301').includes('running') && a.state.jobs[0]?.state === 'running', 5_000, 'running')
     runners.splice(runners.indexOf(a), 1)
     await a.stop()                                                            // a clean stop: offline; codex goes on
     expect(onsen.calls.get('301')!.state).toBe('running')
@@ -1712,7 +1712,7 @@ describe('finished folders and what outlived a job', () => {
     const gone = mk('162/call-1', 30), recent = mk('162/call-2', 2), busy = mk('172/call-3', 30), alone = mk('173/call-4', 48)
     const unsaved = mk('172/call-5', 30)
     g(unsaved, 'init', '-q', 'repo'); writeFileSync(join(unsaved, 'repo', 'f'), 'x'); g(join(unsaved, 'repo'), 'add', 'f'); g(join(unsaved, 'repo'), 'commit', '-qm', 'f'); old(unsaved, 30)
-    mkdirSync(cfg.stateDir, { recursive: true }); writeFileSync(join(cfg.stateDir, 'state.json'), '{}')
+    r.save()
     r.state.jobs.push({ id: 'jx', source: 'call', key: 't:x', text: '', attachments: [], state: 'queued', received_at: new Date().toISOString(), dir: busy })
     const a = await r.sweepFolders()
     expect(a.removed.sort()).toEqual([alone, gone].sort())

@@ -59,6 +59,7 @@
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
 import { personCanProbe } from '../usage-wall.ts'
 import { groupProbe } from './group-probe.ts'
+import { exclusive } from './locks.ts'
 import { turnEvidence } from './turn.ts'
 import { canRotate, privateHome, privateLogin, modelIdentity, rotate, loginIdentity, newEpisode, publishWall, recordTransition, startupWall, usageWall, type Episode } from './runner-wall.ts'
 export { usageWall } from './runner-wall.ts'
@@ -519,7 +520,7 @@ export type Job = {
   own_text?: string
   /** Queued: a fresh item gets one attempt. Starting/running: only this job can clear the wall, even after restart. */
   wall_probe?: WallProbe
-  attempt?: string; generation?: number
+  attempt?: string; generation?: number; process_start?: string; group?: number
   continuation?: string
   run_auth?: string | null
   run_model?: string | null
@@ -771,11 +772,27 @@ export function readEvents(file: string) {
   try { text = readFileSync(file, 'utf8') } catch {}
   return turnEvidence('codex', text)
 }
-const alive = (pid: number | null | undefined, engine: Cfg['engine']): boolean => {
-  if (!pid) return false
-  try { process.kill(pid, 0) } catch (e: any) { return e?.code === 'EPERM' }
-  const r = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' })
-  return r.status === 0 && (engine === 'agy' ? /\bagy\b/.test(r.stdout) : /codex/.test(r.stdout))
+// A PID or a matching CLI name alone does not authorize a signal. The
+// private supervisor keeps the attempt ID in argv for its entire lifetime.
+function processStart(pid: number, attempt: string): string | null {
+  if (!Number.isSafeInteger(pid) || pid < 2 || !/^[0-9a-f-]{36}$/.test(attempt)) return null
+  if (process.platform === 'linux') {
+    try {
+      const root = '/proc/' + pid
+      const stat = readFileSync(root + '/stat', 'utf8').split(') ').at(-1)!.split(' ')
+      if (Number(stat[2]) !== pid || stat[0] === 'Z') return null
+      const argv = readFileSync(root + '/cmdline', 'utf8').split('\0')
+      return argv.at(-2) === attempt && argv.at(-3)?.endsWith('/runner-gate.py') ? stat[19]! : null
+    } catch { return null }
+  }
+  const ps = spawnSync('ps', ['-p', String(pid), '-ww', '-o', 'pgid=,lstart=,command='], { encoding: 'utf8', timeout: 1500 })
+  const match = /^\s*(\d+)\s+(.{24})\s+(.*)$/m.exec(ps.stdout ?? '')
+  return ps.status === 0 && match && Number(match[1]) === pid && match[3]!.trim().endsWith('/runner-gate.py ' + attempt)
+    ? match[2]! : null
+}
+
+function ownsProcess(j: Job): boolean {
+  return !!(j.pid && j.pid === j.group && j.attempt && j.process_start && processStart(j.pid, j.attempt) === j.process_start)
 }
 // ------------------------------------------------------------------ every job's own tmux (Chiron mesh 14825)
 // 11-29 01:51–02:0xZ (Hephaestus 14820, eslogger): a Codex test's `tmux kill-server` with no -S reached /private/tmp/tmux-501/default, the
@@ -922,8 +939,8 @@ export async function unsavedWork(dir: string, git: Git = gitAsync): Promise<str
   return out
 }
 
-const killGroup = (pid: number, sig: NodeJS.Signals): void => {
-  try { process.kill(-pid, sig) } catch { try { process.kill(pid, sig) } catch {} }
+function signalAttempt(j: Job, sig: NodeJS.Signals): void {
+  if (ownsProcess(j)) try { process.kill(-j.pid!, sig) } catch {}
 }
 
 // ------------------------------------------------------------------ the runner
@@ -1151,11 +1168,6 @@ export class CodexRunner {
       this.shimDir ??= bin
     } catch (e) { this.log('error', `codex-wake not installed (${e}): nothing can be registered`) }
   }
-  /** the pids of the process groups codex-wake run started and still waits for: the stray reaper leaves them alone */
-  private wakeGroups(): Set<number> {
-    if (!this.cfg.wake) return new Set()
-    return new Set(readRegs(this.wakeDir()).filter(r => r.kind === 'run' && Number.isInteger(r.pid)).map(r => r.pid!))
-  }
   private wakeLoop(): void {
     try { this.wakeTick() } catch (e) { this.log('warn', `wake: ${e instanceof Error ? e.message : e}`) }
     this.later(this.cfg.wakePollMs ?? 3000, () => this.wakeLoop())
@@ -1241,29 +1253,6 @@ export class CodexRunner {
       if (removed.length) this.log('info', `${removed.length} folder(s) not used for ${dur(this.cfg.keepMs)} removed: ${removed.map(d => relative(this.cfg.root, d)).join(', ')}`)
     } finally { this.sweeping = false }
     return { removed, kept }
-  }
-  /** after a job: what still runs from inside its folder outside its process group gets SIGTERM, SIGKILL a grace later (never while the
-   *  folder's next job runs in it) */
-  private reapStrays(j: Job): void {
-    const d = j.dir
-    if (!d) return
-    const next = (): boolean => this.state.jobs.some(o => o.dir === d && o.state === 'running') // includes a retry of j itself
-    if (next()) return
-    const keep = this.wakeGroups()                                // CODEX_RUNNER_WAKE: codex-wake run's groups are waited for, not strays
-    const free = (ps: number[]): number[] => {
-      if (!keep.size || !ps.length) return ps
-      const pg = new Map<number, number>()
-      for (const line of (spawnSync('ps', ['-axo', 'pid=,pgid='], { encoding: 'utf8', timeout: 10_000 }).stdout ?? '').split('\n')) {
-        const m = /^\s*(\d+)\s+(\d+)/.exec(line)
-        if (m) pg.set(Number(m[1]), Number(m[2]))
-      }
-      return ps.filter(p => !keep.has(pg.get(p) ?? -1))
-    }
-    const pids = free(procsUnder(d))
-    if (!pids.length) return
-    for (const p of pids) try { process.kill(p, 'SIGTERM') } catch {}
-    this.log('warn', `${j.id}: ${pids.length} process(es) outlived it in ${d}: SIGTERM ${pids.join(', ')}`)
-    this.later(this.cfg.killGraceMs, () => { if (!next()) for (const p of free(procsUnder(d))) try { process.kill(p, 'SIGKILL') } catch {} })
   }
   /** Onsen 0.29.2: codex takes work (members.takes_work), so a reply to its answer is a Call of its own. Declared once at start (its first status
    *  report makes the member: a 404 is asked again); an Onsen that does not know the field (400) is told once: follow-ups are then taken without a
@@ -2795,33 +2784,81 @@ export class CodexRunner {
   }
   private spawnRun(j: Job): void {
     const meta = join(j.dir!, '.codex-runner')
-    const out = openSync(join(meta, `run-${j.n}.jsonl`), 'a', 0o600), err = openSync(join(meta, `run-${j.n}.stderr`), 'a', 0o600)
-    let child: ChildProcess
-    try {
-      mkdirSync(join(this.tmuxDir(j), 'tmp'), { recursive: true, mode: 0o700 })
-      j.attempt = crypto.randomUUID()
-      j.generation = this.state.generation ?? 0
-      j.run_auth = loginIdentity(this.cfg)
-      j.run_model = modelIdentity(this.cfg)
-      j.run_walls = this.state.episode?.walls
-      j.run_episode = this.state.episode?.id
-      child = spawn(this.cfg.engine === 'agy' ? this.cfg.agyBin : this.cfg.codexBin, this.argv(j), { cwd: j.dir!, detached: true, stdio: ['ignore', out, err], env: this.childEnv(j) })
-    } finally { closeSync(out); closeSync(err) }
-    j.pid = child.pid ?? null
-    j.state = 'running'
-    this.stats.runs++
+    mkdirSync(join(this.tmuxDir(j), 'tmp'), { recursive: true, mode: 0o700 })
+    const attempt = j.attempt = crypto.randomUUID()
+    j.pid = null
+    j.group = j.process_start = undefined
+    j.generation = this.state.generation ?? 0
+    j.run_auth = loginIdentity(this.cfg)
+    j.run_model = modelIdentity(this.cfg)
+    j.run_walls = this.state.episode?.walls
+    j.run_episode = this.state.episode?.id
+    if (!this.save()) return
+    const child = spawn('python3', ['-I', '-B', join(import.meta.dir, 'runner-gate.py'), attempt],
+      { cwd: j.dir!, detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: this.childEnv(j) })
     this.procs.set(j.id, child)
-    this.log('info', `${j.id}: ${this.cfg.engine} ${j.resumed ? `resume ${j.resumed}` : 'new session'} in ${j.dir} (run ${j.n}, pid ${j.pid}, ${j.images?.length ?? 0} image(s))`)
-    const ep = this.state.episode
-    if (j.wall_probe && ep?.restart_job === j.id && child.pid) {
-      ep.restart_job = undefined
-      ep.restarted_at = this.iso()
-      this.transition()
-    } else this.changed(j)
-    child.on('error', e => { if (j.state === 'running') { j.why = `無法啟動 ${this.cfg.engine}（${e.message}）`; this.exited(j, null, null) } })
-    child.on('exit', (code, signal) => this.exited(j, code, signal))
-    this.armTimeout(j)
-    if (this.cfg.progress && j.source === 'person' && j.conversation_id) this.watchProgress(j, j.n)
+    let diagnostic = ''
+    child.stderr.on('data', data => { if (diagnostic.length < 8192) diagnostic += data.toString().slice(0, 8192) })
+    const abort = () => {
+      child.stdin.destroy()
+      if (this.stopped || j.state !== 'starting' || j.attempt !== attempt) return
+      this.procs.delete(j.id)
+      this.hold(j, '無法驗證啟動程序，請先查證此次嘗試。')
+      this.changed(j)
+    }
+    child.on('error', abort)
+    child.stdin.on('error', abort)
+    child.on('exit', (code, signal) => {
+      if (j.attempt !== attempt || this.stopped) return
+      if (j.state === 'starting') { abort(); return }
+      if (j.state !== 'running') return
+      this.exited(j, code, signal, diagnostic)
+    })
+    const timer = setTimeout(abort, 10_000)
+    child.once('exit', () => clearTimeout(timer))
+    let ready = ''
+    child.stdout.on('data', data => {
+      ready += data.toString()
+      if (!ready.includes('\n')) return
+      child.stdout.removeAllListeners('data')
+      child.stdout.on('data', msg => {
+        const m = /^reaped (\d+)\s*$/.exec(msg.toString())
+        if (m) this.log('info', `${j.id}: process outlived it: SIGTERM ${m[1]}`)
+      })
+      clearTimeout(timer)
+      let msg: any
+      try { msg = JSON.parse(ready) } catch { abort(); return }
+      const pid = child.pid
+      if (!pid || msg.pid !== pid || msg.group !== pid || msg.attempt !== attempt) return abort()
+      const birth = processStart(pid, attempt)
+      if (!birth) return abort()
+      j.pid = j.group = pid
+      j.process_start = birth
+      if (!this.save()) return abort()
+      this.log('info', `${j.id}: ${this.cfg.engine} waiting for authorization (run ${j.n}, pid ${pid})`)
+      void this.authorized(this.participants(j)).then(ok => {
+        if (this.stopped || j.attempt !== attempt || j.state !== 'starting') return abort()
+        if (!ok || !ownsProcess(j) || j.run_auth !== loginIdentity(this.cfg) || j.run_model !== modelIdentity(this.cfg)) {
+          this.procs.delete(j.id)
+          this.deferLaunch(j)
+          child.stdin.destroy()
+          return
+        }
+        j.state = 'running'
+        const ep = this.state.episode
+        if (j.wall_probe && ep?.restart_job === j.id) {
+          ep.restart_job = undefined
+          ep.restarted_at = this.iso()
+          this.transition()
+        } else this.changed(j)
+        if (this.stopped) return abort()
+        const argv = [this.cfg.engine === 'agy' ? this.cfg.agyBin : this.cfg.codexBin, ...this.argv(j)]
+        child.stdin.end(JSON.stringify({ attempt, output: join(meta, `run-${j.n}.jsonl`), argv }) + '\n')
+        this.stats.runs++
+        this.armTimeout(j)
+        if (this.cfg.progress && j.source === 'person' && j.conversation_id) this.watchProgress(j, j.n)
+      }).catch(abort)
+    })
   }
   private progressInFlight = new Map<string, Promise<void>>()
   private progressNotes(file: string): string[] {
@@ -2871,18 +2908,16 @@ export class CodexRunner {
       j.timed_out = true
       this.log('warn', `${j.id}: ${Math.round(this.limit(j) / 1000)} s without finishing: SIGTERM to its process group, SIGKILL in ${this.cfg.killGraceMs / 1000} s`)
       this.save()
-      const pid = j.pid                                       // this run's: a #dev continuation gets a new pid before the SIGKILL fires
-      killGroup(pid, 'SIGTERM')
-      this.later(this.cfg.killGraceMs, () => killGroup(pid, 'SIGKILL'))   // the whole group: what codex started dies with it
+      const identity = { ...j }
+      signalAttempt(identity, 'SIGTERM')
+      this.later(this.cfg.killGraceMs, () => signalAttempt(identity, 'SIGKILL'))   // the whole group: what codex started dies with it
       // an adopted run has no exit event: the poll sees it go
     })
   }
   /** the process ended (its exit event, or the poll of an adopted one): what it left decides */
-  private exited(j: Job, code: number | null, signal: string | null): void {
+  private exited(j: Job, code: number | null, signal: string | null, startup = ''): void {
     if (j.state !== 'running' || this.stopped) return              // stopped: the next start follows it (restart)
     this.procs.delete(j.id)
-    // what codex started dies with it, however it ended (Chiron 08:49Z note 3: after a SIGKILL its `sleep 120` lived on)
-    if (j.pid) { const pid = j.pid; killGroup(pid, 'SIGTERM'); this.later(this.cfg.killGraceMs, () => killGroup(pid, 'SIGKILL')) }
     j.exit = code; j.signal = signal; j.ended_at = this.iso()
     const meta = join(j.dir!, '.codex-runner')
     const file = join(meta, `run-${j.n}.jsonl`)
@@ -2902,15 +2937,8 @@ export class CodexRunner {
       } catch (e) { j.why = `無法儲存 agy 最後答案（${e}）` }
     }
     let wall = !ev.completed ? usageWall(ev.error, this.now()) : null
-    let stderr: string | undefined
-    const diagnostic = () => {
-      if (stderr === undefined) {
-        try { stderr = readFileSync(join(meta, `run-${j.n}.stderr`), 'utf8') } catch { stderr = '' }
-      }
-      return stderr
-    }
     if (!wall && !ev.ambiguous && !ev.started && !ev.completed && !ev.session && !signal && code !== 0 && !j.timed_out)
-      wall = startupWall(diagnostic(), this.now())
+      wall = startupWall(startup, this.now())
     // #dev (Chiron mesh 13257): the first time its limit stops it, it goes on once in the same session instead of failing
     if (!wall && j.timed_out && j.dev && !j.dev.continued && !j.why && conv) {
       j.dev.continued = true
@@ -2931,7 +2959,6 @@ export class CodexRunner {
       return
     }
     this.tmuxCleanup(j)                                             // after the one #dev continuation above: the job is over now
-    this.later(this.cfg.killGraceMs + 1_000, () => this.reapStrays(j))   // after the group's SIGKILL: what left the group (Call 1197)
     if (wall) {
       if (ev.effects !== 'none' && !j.continuation) {
         // A resumed command is still a new user turn. A possible side
@@ -3510,15 +3537,20 @@ export class CodexRunner {
     for (const j of this.state.jobs) if (j.delivery && !j.delivery.done)      // WO-235: a delivery check a restart cut off is done now / when due
       this.later(Math.max(0, Date.parse(j.delivery.due) - this.now()), () => void this.checkDelivered(j))
     for (const j of this.state.jobs) {
-      if (j.state === 'starting') { j.state = 'queued'; n++ }
+      if (j.state === 'starting') {
+        // A previous binary could have spawned before saving running.
+        // Never infer permission to execute again from a missing PID.
+        n++
+        this.hold(j, '啟動時中斷，請先核對該次工作是否已執行。')
+      }
       else if (j.state === 'lookup') this.later(Math.max(0, Date.parse(j.lookup_at ?? this.iso()) - this.now()), () => void this.lookup(j))
       else if (j.state === 'running') {
         n++
-        if (alive(j.pid, this.cfg.engine)) {
+        if (ownsProcess(j)) {
           this.log('info', `${j.id}: its ${this.cfg.engine} (pid ${j.pid}) is still running after the restart: followed to its end`)
           this.procs.set(j.id, null)
           this.armTimeout(j)
-          const poll = (): void => { if (j.state !== 'running') return; if (alive(j.pid, this.cfg.engine)) this.later(this.cfg.adoptPollMs, poll); else this.exited(j, null, null) }
+          const poll = (): void => { if (j.state !== 'running') return; if (ownsProcess(j)) this.later(this.cfg.adoptPollMs, poll); else this.exited(j, null, null) }
           this.later(this.cfg.adoptPollMs, poll)
           if (this.cfg.progress && j.source === 'person' && j.conversation_id) this.watchProgress(j, j.n)   // WO-235: a restart keeps the notes going
         } else this.exited(j, null, null)
@@ -3564,15 +3596,10 @@ export class CodexRunner {
 }
 
 // ------------------------------------------------------------------ one instance
-function lock(stateDir: string): boolean {
-  const f = join(stateDir, 'runner.pid')
-  try {
-    const pid = Number(readFileSync(f, 'utf8').trim())
-    if (pid && pid !== process.pid) {
-      try { process.kill(pid, 0); const r = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }); if (/codex-runner/.test(r.stdout)) return false } catch {}
-    }
-  } catch {}
-  writeFileSync(f, String(process.pid), { mode: 0o600 })
+export function lock(stateDir: string): boolean {
+  // The OS drops the lock only when the runner exits. runner.pid is diagnostic.
+  if (exclusive(join(stateDir, '.runner.lock')) === null) return false
+  writeFileSync(join(stateDir, 'runner.pid'), String(process.pid), { mode: 0o600 })
   return true
 }
 
