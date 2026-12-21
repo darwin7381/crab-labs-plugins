@@ -557,10 +557,10 @@ test('R13 missing claim records for a merged participant stop the entire launch'
   expect(f.runs()).toHaveLength(0)
 })
 
-test('R13 history trimming retains the claims of a merged continuation',()=>{
+test('R13 history trimming retains the claims of a merged job',()=>{
   const f=fixture(), r=f.open(), j=f.queue(r), child=f.queue(r)
   const old=iso(Date.now()-86400000)
-  Object.assign(j,{continuation:'thread',merged:[child.id]})
+  j.merged=[child.id]
   Object.assign(child,{state:'skipped',merged_into:j.id,received_at:old,updated_at:old})
   for(let i=0;i<205;i++) r.state.jobs.push({id:'past'+i,state:'done',received_at:old,updated_at:old})
   expect(r.save()).toBe(true)

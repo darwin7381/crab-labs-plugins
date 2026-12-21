@@ -154,7 +154,7 @@ test('N09 mixed conversation stays held', async()=>{
   const f=fixture('agy'),r=f.open()
   f.wall(r)
   const step=(i:number,state:string,text:string,kind:string)=>({event:'step_update',step_update:{step_index:i,state,conversation_id:'different',step_type:kind,text_delta:text}})
-  const j=underway(f,r,nd(agyStart,step(0,'DONE','','tool'),step(1,'ACTIVE','partial','agent_response'),agyDone),{continuation:'thread',wall_probe:'probe_retry'})
+  const j=underway(f,r,nd(agyStart,step(0,'DONE','','tool'),step(1,'ACTIVE','partial','agent_response'),agyDone))
   r.exited(j,0,null)
   await Bun.sleep(50)
   expect(j.state).toBe('held')
@@ -291,7 +291,7 @@ test('N17 ACTIVE answer is incomplete',async()=>{
   const f=fixture('agy'),r=f.open()
   f.wall(r)
   const partial={event:'step_update',step_update:{step_type:'agent_response',state:'ACTIVE',conversation_id:'thread',step_index:1,text_delta:'par'}}
-  const j=underway(f,r,nd(agyStart,partial,{event:'result',result:{status:'SUCCESS',response:'partial answer'}}),{wall_probe:'probe_retry'})
+  const j=underway(f,r,nd(agyStart,partial,{event:'result',result:{status:'SUCCESS',response:'partial answer'}}))
   r.exited(j,0,null)
   await Bun.sleep(50)
   expect(j.state).toBe('held')
@@ -394,7 +394,7 @@ test('N25 later tool invalidates completion',async()=>{
   f.wall(r)
   const evs=nd(codexStart,started,{type:'item.completed',item:{type:'agent_message',text:'OK'}},
     {type:'turn.completed'},started,{type:'item.started',item:{type:'command_execution'}})
-  const j=underway(f,r,evs,{wall_probe:'probe_retry',pid:null})
+  const j=underway(f,r,evs,{pid:null})
   writeFileSync(join(j.dir,'last-1.txt'),'OK')
   r.save();await r.stop({offline:false})
   const n=f.open();n.recover()

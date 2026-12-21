@@ -44,15 +44,32 @@ os.environ['USAGE_WALL_DIR']=str(root/'wall')
 g=runpy.run_path('tools/harness/usage_wall.py')
 d=Path(g['DIR'])/'runners'
 d.mkdir(parents=True,exist_ok=True)
-for case,steps in [('Y01',12),('Y02',2),('Y03',10)]:
-    for tick in range(steps):
-        row=dict(agent='b',tmux='runner-b',episode='e2',in_wall=case=='Y01',updated_at=g['iso'](g['now_s']()),
-                 runner_events=[dict(episode='e1',in_wall=True,probe_blind=True)])
-        (d/'runner-b.json').write_text(json.dumps(row))
-        assert not list(g['state_files']())
-        sp.run([sys.executable,'tools/harness/usage_wall.py','--relay-runners'],input=b'{}',check=True)
-    assert not list(d.glob(".*.pushed"))
-    print(case,steps,'ticks, no runner reader, no relay marks')
+start = int(g['now_s']())
+def snapshot(name, delta, **overrides):
+    return dict(dict(agent=name, tmux='runner-'+name, writer='codex-runner', engine='codex',
+                     episode='e1', in_wall=True, updated_at=g['iso'](start+delta)), **overrides)
+def tick(row):
+    (d/(row['tmux']+'.json')).write_text(json.dumps(row))
+    assert not list(g['state_files']())
+    sp.run([sys.executable,'tools/harness/usage_wall.py','--relay-runners'],input=b'{}',check=True)
+    assert not list(d.glob('.*.pushed'))
+
+tick(snapshot('a',0))
+(d/'runner-a.json').unlink()
+for n in range(1,13):
+    tick(snapshot('b',n*60))
+print('Y01 A removed then 12 B heartbeats, no runner reader or marks')
+old=snapshot('z',0)
+alarm=snapshot('z',1,restarted_at=g['iso'](start+1),probe_blind=True)
+clear=snapshot('z',2,in_wall=False)
+latest=snapshot('z',3,episode='e2',in_wall=False)
+for n in range(2):
+    tick(dict(latest,runner_events=[alarm,clear,latest]))
+print('Y02 two E2 clears with E1 history, no scheduler updates')
+tick(dict(old,runner_events=[old]))
+for n in range(1,11):
+    tick(dict(latest,updated_at=g['iso'](start+n*300),runner_events=[old,alarm,clear,latest]))
+print('Y03 ten 300 s heartbeat updates after a stale E1 alarm, no cursor or relay')
 
 # Pre-branch personal switch operated in place. These two links are the
 # topology created by the archived runner's --setup (checked above).
