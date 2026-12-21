@@ -1,12 +1,14 @@
 ## 1.59.64 — 2026-12-22
 
 - Telegram、agent-inbox 和 Discord 的每個 `STATE_DIR` 同時只允許一個新版程序。所有程序都對 `bot.lock.guard` 取得 SQLite 獨占鎖，支援 `flock` 時再鎖住專用的 `bot.lock.flock`。退出或崩潰時核心釋放鎖。請保留這兩個檔案。`bot.lock` 原子更新，保留 PID、啟動時間與新版標記，供舊版及人員查看。
-  - **升降版必須停機交接。** 在 launchd 和 systemd 排除舊啟動器、自動重啟、手動啟動與尚在執行的前置腳本，停止原程序，確認原 PID 已退出，才可啟動另一版。不要依賴 `bot.lock` 消失或前置腳本判定交接完成。
+  - **升降版必須停機交接。** [操作單](docs/bot-lock.md)與 [SETUP](SETUP.md) 列出 launchd、systemd 的退出條件、獨立 bridge 對帳與回滾步驟。停妥啟動器、前置腳本與原程序，確認原 PID 及重生程序已退出，才可啟動一份目標版本。
   - 1.59.63 沒有核心鎖。新版只在無標記的舊記錄有存活 PID 且 `ps` 啟動時間相符時拒絕接手。空檔、毀損記錄、EPERM、`ps` 無結果或時間不同均可接手。跨版重疊啟動仍可能雙主。詳見[切換與離線修復](docs/bot-lock.md)。
-- Telegram、Onsen 和 `onsen-history` 先解析 A，依序嘗試 IPv4。只有沒有可用 A 或全部 IPv4 在送出 HTTP 前連線失敗，才解析 AAAA。解析結果共用最多 5 秒，地址用盡後下一個請求重新解析。
-  - DNS、代理 CONNECT 和 TLS 共用原連線期限。仍有後備地址或另一個位址族可試時，單址 TCP 建連上限一秒，接通即取消，TLS 保留剩餘時間並以原主機名驗證。明文 HTTP 透過轉送代理直接送完整 URL。
+- Telegram、Onsen 和 `onsen-history` 先解析 A，依序嘗試 IPv4。缺少可用 A、IPv4 連線失敗或最後一筆 A 的 TCP 建連超過一秒才查 AAAA。解析結果共用最多 5 秒，地址用盡後下一個請求重新解析。
+  - DNS、代理 CONNECT 和 TLS 共用原連線期限。有其他候選位址時才套用一秒 TCP 上限。查詢 AAAA 時保留原連線，沒有後備位址時繼續使用剩餘預算。TCP 接通後 TLS 以原主機名驗證。明文 HTTP 透過轉送代理直接送完整 URL。
   - 修正冷、暖連線的取消與 Onsen POST、PUT 的外部取消。閒置連線不再保留呼叫者的 signal，閒置 60 秒後移除該來源的連線池。連續失敗重設也計入 `ETIMEOUT`。
-  - POST、PATCH 等非冪等請求預設回傳重新導向，只有明確指定 `redirect: 'follow'` 才跟隨。Telegram bridge 和 roamer 只在 Telegram 明確拒絕 rich 格式時改送純文字。收到 3xx、斷線或收據不明時，bridge 回報失敗，保留已確認的訊息 ID，停止重送。
+  - POST、PATCH 等非冪等請求預設回傳重新導向，只有明確指定 `redirect: 'follow'` 才跟隨。Telegram bridge 和 roamer 只在 Telegram 明確拒絕 rich 格式時改送純文字。roamer 純文字路徑也拒絕 3xx 和缺少有效 `message_id` 的成功回覆。
+- telegram-bridge 在 DNS、TCP 或 TLS 階段確認請求尚未寫出時，保留進度，依原有次數與間隔重試。寫出後收據不明時停止重送，將已確認 ID、不明標記與待送的失敗回報一起落盤。重啟只補送 Onsen 回報。附件收據遺失後仍可原地更正已確認的文字。
+  - 成功與不明投遞各保留最近 3,000 筆。正常停機會等進行中的重試收尾，重試時間維持有限數值。等待註冊及 feed 退避結束時會移除取消監聽器。
 - 修正常駐程式和 telegram-bridge 拒收錯誤或過大的附件時，Bun 1.3、1.4 可能拋出未捕捉的 `ERR_INVALID_STATE`。
 
 ## 1.59.63 — 2026-12-22

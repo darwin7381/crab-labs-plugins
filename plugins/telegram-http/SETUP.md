@@ -411,6 +411,7 @@ cat > "$PLIST" <<EOF
     <key>HOME</key><string>/Users/${USERNAME}</string>
     <key>TELEGRAM_STATE_DIR</key><string>/Users/${USERNAME}/.claude/channels/telegram</string>
     <key>TELEGRAM_HTTP_PORT</key><string>17631</string>
+    <key>BUN_OPTIONS</key><string>--dns-result-order=ipv4first</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -422,39 +423,34 @@ cat > "$PLIST" <<EOF
 EOF
 ```
 
-### 6.2 啟動
+### 6.2 首次啟動或停機交接
+
+每個 bot 各填一份[完整操作單](docs/bot-lock.md)。**1.59.63 無核心鎖，混版重疊可能雙主。** 若原工作還在，先完成停機與退出核對，再載入新設定。任一步失敗就先排查。
+
+- [ ] 確認主機、執行帳號、實際 `STATE_DIR`、埠、入口、工作目錄、快照、Bun 1.5.0 與 `BUN_OPTIONS=--dns-result-order=ipv4first`。先記錄原 PID、啟動時間、子程序及原版本，控制其他啟動器、watchdog、排程與手動程序。獨立 bridge 另外列管。
+- [ ] **launchd 停機**。本例 `domain="gui/$(id -u)"`、`label=com.example.telegram-daemon.channel`。依登入帳號與 plist 的 Label 確認，LaunchDaemon 用 `system`，並排除其他 domain。用 `launchctl print "$domain/$label"` 核對入口、PID 和狀態，用 `launchctl print-disabled "$domain"` 核對停用覆寫。只取必要欄位。若已載入，執行 `launchctl bootout "$domain/$label"`，確認成功且工作已從正確 domain 卸載。
+- [ ] **systemd 停機**。以下為 user unit，系統 unit 省略 `--user`。先核對 unit、ExecStart、ExecStartPre、ControlGroup、Restart、NRestarts、KillMode 和觸發來源。控制 socket、timer、path、相依 unit 等，執行同步 `systemctl --user stop "$unit"`。查到 inactive/dead、`MainPID=0`、`ControlPID=0`、`systemctl --user list-jobs` 無相關工作，且原 cgroup 無殘留程序。txmonster 保留原 ExecStartPre，禁止平行執行清理腳本。
+- [ ] **兩種管理器都要確認退出**。用 `ps -p "$pid" -o pid=,lstart=,stat=` 對照停機前紀錄，確認原 PID、重生 PID、子程序、前置及啟動程序均已退出，殭屍程序已回收。查明目錄持有者和監聽者。ps 異常、固定等待時間、鎖檔或健康端點消失都不能證明退出。獨立 bridge 須先完成 §13 對帳。
+- [ ] **launchd 啟動**。確認 `plutil -lint "$PLIST"` 通過，核對 KeepAlive、實際程式和目錄，只在必要時恢復目標的 enable。執行一次 `launchctl bootstrap "$domain" "$PLIST"`。KeepAlive 可立即啟動，勿再手動啟動。
+- [ ] **systemd 啟動**。修改 unit 或 drop-in 後先 `systemctl --user daemon-reload` 並重查有效設定。僅在觸及啟動頻率上限且排除原因後才對目標 reset-failed。解除暫時限制，執行一次 `systemctl --user start "$unit"`。只恢復目標需要的觸發來源。
+
+### 6.3 驗收
+
+- [ ] launchd 再查 print，或使用下方 systemd 查詢確認 active/running、MainPID 穩定、ControlPID 歸零、NRestarts 未增加。跨過設定的節流或重啟週期再次核對，確認只有一份。
+- [ ] 比對實際 Bun PID、管理器或 wrapper、啟動日誌、`bot.lock`、監聽埠及健康欄位。版本檢查初期可為 null，等候結果。no-git 快照、inbox 缺少的目錄及 Discord 缺少的版本欄位要另核原始快照與實際目錄。失敗時按 §13 停妥再回滾。
 
 ```bash
-launchctl bootstrap gui/$(id -u) "$PLIST"
-# 之後修改要 reload 用：
-# launchctl bootout gui/$(id -u) "$PLIST" && launchctl bootstrap gui/$(id -u) "$PLIST"
-```
+# systemd user unit
+systemctl --user show "$unit" -p MainPID -p ControlPID -p ActiveState -p SubState \
+  -p Restart -p NRestarts -p ControlGroup -p TriggeredBy -p KillMode -p Result
 
-### 6.3 驗證
-
-```bash
-# daemon process 在
-launchctl list | grep telegram-daemon
-
-# 監聽 port
-lsof -i :17631 | grep LISTEN
-
-# 健康端點
-curl -s http://127.0.0.1:<port>/healthz | python3 -m json.tool
-```
-
-期待 `/healthz` 回：
-
-```json
-{
-  "ok": true,
-  "plugin": "telegram-http",
-  "bot_username": "your_bot_username",
-  "uptime_s": 12,
-  "active_sessions": 0,
-  "polling": true,
-  "pid": 12345
-}
+# 兩種管理器皆適用，埠換成目標實例的值
+lsof -nP -iTCP:17631 -sTCP:LISTEN
+curl -fsS http://127.0.0.1:17631/healthz | python3 -c '
+import json, sys
+h = json.load(sys.stdin)
+print({k: h.get(k) for k in ("ok", "pid", "version", "commit", "state_dir", "polling")})
+print("connector", h.get("connector", {}).get("on"))'
 ```
 
 ### 6.4 Discord daemon
@@ -737,17 +733,13 @@ claude 看到這些 tool 被 deny 就會 fallback 成 text question（直接在�
 
 ## 13. 升級既有部署到最新版（Rich Messages + 系統警告轉發）
 
-> 程式碼 `git pull` 就到位。**Rich Messages 從 1.10.0 起預設開，不用任何設定** — pull 完重啟 daemon 就有。系統警告轉發是另一個獨立功能、要 env 才開（見下）。
+**1. 逐一交接與回滾**
 
-**1. 拉最新 plugin 程式碼 + 重啟 daemon**
-```bash
-git -C ~/.claude/plugins/marketplaces/crab-labs-plugins pull --ff-only
-grep '"version"' ~/.claude/plugins/marketplaces/crab-labs-plugins/plugins/telegram-http/package.json   # ≥ 1.10.0
-# 重啟每個 daemon 載入新碼（kickstart 不重讀 env、bootout+bootstrap 才會）：
-launchctl bootout gui/$(id -u)/com.example.telegram-daemon.<name> 2>/dev/null; sleep 2
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.telegram-daemon.<name>.plist
-# daemon 換 pid 後該 daemon 的 claude TUI 要重啟一次（MCP 不會自動重連）— 用 --continue/--resume 拉回原 session
-```
+- [ ] 準備指定版本的快照及原版本備份，確認實際入口讀取的目錄。先按 [§6.2](#62-首次啟動或停機交接) 停機並核對退出，再切換工作目錄的程式碼。首次安裝也要排除其他啟動來源。
+- [ ] 切換獨立 bridge 時，另等 feed、poller 與重試收尾，確認 PID 已退出。離線備份 `state.json`。在啟動前核對 `retries`（含舊版 `due=null`）、已確認分段和附件 ID、`uncertain`、`reports`。保留明確拒收的合法重試，無法證明未送達的先隔離對帳。禁止兩份 bridge 共用同一狀態。
+- [ ] 由目標管理器啟動一次，通過 §6.3 驗收。bridge 另查註冊、feed、端點與日誌。daemon 換 PID 後重啟該 daemon 的 Claude TUI，以 `--continue` 或 `--resume` 接回原 session。
+- [ ] **回滾**先停妥本次嘗試和自動重啟，反向重做 §6.2 的停機、退出與上述對帳。保留 `bot.lock.guard`、`bot.lock.flock`、SQLite 附檔、bridge 狀態與 txmonster 原 ExecStartPre。63 不理解不明投遞的編輯限制。依[完整操作單](docs/bot-lock.md)只啟動一份 `1.59.63`，重做 §6.3，核對提交 `9f855cfe`。
+
 這樣 **Rich Messages 就好了**：reply/edit 直接吃正常 GFM markdown（表格/粗體/code/連結），免 MarkdownV2 跳脫、零設定。要關才設 `TELEGRAM_RICH_MESSAGES=0`。
 
 **2.（選用）系統警告轉發** — 把 401/API error/refusal 等非 AI 警告 DM 給 allowFrom。這個會「主動發訊息」，所以維持 opt-in：
@@ -760,7 +752,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.telegram-dae
 只開轉發器（不碰啟動指令）也能用 — 走 daemon-side jsonl 偵測，只是慢約 15 秒。
 
 ### 驗證 Rich Messages
-發一則含 `| 表格 |` 的 markdown，看 Telegram 有沒有渲染成原生表格即可。rich 發送失敗會自動 fallback 純文字（log 有 `sendRichMessage failed`），訊息不會丟。
+發一則含 `| 表格 |` 的 markdown，看 Telegram 有沒有渲染成原生表格即可。只有 Telegram 明確拒絕 rich 格式時才改送純文字。收據不明時先核對投遞結果。
 
 ---
 
@@ -768,7 +760,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.telegram-dae
 
 設定完之後：
 
-- [ ] daemon plist 全部 bootstrap（`launchctl list | grep telegram-daemon`）
+- [ ] 每個 daemon 已通過 §6.3 的 PID、版本、角色與穩定性驗收
 - [ ] managed-settings.json 有四個 plugin
 - [ ] 每個 daemon 的 access.json 含 ackReaction 跟 approved 名單
 - [ ] supervisor manifest 用 2.1.140 顯式路徑

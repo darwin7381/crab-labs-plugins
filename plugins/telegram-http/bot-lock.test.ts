@@ -230,3 +230,14 @@ test('a running agent-inbox keeps its STATE_DIR against another daemon even with
   }
   expect(existsSync(path)).toBe(false)
 }, 30000)
+
+test('mixed-version operator checklists gate startup and rollback on process and manager checks', () => {
+  for (const file of ['SETUP.md', 'docs/bot-lock.md']) {
+    const doc = readFileSync(join(import.meta.dir, file), 'utf8')
+    expect(/launchctl bootout[^\n]*(?:&&|;|\|\||2>)|\bsleep +\d+/.test(doc)).toBe(false)
+    for (const check of ['launchctl bootout', 'launchctl print', 'launchctl bootstrap', 'ps -p "$pid"',
+      'systemctl --user stop', 'MainPID=0', 'ControlPID=0', 'list-jobs', 'NRestarts', '回滾', '9f855cfe']) {
+      expect(doc.includes(check), `${file} should include ${check}`).toBe(true)
+    }
+  }
+})
