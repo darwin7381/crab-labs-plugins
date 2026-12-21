@@ -1,6 +1,4 @@
-// One scratch turn per machine, engine, model and login. The result is
-// evidence for an offer, never a second store of the member's wall state.
-import { Database } from 'bun:sqlite'
+// One isolated, ephemeral probe per runner. No completed probe is cached.
 import { execFile } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -8,29 +6,33 @@ import { promisify } from 'node:util'
 import { turnEvidence } from './turn.ts'
 import { agyArgv, agyEvents } from './agy.ts'
 import type { Cfg } from './codex-runner.ts'
-import { fingerprint, loginIdentity, modelIdentity, startupWall, usageWall } from './runner-wall.ts'
+import { effectiveModel, loginIdentity, loginVersion, startupWall, usageWall } from './runner-wall.ts'
 
 const run = promisify(execFile)
 const TIMEOUT = 120_000
 const PROMPT = 'Reply with the single word OK.'
-type Outcome = 'ok' | 'walled' | 'unknown'
-type Slot = { started: number; finished: number | null; result: Outcome | null }
+type Outcome = 'ok' | 'walled' | 'unknown' | 'invalid_login'
+const pending = new Map<string, Promise<Outcome>>()
 
 export function probeResult(engine: Cfg['engine'], lines: string, cleanExit: boolean, stderr = ''): Outcome {
   const ev = engine === 'agy' ? agyEvents(lines) : turnEvidence('codex', lines)
+  if (ev.invalidLogin) return 'invalid_login'
   if (ev.ambiguous) return 'unknown'
   if (usageWall(ev.error, 0) || (!cleanExit && !ev.session && !ev.started && !ev.completed && startupWall(stderr, 0))) return 'walled'
-  return cleanExit && ev.completed && /^ok[.!]?$/i.test(ev.answer) ? 'ok' : 'unknown'
+  return cleanExit && ev.effects !== 'used' && ev.completed && /^ok[.!]?$/i.test(ev.answer) ? 'ok' : 'unknown'
 }
 
-async function scratch(cfg: Cfg, env: NodeJS.ProcessEnv): Promise<Outcome> {
+async function scratch(cfg: Cfg, env: NodeJS.ProcessEnv, spec: ReturnType<typeof effectiveModel>): Promise<Outcome> {
   const cwd = mkdtempSync(join(cfg.wallDir, '.probe-'))
   const agy = cfg.engine === 'agy'
-  const args = agy ? agyArgv(cwd, null, cfg.model, null, PROMPT, [])
+  const args = agy ? agyArgv(cwd, null, spec.model, spec.effort, PROMPT, [])
     : ['exec', '--ephemeral', '--json', '--skip-git-repo-check', '-s', 'read-only',
-        ...(cfg.model ? ['--model', cfg.model] : []), '--', PROMPT]
+        ...(spec.model ? ['--model', spec.model] : []),
+        ...(spec.provider ? ['-c','model_provider='+JSON.stringify(spec.provider)] : []),
+        ...(spec.effort ? ['-c','model_reasoning_effort='+JSON.stringify(spec.effort)] : []), '--', PROMPT]
   try {
-    const { stdout } = await run(agy ? cfg.agyBin : cfg.codexBin, args,
+    const { stdout } = await run('python3', ['-I','-B',join(import.meta.dir,'runner-gate.py'),'--probe',
+      join(cfg.codexHome ?? cfg.stateDir,'.jobs.lock'), agy ? cfg.agyBin : cfg.codexBin, ...args],
       { cwd, env, timeout: TIMEOUT, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 })
     return probeResult(cfg.engine, stdout, true)
   } catch (e: any) {
@@ -40,36 +42,19 @@ async function scratch(cfg: Cfg, env: NodeJS.ProcessEnv): Promise<Outcome> {
   }
 }
 
-export async function groupProbe(cfg: Cfg, env: NodeJS.ProcessEnv, login: string | null, since: number): Promise<Outcome> {
-  const model = modelIdentity(cfg)
-  const valid = () => loginIdentity(cfg) === login && modelIdentity(cfg) === model
-  const key = fingerprint(JSON.stringify([cfg.engine, model, login ?? cfg.runnerHome]))
-  mkdirSync(cfg.wallDir, { recursive: true, mode: 0o700 })
-  const db = new Database(join(cfg.wallDir, '.runner-probes.sqlite'), { create: true })
-  try {
-    db.exec('PRAGMA busy_timeout=1000')
-    db.exec('CREATE TABLE IF NOT EXISTS probes (id TEXT PRIMARY KEY, started INTEGER, finished INTEGER, result TEXT)')
-    const claim = db.transaction((now: number) => {
-      const old = db.query('SELECT started,finished,result FROM probes WHERE id=?').get(key) as Slot | null
-      if (old && now >= old.started) {
-        if (!old.finished && now - old.started < TIMEOUT + 5000) return 'busy'
-        // A slow probe must still serve its waiters. Refusals newer than
-        // its launch invalidate it, even if it has only just finished.
-        if (old.result && old.finished && old.started >= since && now - old.finished < cfg.wallProbeMs) return old.result
-      }
-      db.run('DELETE FROM probes WHERE started < ?', [now - 86400_000])
-      db.run('INSERT OR REPLACE INTO probes(id,started) VALUES (?,?)', [key, now])
-      return 'mine'
-    })
-    for (;;) {
-      const start = Date.now()
-      const answer = claim.immediate(start)
-      if (answer === 'busy') { await Bun.sleep(50); continue }
-      if (answer !== 'mine') return valid() ? answer : 'unknown'
-      const got = await scratch(cfg, env)
-      const result = valid() ? got : 'unknown'
-      db.run('UPDATE probes SET result=?,finished=? WHERE id=? AND started=?', [result, Date.now(), key, start])
-      return result
-    }
-  } finally { db.close() }
+export async function groupProbe(cfg: Cfg, env: NodeJS.ProcessEnv, login: string | null, _since: number,
+    cwd = cfg.root, dev = false): Promise<Outcome> {
+  const spec = effectiveModel(cfg,cwd,dev)
+  if (!spec.valid || login !== loginIdentity(cfg)) return 'unknown'
+  mkdirSync(cfg.wallDir, { recursive:true, mode:0o700 })
+  const version = loginVersion(cfg)
+  const key = JSON.stringify([cfg.stateDir, cfg.codexHome, login, version, spec.revision])
+  // Coalesce only concurrent calls on this runner. A new message, reset
+  // or refusal must always be able to request new evidence.
+  const active = pending.get(key)
+  if (active) return active
+  const run = scratch(cfg,env,spec).then(got =>
+    loginIdentity(cfg) === login && effectiveModel(cfg,cwd,dev).revision === spec.revision ? got : 'unknown')
+  pending.set(key,run)
+  try { return await run } finally { pending.delete(key) }
 }

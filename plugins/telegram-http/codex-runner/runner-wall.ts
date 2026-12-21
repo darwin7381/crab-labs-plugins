@@ -6,7 +6,7 @@ import { promisify } from 'node:util'
 import { account, privateFile } from './profile.ts'
 import { exclusive } from './locks.ts'
 import { closeSync, readFileSync, lstatSync, realpathSync, existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { wallKey } from '../usage-wall.ts'
 import type { Cfg, State } from './codex-runner.ts'
 
@@ -16,6 +16,7 @@ export type Episode = {
   id: string; since: string; walls: number; reopened: number
   cleared_at?: string; cleared_by?: 'ok_turn' | 'probe_retry'; confirmed_at?: string
   restarted_at?: string; blind_at?: string; restart_job?: string
+  model_key?: string; config_key?: string; refused_job?: string; expedite?: boolean
   checked_at?: string; pending?: boolean; told?: boolean
   previous?: string; retired?: boolean; notified_clear?: boolean; reset?: number
   deferred_clear?: NonNullable<State['wall_notices']>[number]
@@ -120,12 +121,47 @@ function version(path: string): string | null {
 
 export const fingerprint = (data: string) => createHash('sha256').update(data).digest('hex').slice(0, 16)
 
-// An implicit model, provider profiles and project defaults cannot safely
-// be inferred from a missing -m. Scope results to the home and config version.
-export function modelIdentity(cfg: Cfg): string {
-  const root = cfg.engine === 'codex' ? cfg.codexHome ?? cfg.inheritedHome : join(cfg.runnerHome, '.gemini')
-  const config = cfg.engine === 'codex' ? 'config.toml' : 'settings.json'
-  return fingerprint(JSON.stringify([cfg.engine, cfg.model, root, version(join(root, config)), cfg.engine === 'codex' ? cfg.codexBin : cfg.agyBin]))
+// The cooldown is about the provider/model, independent of filesystem
+// timestamps and directories. Configuration content also fences in-flight OKs.
+export function effectiveModel(cfg: Cfg, cwd = cfg.root, dev = false) {
+  let settings: any = {}, valid = true
+  const inputs: string[] = []
+  const codex = cfg.engine === 'codex'
+  const paths = [codex ? join(cfg.codexHome ?? cfg.inheritedHome,'config.toml')
+    : join(cfg.runnerHome,'.gemini','settings.json')]
+  const levels: string[] = []
+  for (let dir = cwd; dir === cfg.root || dir.startsWith(cfg.root + '/'); dir = dirname(dir)) {
+    levels.unshift(dir)
+    if (dirname(dir) === dir) break
+  }
+  for (const dir of levels) paths.push(codex ? join(dir,'.codex','config.toml') : join(dir,'.gemini','settings.json'))
+  for (const path of paths) {
+    if (!existsSync(path)) continue
+    try {
+      const content = readFileSync(path,'utf8')
+      inputs.push(content)
+      const layer: any = codex ? Bun.TOML.parse(content) : JSON.parse(content)
+      // Never carry project-defined provider secrets or custom routes into
+      // another directory. An unresolved override cannot authorize release.
+      if (path !== paths[0] && (layer.model_providers || layer.profiles || layer.profile)) valid = false
+      settings = {...settings, ...layer}
+    } catch { valid = false }
+  }
+  if (settings.profile) {
+    if (!settings.profiles?.[settings.profile]) valid = false
+    else settings = {...settings,...settings.profiles[settings.profile]}
+  }
+  const model = cfg.model ?? (codex ? settings.model : settings.model?.name ?? settings.model) ?? null
+  const provider = settings.model_provider ?? null
+  const effort = (dev ? cfg.devEffort : null) ?? cfg.effort ?? settings.model_reasoning_effort ?? null
+  if ([model,provider,effort].some(x => x != null && (typeof x !== 'string' || !/^[a-zA-Z0-9_.:/-]+$/.test(x)))) valid = false
+  const id = fingerprint(JSON.stringify([cfg.engine,provider,model]))
+  const revision = fingerprint(JSON.stringify([id,effort,inputs,codex ? cfg.codexBin : cfg.agyBin]))
+  return { id, revision, valid, model, provider, effort }
+}
+
+export function modelIdentity(cfg: Cfg, cwd?: string): string {
+  return effectiveModel(cfg,cwd).id
 }
 
 function publicRow(cfg: Cfg, s: State, ep: Episode, at: string) {

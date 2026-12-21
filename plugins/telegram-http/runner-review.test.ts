@@ -89,7 +89,7 @@ test('R5 zero-exit Codex error with no turn.completed holds the Call and leaves 
   const j=f.queue(r,'truncate')
   j.wall_probe='probe_retry'
   r.pump()
-  await until(()=>!r.busy().length)
+  await until(()=>j.state==='held' && !r.busy().length)
   expect(j.state).toBe('held')
   expect(r.state.items[j.item_id].end).toBeUndefined()
   expect(r.walled()).toBe(true)
@@ -205,7 +205,7 @@ test('R11 a blind runner does not retry the same held job on timer alone',async(
   expect(r.walled()).toBe(true)
   expect(r.state.episode.blind_at).toBeTruthy()
   expect(f.runs().length).toBe(0)
-  expect(lines(join(f.home,'probes'))).toHaveLength(0)
+  expect(lines(join(f.home,'probes'))).toHaveLength(3)
 })
 
 test('R12 crash window after spawn: only starting on disk, recovery cannot rerun the Call',async()=>{
@@ -268,7 +268,7 @@ test('R14 earlier refusal with delayed exit on unchanged login cannot create ano
   const fresh=f.queue(r,'success','new')
   fresh.wall_probe='probe_retry'
   r.pump()
-  await until(()=>!r.walled() && slow.state==='running')
+  await until(()=>!r.walled() && slow.state==='running' && !!r.state.episode.confirmed_at)
   expect(r.state.episode.confirmed_at).toBeTruthy()
   await until(()=>slow.state!=='running' && !r.busy().length)
   expect(r.walled()).toBe(false)
@@ -365,7 +365,7 @@ test('R19 ambiguous zero-exit Codex stream with a late 429 and no final answer c
   const j=f.queue(r,'conflict')
   j.wall_probe='probe_retry'
   r.pump()
-  await until(()=>!r.busy().length)
+  await until(()=>j.state==='held' && !r.busy().length)
   const raw=readFileSync(join(j.dir,'.codex-runner','run-1.jsonl'),'utf8')
   expect(probeResult('codex',raw,true)).toBe('unknown')
   expect(r.walled()).toBe(true)
@@ -425,6 +425,8 @@ test('R1 migration inspects queued v1 attempts before sending anything', async (
   mkdirSync(join(dir,'.codex-runner'),{recursive:true})
   Object.assign(j,{n:1,dir,started_at:iso()})
   old.state.sessions[j.key]={dir,runs:1,session_id:'thread'}
+  mkdirSync(join(f.cfg.codexHome,'sessions'),{recursive:true})
+  writeFileSync(join(f.cfg.codexHome,'sessions','rollout-thread.jsonl'),nd({type:'session_meta',payload:{id:'thread',cwd:dir}}))
   writeFileSync(join(dir,'.codex-runner','run-1.jsonl'),nd(
     {type:'thread.started',thread_id:'thread'},{type:'turn.started'},
     {type:'item.started',item:{type:'command_execution'}},{type:'turn.failed',error:{status:429}}))
@@ -451,7 +453,7 @@ test('R1 agy with possible tool use and no conversation requires a human check',
   expect(j.state).toBe('held')
   expect(f.effects()).toHaveLength(1)
   expect(f.calls.some(x=>x[1]==='/send')).toBe(false)
-  expect(f.notice.some(x=>x.to==='peer' && x.body.includes('核對'))).toBe(true)
+  expect(f.notice.some(x=>x.to==='review-owner' && x.body.includes('核對'))).toBe(true)
 })
 
 test('R12 recovery with a granted attempt but no terminal stream holds the job for inspection',async()=>{
