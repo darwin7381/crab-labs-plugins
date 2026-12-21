@@ -547,6 +547,7 @@ export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, S
   wall_last_at?: string | null; wall_auth?: string | null
   generation?: number; verified_at?: number; verified_model?: string; verified_account?: string | null
   observed_login?: string | null
+  repaired_login?: string
   login_check?: { id: string; since: string; job?: string; failed?: boolean; repaired?: boolean; next?: number }
   published_episode?: string
   episode?: Episode
@@ -2423,6 +2424,12 @@ export class CodexRunner {
     const check = s.login_check ??= { id:crypto.randomUUID(), since:this.iso(), job }
     if (check.failed) return
     check.failed = true
+    if (s.repaired_login && s.observed_login === s.repaired_login) {
+      check.repaired = true
+      check.next = this.now() + this.cfg.wallProbeMs
+      this.changed()
+      return
+    }
     delete check.next
     const owner = this.cfg.owner ?? this.cfg.rowSetting?.('ONSEN_OWNER')?.trim()
     const body = this.cfg.agent + ' 的 ' + this.name + ' 登入失效。已暫停工作。' +
@@ -2461,6 +2468,7 @@ export class CodexRunner {
         this.tellWall('登入已變更，先確認新帳號。')
       }
       s.observed_login = auth
+      delete s.repaired_login
       s.login_check = this.walled() ? undefined : {id:crypto.randomUUID(), since:this.iso()}
       if (!this.save()) return false
     }
@@ -2469,10 +2477,12 @@ export class CodexRunner {
     if (active || (check.next && check.next > this.now())) return false
     if (check.failed && !check.repaired && c.engine === 'codex') {
       check.repaired = true
+      s.repaired_login = auth ?? undefined
       if (!this.save()) return false
       const result = this.profileCommand('restore-runner')
       if (result === 'busy') {
         check.repaired = false
+        delete s.repaired_login
         this.save()
         return false
       }
@@ -3292,6 +3302,9 @@ export class CodexRunner {
       return
     }
     this.tmuxCleanup(j)                                             // after the one #dev continuation above: the job is over now
+    const loginFailed = ev.invalidLogin || (!ev.started && !ev.completed && code !== 0 && invalidLoginMessage(startup))
+    const repeated = loginFailed && j.run_auth && this.state.repaired_login === j.run_auth
+    if (loginFailed && j.run_auth === loginIdentity(this.cfg)) this.invalidLogin(j.id)
     if ((j.continuation && (ev.session !== j.continuation || !ev.completed || !last || !!signal || !!j.timed_out
           || !!j.why || (code !== null && code !== 0))) || (j.resumed && ev.session && ev.session !== j.resumed)
         || (ev.effects === 'used' && !ev.terminal && !j.timed_out)) {
@@ -3300,8 +3313,13 @@ export class CodexRunner {
       this.pump()
       return
     }
-    if (ev.invalidLogin || (!ev.started && !ev.completed && code !== 0 && invalidLoginMessage(startup))) {
-      if (j.run_auth === loginIdentity(this.cfg)) this.invalidLogin(j.id)
+    if (loginFailed) {
+      if (repeated) {
+        this.hold(j,'取回原帳號並試探後工作仍被拒絕，請核對帳號庫與工作進度。')
+        this.changed(j)
+        this.pump()
+        return
+      }
       j.interrupted = true
       if (ev.effects !== 'none') this.bindContinuation(j,ev.session)
       if (ev.ambiguous || (ev.effects !== 'none' && !this.canContinue(j))) {
@@ -3338,6 +3356,7 @@ export class CodexRunner {
     // Only a completed turn on the login and model we still use can release other jobs.
     const fresh = j.run_auth === loginIdentity(this.cfg) && j.run_model === modelIdentity(this.cfg,j.dir)
     if (ok && fresh && j.generation === (this.state.generation ?? 0)) {
+      delete this.state.repaired_login
       this.state.verified_at = this.now() / 1000
       this.state.verified_model = j.run_model ?? undefined
       this.state.verified_account = j.run_auth
