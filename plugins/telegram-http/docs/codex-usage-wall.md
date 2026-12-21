@@ -1,33 +1,38 @@
 # Codex 與 agy 的用量上限交付路徑
 
+## 部署前的四項檢查
+
+1. 先關自動換帳，暫停網站整機切換和 runner 收件，備份程式、服務設定、工作日誌和歷史。對照每個 Call 的 claim、工作編號、合併關係、啟動時間、工具事件和 CLI 鎖。即使儀表顯示 idle，`queued` 的母件和子件也可能已執行。證據不足時保留 `held`，請主人逐件核對，禁止重送原文。
+2. 分開記錄登入來源 `CODEX_RUNNER_AUTH_FROM` 和對話來源 `CODEX_RUNNER_SESSIONS_FROM`。前者是帳號庫目錄，後者是舊 Codex home，下面才有 `sessions/`。用日誌裡每個 session ID 對照唯一的 rollout 和 `session_meta.id`，遷移後再核一次。agy 要核對本機對話檔目錄。
+3. 在升級與降版兩份服務設定都明寫相同的絕對路徑 `CODEX_RUNNER_CODEX_HOME`，每支一個私有目錄。移除 `inherit`，新版拒絕這個值，舊版會回到個人登入。核對來源與目標登入、鎖均為服務使用者所有的 0600 一般檔、連結數 1，裝置與 inode 組合互不相同。禁止輸出登入內容。
+4. 先確認回退條件。逐件查明待轉送、`held`、待接續、待交付、失效登入及未確認的通知。查 CLI 自己的工作鎖和每次嘗試的鎖，即使監督程序消失也要等 CLI 結束。核對 BTCC 逐列接受解除，並在接收端確認 inactive。僅有 HTTP 200 或等滿 600 秒都不足以放行。
+
 ## 部署順序
 
-1. 備份程式與設定。停用舊版整機自動換帳（`CODEX_RUNNER_SWAP_TOOL` 設空字串），暫停接新工作，排空舊 runner 並停止服務。保留各成員的狀態日誌、工作目錄、對話與登入。無法確認已完成的工作須先核對。
-2. **先更新 JCS keeper**。確認 Claude 心跳與原有 hook 正常。舊版 runner 的公開檔在 `$USAGE_WALL_DIR` 頂層。逐一核對 writer、agent、engine、tmux 與日誌中的 episode 後，把確認屬於舊 runner 的檔案隔離至掃描範圍外保存。只看檔名無法證明所有權。保留 Claude 檔、鎖、游標及 OFF。BTCC 舊鍵若仍有效，等它過期並核對排程狀態，接收端新鮮度為 600 秒。
-3. **更新 codex-accounts**。runner 主機與輪詢器主機都先裝 `codex_quota.py`，再放同目錄的 `codex-swap.py`。輪詢器主機接著更新 `quota-poller.py`，依該庫 DEPLOY.md 重啟。舊 `auto` 已停用。額度站手動選單仍只改所選機器的個人登入。
-4. **更新整份 telegram-http**，含共用讀取器、`turn.ts`、`locks.ts`、`runner-gate.py` 和其餘 runner 檔案。確認 Bun 能載入 flock，服務的 PATH 有 Python 3 與對應 CLI。各成員的 root、state dir、Codex home 各自獨立。同一主機的 runner 與 keeper 必須使用相同 `USAGE_WALL_DIR`。
-5. 在每支停止中的 Codex runner 環境指定初始來源 `CODEX_RUNNER_AUTH_FROM="$HOME/.codex-accounts/<email>"`，在 `codex-runner/` 執行 `bun codex-runner.ts --setup`，不要加 `--force`。舊連結會轉成實體檔，既有獨立登入會保留。以檔案中繼資料確認私有的 `auth.json` 與 `auth.lock` 均為 0600、單一連結，沒有共用 inode。避免顯示檔案內容。agy 使用自己的登入與 `--conversation`，略過 Codex 設定。
-6. 確認 `ONSEN_OWNER` 或 `CODEX_RUNNER_REPORT_CONVERSATION` 及既有 `CODEX_RUNNER_WALL_FORWARD`。重載共用讀取器的 daemon，逐支重啟。先驗證 claim、舊工作與快照，再移除空字串覆寫並逐支重啟以開啟自動換帳。用既有狀態、釘選、心跳及額度卡驗收。不要用切換、轉送或真實交易當探針。
+1. 舊版把 `CODEX_RUNNER_SWAP_TOOL` 設空，停止收件，排空後停舊 runner。保留上述盤點及備份。不要刪除日誌或共用目錄。
+2. 先更新 JCS 的 `usage_wall.py` 和排程。Claude 照舊每 60 秒執行 `--keep`。確認 hook、心跳和試探時間正常。另用 `--relay-runners` 每 60 秒補送 runner 的 BTCC 列。核對 launchd 或 systemd 使用者排程各有一份。對照 writer、agent、engine、tmux 和日誌 episode，只把確認屬於舊 runner 的頂層快照移到掃描範圍外保存。保留 Claude、OFF 和 relay 游標。
+3. 各執行主機、網站與輪詢器先裝同層的 `codex_quota.py`，再裝 `codex-swap.py`。依 codex-accounts 的 `DEPLOY.md` 更新輪詢器、網站和前端。額度站帳號分配頁顯示每支已登記 runner 最近回報的帳號及待切換目標。
+4. 整份更新 telegram-http，含共用讀取器、Python gate 與所有 runner 模組。確認 Bun 可使用 flock。同步重載 daemon。一般讀取器以 agent 找到 `runners/`，若同名且 daemon 帶明確 tmux，為 runner 指定 `USAGE_WALL_WRITER=codex-runner`。Claude 保留原設定。
+5. 逐支在停止的服務環境帶入上述三個路徑，在 `codex-runner/` 執行 `bun codex-runner.ts --setup`。不加 `--force`。檢查既有實體副本和 rollout，來源忙碌或權限不合即停止遷移。agy 略過 Codex setup。
+6. 核對 `ONSEN_OWNER`、備援通知對話及已有的轉送設定。先啟用一支，確認 claim、釘選、獨立 OK、接續及 BTCC 回執，並驗證忙碌中整機切換只顯示待辦，空檔才更新副本。再逐支啟用，最後解除自動換帳的空字串覆寫。
 
-## 回退
+## 降版警告
 
-先關自動換帳，排空並停新版 runner。保存每支 runner 的實體登入、工作與日誌。釐清 `held`、`starting`、`forwarding`、待送通知及接續工作後，再評估相容版本。直接讓舊 runner 讀取這些工作可能重送原指令。不要重建整機登入連結。
+**禁止直接將未決日誌交給 93c31606。** N26 實測舊版會把 `held`、`forwarding` 當成已結束，還會對待接續工作重新組出原指令。先停收、關自動換帳及網站整機切換，留新版處理待辦。停止 runner 後用相同環境逐支執行 `bun codex-runner.ts --check-downgrade`。退出碼 2 表示有阻礙或無法驗證。保留能讀日誌的版本與私有 home，核對或完成待辦後再檢查。此指令只查本機，還需人工驗證 BTCC 的解除列。
 
-保留可辨認 writer 的 keeper，直到過期或停用的 active 已補送解除，並核對頂層再無舊 runner 文件。新版 `runners/` 在舊版 `*.json` 掃描範圍外。若仍有頂層舊檔，依部署第 2 步核對隔離後，才能回退 keeper。禁止清空共用目錄。回退網站工具時維持自動換帳停用。
+保留新版獨立 relay 到 active 都已解除且回執完整。確認頂層沒有舊 runner 快照，再停 relay 排程，最後才回退 keeper 與網站。保留 `runners/` 的記錄，舊 keeper 不掃子目錄。
 
-## 工作、登入與通知
+## 執行與復原
 
-- `<state dir>/state.json` 保存工作、attempt、episode、轉送和待發通知。執行過工具或證據不足時，Codex 用原 session 的 `resume`，agy 用原 conversation，僅送一則檢查進度與接續工作的短訊。僅明確未執行工具時可重送原指令。缺少對話或結果矛盾時保留 `held`，依轉送或主人設定通知核對。核對 Call、對話及業務憑據後決定後續工作。交易冪等由交易台負責。
-- runner 持有程序鎖，每次啟動先記錄 attempt，驗證監督程序身分、connector、每個參與工作的 claim 與 Call，再落盤放行。既有程序僅接管觀察。無法確認程序歸屬時不傳訊號。磁碟寫入失敗時停止，修復後由原日誌重啟。
-- 轉送前保存收件者、內容與固定鍵。若回執未知，只能以原鍵向原收件者重查或重送。禁止本機執行或另選收件者。已綁定接續的工作不轉送原文。若無法確認權限，繼續保留原紀錄。
-- 自動換帳等這支 runner 空閒，鎖住工作與兩端登入並重驗版本，從本機帳號庫複製到專用 home。同目錄暫存後原子替換。身分只用 email，版本只用檔案中繼資料。帳號及模型的拒絕獨立記錄，最多連換兩次。缺乏可信重置時間的拒絕不會因等滿一分鐘而消失。
-- 一般錯誤、矛盾事件和逾期結果都不能解除上限。登入、模型、設定、episode 和代次均需符合。預設每 60 秒由隔離的暫存對話試探。空佇列探測成功只暫時解除，之後再撞牆仍屬同一 episode。重開一次後再失準會設 `probe_blind`，不再依計時器重跑工作。
-- 每個 episode 進入一次，實際成功確認解除後再通知一次。舊日誌優先沿用既有通知，缺資料時依舊狀態建立固定鍵補送。每次重送沿用收件人及鍵。未設定通知對象時保留本機狀態。
-- runner 維護 `~/.claude/usage-wall/runners/runner-<agent>.json`，寫入與刪除均會核對所有權。心跳有效 180 秒，確認解除七天後只清一次。keeper 在 Claude 全機鎖外以獨立鎖及游標補送，總預算 25 秒。BTCC 用 `runner:<engine>:<agent>` 隔離同名 tmux。發送前記錄可能已生效的 active，OFF、檔案消失或過期均補送解除並保留重開及 blind 歷史。
+- 上限期間只允許專用 scratch 裡的極小呼叫。Codex 使用 `exec --ephemeral` 及唯讀沙箱，agy 使用獨立 print。提示都是 `Reply with the single word OK.`。每支以自己的登入、該工作實際模型、供應商與推理設定試探。登入或設定變更、重置時間、新訊息或 Call 會提早檢查，預設每 60 秒一次。結果矛盾、過期或無法核實時繼續等。只有乾淨的 OK 會開放佇列。
+- 中斷工作佔住 session。帶附件的工作分開執行。每件有自己的子目錄、輸入清單和產出歸屬。未執行工具且證據完整才可照原文重跑。已執行或無法排除時，比對事件 ID、本機歷史及 CLI 身分，落盤授權一次同 ID 的接續短訊。缺歷史、ID 不符、接續失敗或取消有痕跡的工作，一律保留核對。
+- 先持久化收件與去重鍵才 ACK。放行前再次核對 pull 或 take、Call、connector 及每一筆 claim。CLI 繼承工作鎖，監督程序失聯時以鎖和退出紀錄裁定。轉送先寫本機及 Onsen Item 的 `background` 事件並讀回，回執不明只可沿用原鍵和原收件人，禁止本機重跑。
+- Codex 的整機待辦、登入失效重取與額度自動換帳共用受鎖的原子替換。冷卻鍵使用帳號和穩定的模型識別。個人登入與其他 runner 都不被自動換帳改寫。明確登入失效時通知主人，從帳號庫重取同帳一次，仍失效則停等重新登入。agy 不參與 Codex 帳號切換。
+- 每輪進入和實際工作恢復各通知一次。runner 每分鐘更新自己的 `runners/runner-<agent>.json`。有效期 180 秒，確認解除七日後才清理自己的記錄。relay 保留跨輪事件和未決解除，逐筆確認 `ok=true`、`upserted=1`、`skipped=[]`。
 
 ## 工作站重測
 
-在本機的 `plugins/telegram-http` 目錄執行。跨庫整合測試需要上述 codex-accounts 副本，會同時啟動兩個 runner 實例、假的 CLI 與實際的本機換帳工具，所有登入均為測試產生的假資料。省略 `CODEX_ACCOUNTS_TEST_REPO` 時只跑本庫的測試。
+在本機的 `plugins/telegram-http` 目錄執行 `bash review3/review.sh all`，檢查第一輪基準、N01–N26、K7–K12、D1–D10 和 C1–C3。腳本會使用同層三個 repo 及舊版 git 物件，並隔離網路。下方是額外回歸。跨庫整合測試需要上述 codex-accounts 副本，會同時啟動兩個 runner 實例、假的 CLI 與實際的本機換帳工具，所有登入均為測試產生的假資料。省略 `CODEX_ACCOUNTS_TEST_REPO` 時只跑本庫的測試。
 
 ```bash
 (
@@ -42,7 +47,6 @@
   export PATH="${BUN%/*}:/usr/local/bin:/usr/bin:/bin" HOME="$T/home" GIT_ALLOW_PROTOCOL=file GIT_CONFIG_NOSYSTEM=1
   export CODEX_ACCOUNTS_TEST_REPO="$A" USAGE_WALL_RESTART_CMD=/bin/false
   TMPDIR=$T CRAB_LABS_PLUGINS_ENV=/dev/null "$BUN" test --timeout 30000 ./runner-review.test.ts ./codex-runner ./usage-wall.test.ts ./usage-wall.daemon.test.ts ./keepwarm-local.test.ts ./system-alert.test.ts ./watch-verdict.test.ts ./lanes-wo141-wall.test.ts ./lanes-wo141-wall-daemon.test.ts ./lanes-wo175-wall.test.ts
-  TMPDIR=$T CRAB_LABS_PLUGINS_ENV=/dev/null "$BUN" test --timeout 30000
   export TMPDIR="$T" CRAB_LABS_PLUGINS_ENV=/dev/null PYTHONDONTWRITEBYTECODE=1
   (cd "$A" && python3 -B -m unittest discover -s tests -v && node --check quota-pwa/static/app.js)
   cd "$J"
