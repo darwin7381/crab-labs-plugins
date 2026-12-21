@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { account, privateFile } from './profile.ts'
 import { exclusive } from './locks.ts'
 import { closeSync, readFileSync, lstatSync, realpathSync, existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -82,6 +83,24 @@ export function providerReset(error: string | null | undefined, now: number): nu
 
 /** Only metadata crosses the process boundary. The local swap command compares the same tuple under its lock. */
 export function loginIdentity(cfg: Cfg): string | null {
+  const path = cfg.engine === 'codex' ? join(cfg.codexHome ?? cfg.inheritedHome,'auth.json')
+    : cfg.agyLoginFile ?? join(cfg.runnerHome,'.gemini','antigravity-cli','antigravity-oauth-token')
+  try {
+    const raw = readFileSync(path)
+    const email = account(raw)
+    if (email) return fingerprint(email)
+    if (cfg.engine === 'agy') {
+      try {
+        const info = JSON.parse(raw.toString())
+        if (info.email || info.account_id) return fingerprint(String(info.email ?? info.account_id))
+      } catch {}
+      return fingerprint(String(statSync(path).ino))
+    }
+  } catch {}
+  return null
+}
+
+export function loginVersion(cfg: Cfg): string | null {
   if (cfg.engine === 'codex') return version(join(cfg.codexHome ?? cfg.inheritedHome, 'auth.json'))
   if (cfg.agyLoginFile) return version(cfg.agyLoginFile)
   // agy 1.6.1 login --status on an empty HOME also consults the unified
@@ -182,13 +201,7 @@ export function privateHome(cfg: Cfg): boolean {
 export function privateLogin(cfg: Cfg): boolean {
   if (!privateHome(cfg)) return false
   try {
-    for (const file of ['auth.json', 'auth.lock']) {
-      const path = join(cfg.codexHome!, file)
-      const st = lstatSync(path, { throwIfNoEntry: false })
-      if (!st && file === 'auth.lock') continue
-      if (!st?.isFile() || st.nlink !== 1) return false
-    }
-    return true
+    return ['auth.json','auth.lock'].every(file => privateFile(join(cfg.codexHome!,file))) && !!loginIdentity(cfg)
   } catch { return false }
 }
 
@@ -197,13 +210,14 @@ export function canRotate(cfg: Cfg, version: string | null | undefined): boolean
 }
 
 type Rotation = 'switched' | 'changed' | 'full' | 'unknown' | 'cooldown'
-export async function rotate(cfg: Cfg, version: string, reset = 0, confirmed = 0): Promise<Rotation> {
-  if (version !== loginIdentity(cfg)) return 'changed'
-  if (!canRotate(cfg, version)) return 'unknown'
+export async function rotate(cfg: Cfg, identity: string, reset = 0, confirmed = 0, model = modelIdentity(cfg)): Promise<Rotation> {
+  const version = loginVersion(cfg)
+  if (!version || identity !== loginIdentity(cfg)) return 'changed'
+  if (!canRotate(cfg, identity)) return 'unknown'
   try {
     // No inherited runner, Onsen or BTCC settings. Never log the child streams
     // or the exception (which can include stderr).
-    const { stdout } = await runFile('python3', ['-B', cfg.swapTool, 'auto-runner', cfg.codexHome!, modelIdentity(cfg), version, String(reset), String(confirmed)], {
+    const { stdout } = await runFile('python3', ['-B', cfg.swapTool, 'auto-runner', cfg.codexHome!, model, version, String(reset), String(confirmed)], {
       cwd: cfg.runnerHome, maxBuffer: 4096, timeout: 45_000,
       env: { HOME: cfg.runnerHome, PATH: process.env.PATH, CODEX_BIN: cfg.codexBin },
     })

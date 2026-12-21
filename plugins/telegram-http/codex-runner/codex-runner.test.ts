@@ -390,10 +390,15 @@ function setup(over: Partial<Cfg> = {}, o?: FakeOnsen): { onsen: FakeOnsen; cfg:
   if (cfg.codexHome && !('codexHome' in over)) {                              // Codex's own home, as --setup leaves it (a stand-in login)
     mkdirSync(cfg.childHome!, { recursive: true })
     writeFileSync(join(cfg.codexHome, 'config.toml'), cleanConfig(''))
-    writeFileSync(join(cfg.codexHome, 'auth.json'), '{"stand-in": true}', { mode: 0o600 })
+    writeFileSync(join(cfg.codexHome, 'auth.json'), standIn(), { mode: 0o600 })
+    writeFileSync(join(cfg.codexHome, 'auth.lock'), '', { mode: 0o600 })
   }
   const codexLog = (): any[] => { try { return readFileSync(join(dir, 'codex.log'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) } catch { return [] } }
   return { onsen, cfg, dir, log, codexLog }
+}
+function standIn(email = 'test@example.test') {
+  return JSON.stringify({tokens:{id_token:'a.'+Buffer.from(JSON.stringify({email})).toString('base64url')+'.b',
+    access_token:'fixture',refresh_token:'fixture'}})
 }
 function runner(cfg: Cfg): CodexRunner { const r = new CodexRunner(cfg); runners.push(r); return r }
 async function until(cond: () => boolean, ms = 10_000, what = 'condition'): Promise<void> {
@@ -928,10 +933,11 @@ describe('Codex\'s own home (Chiron 08:49Z note 2)', () => {
     mkdirSync(join(personal, 'sessions', '2026', '11', '26'), { recursive: true })
     writeFileSync(join(personal, 'config.toml'), ['personality = "pragmatic"', 'model = "gpt-6.1-sol"', 'model_reasoning_effort = "medium"', 'notify = ["x"]',
       '[mcp_servers.node_repl]', 'command = "node"', '[plugins."context7@claude-plugins-official"]', 'enabled = true', ''].join('\n'))
-    writeFileSync(join(personal, 'auth.json'), '{"tokens": "SECRET-NOT-PRINTED"}', { mode: 0o600 })
-    writeFileSync(join(personal, 'sessions', '2026', '11', '26', 'rollout-2026-11-26T08-00-00-sess-aaa.jsonl'), '{"a":1}\n')
+    writeFileSync(join(personal,'auth.lock'),'',{mode:0o600})
+    writeFileSync(join(personal,'auth.json'),standIn(),{mode:0o600})
+    writeFileSync(join(personal, 'sessions', '2026', '11', '26', 'rollout-2026-11-26T08-00-00-sess-aaa.jsonl'), '{"type":"session_meta","payload":{"id":"sess-aaa"}}\n')
     writeFileSync(join(personal, 'sessions', '2026', '11', '26', 'rollout-2026-11-26T08-00-00-sess-zzz.jsonl'), '{"z":1}\n')
-    const cfg: Cfg = { ...configFromEnv({ HOME: d, CODEX_RUNNER_AUTH_FROM: personal, CODEX_RUNNER_MODEL: 'gpt-6.2-astra', CODEX_RUNNER_EFFORT: 'high' }) }
+    const cfg: Cfg = { ...configFromEnv({ HOME: d, CODEX_RUNNER_AUTH_FROM: personal, CODEX_RUNNER_SESSIONS_FROM: personal, CODEX_RUNNER_MODEL: 'gpt-6.2-astra', CODEX_RUNNER_EFFORT: 'high' }) }
     mkdirSync(cfg.stateDir, { recursive: true })
     writeFileSync(join(cfg.stateDir, 'state.json'), JSON.stringify({ v: 1, sessions: { 't:codex#t-1': { session_id: 'sess-aaa' } } }))
     const out = setupCodexHome(cfg)
@@ -955,7 +961,7 @@ describe('Codex\'s own home (Chiron 08:49Z note 2)', () => {
     expect(codexHomeReady(cfg)).toBeNull()
     const again = setupCodexHome(cfg)                                          // a second run keeps everything
     expect(again.filter(l => l.startsWith('kept'))).toHaveLength(5)             // config, auth.json, auth.lock, .codex-root, AGENTS.md (WO-243)
-    expect(configFromEnv({ HOME: d, CODEX_RUNNER_CODEX_HOME: 'inherit' })).toMatchObject({ codexHome: cfg.codexHome, childHome: cfg.childHome })
+    expect(() => configFromEnv({ HOME: d, CODEX_RUNNER_CODEX_HOME: 'inherit' })).toThrow(/inherit/)
   })
 
   test('WO-243 --setup: the member root is Codex\'s project root, its AGENTS.md the fleet\'s rules; an old config gets only what is missing; --force keeps the member\'s tables; nothing with off', () => {
@@ -963,7 +969,8 @@ describe('Codex\'s own home (Chiron 08:49Z note 2)', () => {
     tmps.push(d)
     const personal = join(d, 'personal'), rules = join(d, '.claude', 'CLAUDE.md')
     mkdirSync(personal, { recursive: true }); mkdirSync(join(d, '.claude'), { recursive: true })
-    writeFileSync(join(personal, 'auth.json'), '{}', { mode: 0o600 }); writeFileSync(rules, '# 艦隊規則\n')
+    writeFileSync(join(personal,'auth.lock'),'',{mode:0o600})
+    writeFileSync(join(personal, 'auth.json'), standIn(), { mode: 0o600 }); writeFileSync(rules, '# 艦隊規則\n')
     const cfg: Cfg = { ...configFromEnv({ HOME: d, CODEX_RUNNER_AUTH_FROM: personal, CODEX_RUNNER_ROOT: join(d, 'astra') }) }
     expect(cfg.fleetRules).toBe(rules)
     setupCodexHome(cfg)

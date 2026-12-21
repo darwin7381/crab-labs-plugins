@@ -58,6 +58,7 @@
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
 import { personCanProbe } from '../usage-wall.ts'
 import { groupProbe } from './group-probe.ts'
+import { installProfile, installSessions, sessionHistory } from './profile.ts'
 import { exclusive } from './locks.ts'
 import { turnEvidence } from './turn.ts'
 import { fingerprint, canRotate, privateHome, privateLogin, modelIdentity, rotate, loginIdentity, newEpisode, publishWall, recordTransition, startupWall, usageWall, providerReset, type Episode } from './runner-wall.ts'
@@ -109,7 +110,7 @@ export type Cfg = {
   /** Codex's own home (CODEX_HOME for the child) and the HOME it runs with; null only for agy */
   codexHome: string | null; childHome: string | null
   /** --setup: initial source for a private login copy */
-  authFrom: string
+  authFrom: string; sessionsFrom?: string; agyHistoryDir?: string
   /** WO-243 (Joey TG mnemosyne:334): the fleet's rules every Claude member reads each turn, linked as <root>/AGENTS.md so Codex reads them too
    *  (CODEX_RUNNER_FLEET_RULES, default ~/.claude/CLAUDE.md; off: none) */
   fleetRules?: string | null
@@ -226,6 +227,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
   const legacy = fixed('ONSEN_WORK')
   const owner = fixed('ONSEN_OWNER')?.trim()
   return {
+    sessionsFrom: env.CODEX_RUNNER_SESSIONS_FROM, agyHistoryDir: env.CODEX_RUNNER_AGY_HISTORY_DIR,
     engine, agyBin: env.AGY_BIN || 'agy', agent, rowSetting, workRows: legacy?.trim() ? featureOn(false, legacy, agent) : undefined,
     base: ((env.ONSEN_BASE ?? '').trim() || 'https://core.kbro.ai/api/onsen').replace(/\/+$/, ''),
     credentialFile: env.CODEX_RUNNER_CREDENTIAL_FILE || join(home, `.config/mesh/${engine}.credential`),
@@ -274,7 +276,8 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
 }
 function codexHomes(env: NodeJS.ProcessEnv, root: string): { codexHome: string | null; childHome: string | null } {
   const v = (env.CODEX_RUNNER_CODEX_HOME ?? '').trim()
-  const codexHome = ((v === 'inherit' ? '' : v) || join(root, '.codex-home')).replace(/\/+$/, '')
+  if (v === 'inherit') throw Error('inherit is unsafe on downgrade, set CODEX_RUNNER_CODEX_HOME explicitly')
+  const codexHome = (v || join(root, '.codex-home')).replace(/\/+$/, '')
   return { codexHome, childHome: (env.CODEX_RUNNER_CHILD_HOME || '').trim() || join(codexHome, 'home') }
 }
 
@@ -391,51 +394,7 @@ function installHome(cfg: Cfg, o: { force?: boolean }): string[] {
       out.push(`linked ${link} -> ${cfg.fleetRules} (the fleet's rules, read by every run)`)
     }
   }
-  for (const file of ['auth.json', 'auth.lock']) {
-    const dest = join(cfg.codexHome, file), source = join(cfg.authFrom, file)
-    const st = lstatSync(dest, { throwIfNoEntry: false })
-    if (st?.isFile() && st.nlink === 1 && !o.force) {
-      chmodSync(dest, 0o600)
-      out.push(`kept ${dest}`)
-      continue
-    }
-    if (file === 'auth.json' && !existsSync(source)) { out.push('source unavailable, login not installed'); continue }
-    const tmp = dest + '.' + crypto.randomUUID() + '.tmp'
-    try {
-      if (file === 'auth.lock') writeFileSync(tmp, '', { flag: 'wx', mode: 0o600 })
-      else {
-        const before = statSync(source, { bigint: true })
-        copyFileSync(source, tmp)
-        chmodSync(tmp, 0o600)
-        const after = statSync(source, { bigint: true })
-        if (before.ino !== after.ino || before.mtimeNs !== after.mtimeNs || before.size !== after.size)
-          throw new Error('source login changed during setup')
-      }
-      renameSync(tmp, dest)
-      out.push(`installed private ${file}`)
-    } finally { rmSync(tmp, { force: true }) }
-  }
-  // the sessions the runner has: their rollouts copied, so a thread started before the switch still resumes
-  let ids: string[] = []
-  try { ids = Object.values(JSON.parse(readFileSync(join(cfg.stateDir, 'state.json'), 'utf8')).sessions ?? {}).map((x: any) => x?.session_id).filter(Boolean) } catch {}
-  let copied = 0
-  const from = join(cfg.authFrom, 'sessions')
-  const walk = (d: string): void => {
-    let names: string[] = []
-    try { names = readdirSync(d) } catch { return }
-    for (const n of names) {
-      const p = join(d, n)
-      let s2
-      try { s2 = lstatSync(p) } catch { continue }
-      if (s2.isDirectory()) walk(p)
-      else if (s2.isFile() && ids.some(id => n.endsWith(`-${id}.jsonl`))) {
-        const dest = join(cfg.codexHome!, 'sessions', relative(from, p))
-        if (!existsSync(dest)) { mkdirSync(dirname(dest), { recursive: true, mode: 0o700 }); copyFileSync(p, dest); copied++ }
-      }
-    }
-  }
-  if (ids.length) walk(from)
-  out.push(`sessions: ${ids.length} the runner knows, ${copied} rollout file(s) copied into ${join(cfg.codexHome, 'sessions')}`)
+  out.push(...installProfile(cfg, !!o.force), installSessions(cfg))
   return out
 }
 /** Codex's own home is there: its config and a login it can read */
