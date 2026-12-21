@@ -22,6 +22,7 @@ import { CodexRunner, MAIL_PROTOCOL, alertKey, usageWall, cleanConfig, codexHome
 import { pinLine } from '../telegram-bridge/agent.ts'
 import { SinceTracker } from '../onsen-visible.ts'
 import { loginIdentity } from './runner-wall.ts'
+import { readAgyEvents } from './agy.ts'
 import { probeResult } from './group-probe.ts'
 import { readWallState } from '../usage-wall.ts'
 import { wallRoute } from '../system-alert.ts'
@@ -3152,7 +3153,7 @@ print(json.dumps({'status': status, 'private': 'PRIVATE_DETAIL'}))
     expect(codexLog().filter(x => x.ev === 'probe')).toHaveLength(2)
     expect(records(onsen)).toHaveLength(1)
     onsen.pushPerson(pm(9406, { text: 'are you there?' }))
-    await until(() => records(onsen).some(n => n.body.includes('恢復')), 2500)
+    await until(() => records(onsen).some(n => n.body.includes('恢復')) && next.stats.completed > 0, 2500)
     expect(next.stats.completed).toBeGreaterThan(0)
   }, 12_000)
 
@@ -3199,6 +3200,53 @@ print(json.dumps({'status': status, 'private': 'PRIVATE_DETAIL'}))
     await until(() => [first, next].every(id => onsen.items.get(id)?.state === 'completed'), 3000)
     expect(codexLog().filter(x => x.ev === 'start')[1].text).toContain('new schedule')
     expect(onsen.reportsOf(first)).toEqual(['in_session', 'completed'])
+  })
+
+  test('1/7 late refusal after another session already recovered does not open a second wall', async () => {
+    const { cfg, dir, onsen, codexLog } = setup({ max: 2, owner: 'ops' })
+    stub(cfg, dir, 'switched')
+    onsen.pushPerson(pm(9481, { text: 'DELAY_WALL LATE' }))
+    const r = await start(cfg)
+    await until(() => !!codexLog().length)
+    onsen.pushPerson(pm(9482, { via: 'web', client: null, conversation_id: '7011', text: 'LIMIT_ONCE' }))
+    await until(() => r.stats.completed === 2, 4000)
+    expect(r.stats.runs).toBe(4)
+    expect(readFileSync(join(dir, 'switches'), 'utf8')).toBe('checked\n')
+    expect(snapshot(cfg).runner_events.map((x: any) => x.in_wall)).toEqual([true, false])
+    expect(records(onsen)).toHaveLength(2)
+  })
+
+  test('1/11 a live agy probe survives runner restart without a Codex string in its command', async () => {
+    const { cfg, dir, onsen } = setup({ engine: 'agy' })
+    cfg.agyBin = join(dir, 'agy')
+    writeFileSync(cfg.agyBin, `#!/bin/bash
+exec -a agy /bin/bash -c 'echo "{\\"event\\":\\"init\\",\\"conversation_id\\":\\"fake\\"}"; sleep 1.5; echo "{\\"event\\":\\"result\\",\\"result\\":{\\"status\\":\\"SUCCESS\\",\\"response\\":\\"done\\"}}"'
+`, { mode: 0o700 })
+    const r = runner(cfg)
+    r.state.walled_until = '2099-01-01T00:00:00Z'
+    r.state.wall_last_at = new Date().toISOString()
+    onsen.pushPerson(pm(9480))
+    await r.start()
+    await until(() => r.stats.runs === 1)
+    await r.stop({ offline: false })
+    const next = await start(cfg)
+    expect(next.busy()[0]?.state).toBe('running')
+    await until(() => next.stats.completed === 1, 3000)
+    expect(next.stats.runs).toBe(0)
+    expect(bound(cfg)?.cleared_by).toBe('ok_turn')
+  })
+
+  test('1/10 keep structured quota codes when the error also has unrelated prose', () => {
+    const { dir } = setup()
+    const file = join(dir, 'events')
+    const codex = JSON.stringify({ type: 'turn.failed', error: { type: 'insufficient_quota', message: 'rejected' } })
+    const agy = JSON.stringify({ event: 'result', result: { status: 'ERROR', error: 'rejected', finished_reason: 'RESOURCE_EXHAUSTED' } })
+    writeFileSync(file, codex)
+    expect(usageWall(readEvents(file).error, 1)).toBeTruthy()
+    writeFileSync(file, agy)
+    expect(usageWall(readAgyEvents(file).error, 1)).toBeTruthy()
+    expect(probeResult('agy', agy, true)).toBe('walled')
+    expect(probeResult('codex', '{"type":"error","code":429,"message":"rejected"}', false)).toBe('walled')
   })
 
   test('1/10 classification rejects arbitrary numbers, incomplete responses and ordinary errors', () => {

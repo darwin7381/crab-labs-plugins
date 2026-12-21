@@ -72,7 +72,7 @@ async function main(): Promise<void> {
     const k = spawn(process.execPath, [join(dir, 'stray.js')], { stdio: 'ignore', detached: true }); k.unref(); log({ ev: 'stray', pid: process.pid, stray: k.pid })
   }
   if (text.includes('DELAY_WALL') && !resume) {
-    await Bun.sleep(350)
+    await Bun.sleep(text.includes('LATE') ? 1100 : 350)
     console.log(JSON.stringify({ type: 'turn.failed', error: { code: 'usage_limit_reached', message: 'refused' } }))
     done(0)
   }
