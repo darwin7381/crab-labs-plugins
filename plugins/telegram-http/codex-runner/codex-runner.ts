@@ -804,6 +804,16 @@ function processStart(pid: number, attempt: string): string | null {
 
 function processPresent(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid < 2) return false
+  // An exited leader can remain visible to kill(pid, 0) until its
+  // parent reaps it. Its streams are final and no signal is needed.
+  if (process.platform === 'linux') {
+    try {
+      const status = readFileSync('/proc/' + pid + '/stat', 'utf8').split(') ').at(-1)!
+      return !/^[ZX] /.test(status)
+    } catch (e: any) { return e?.code !== 'ENOENT' }
+  }
+  const ps = spawnSync('ps', ['-p', String(pid), '-o', 'stat='], { encoding: 'utf8', timeout: 1500 })
+  if (ps.status === 0 && ps.stdout?.trim()) return !ps.stdout.trim().startsWith('Z')
   try { process.kill(pid, 0); return true } catch (e: any) { return e?.code !== 'ESRCH' }
 }
 

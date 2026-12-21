@@ -746,3 +746,41 @@ test('R13 history trimming retains the claims of a merged continuation',()=>{
   expect(r.save()).toBe(true)
   expect(r.state.jobs.some((x:any)=>x.id===child.id)).toBe(true)
 })
+
+test('R17 an exited agy leader awaiting reaping is settled from NDJSON without signals or a restart',async()=>{
+  const f=fixture('agy'),r=f.open(),j=f.queue(r), file=join(f.home,'exited-pid')
+  // Keep an exited child visible to kill(pid, 0) during recovery.
+  const parent=Bun.spawn(['python3','-I','-B','-c',`
+import os,sys
+from pathlib import Path
+pid=os.fork()
+if not pid: os._exit(0)
+try:
+    if hasattr(os, 'waitid'):
+        os.waitid(os.P_PID,pid,os.WEXITED|os.WNOWAIT)
+    else:
+        import time
+        time.sleep(.1)
+    Path(sys.argv[1]).write_text(str(pid))
+    sys.stdin.readline()
+finally: os.waitpid(pid,0)
+`,file],{stdin:'pipe',stdout:'ignore',stderr:'ignore'})
+  try {
+    await until(()=>existsSync(file))
+    const pid=Number(readFileSync(file,'utf8'))
+    const dir=join(f.home,'interrupted')
+    mkdirSync(join(dir,'.codex-runner'),{recursive:true})
+    Object.assign(j,{dir,state:'running',n:1,pid,group:pid,process_start:'fixture',started_at:iso(),attempt:crypto.randomUUID()})
+    r.state.sessions[j.key]={dir,runs:1,session_id:null}
+    writeFileSync(join(dir,'.codex-runner','run-1.jsonl'),nd(
+      {event:'init',conversation_id:'thread'},{event:'result',result:{status:'SUCCESS',response:'done'}}))
+    r.recover()
+    await until(()=>['held','failed','done'].includes(j.state))
+    expect(j.state).toBe('done')
+    expect(j.result_text).toBe('done')
+    expect(f.runs()).toHaveLength(0)
+  } finally {
+    parent.stdin.end()
+    await parent.exited
+  }
+})
