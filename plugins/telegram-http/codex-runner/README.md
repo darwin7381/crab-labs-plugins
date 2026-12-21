@@ -92,16 +92,16 @@ agy --output-format stream-json --sandbox --mode auto --disable-slash-commands -
 3. **Accept.** For a Call, it PUTs `accepted` to `/v1/calls/<id>/state`.
    - The session's folder is `~/onsen-codex/<Onsen conversation id>/<sub>/`. `<sub>` is the item's thread, `call-<id>` for a session started by a Call with no thread, or `dm` for Joey's DM. Two sessions never share a folder, so neither sees the other's new files.
    - A folder stays for its thread's follow-ups. Once nothing has used it for `CODEX_RUNNER_KEEP_H` hours (24), the hourly sweep removes it, unless a git repo in it holds work no remote has: tracked changes, files never committed (not ignored by `.gitignore`, not `node_modules`), stash entries, or a branch or HEAD commit no remote-tracking ref reaches after one fetch of origin. A kept folder is named once in the log (`folder … kept`). A folder a job is in is never touched (12-01, Hephaestus #202095: 111 folders, 11 GiB).
-   - When a job ends, a process still running whose command line names a path inside its folder, outside its process group, gets SIGTERM, then SIGKILL after the grace period (Call 1197's probe lived 2 d 14 h).
+   - A dedicated supervisor owns the process group. It signals that group on exit. Linux also permits cleanup of verified detached descendants with pidfds when wakes are disabled. A path match alone never authorizes a signal.
    - The item's attachments are downloaded into that folder with the credential, only from Onsen's own origin.
-4. **Run.** For a Call, it PUTs `running`. Then it runs:
+4. **Run.** The runner persists an attempt ID, then starts a waiting Python 3 supervisor in a dedicated process group. It verifies the leader, start time and attempt. Immediately before granting execution it checks the connector, all participating claims, their expiry and the Call states. The running state is synced before the CLI can start.
 
    ```
    codex exec --skip-git-repo-check -s workspace-write -C <dir> --json -o <dir>/last-<n>.txt [-i <image>…] -- "<text>"   < /dev/null
    ```
 
    - The next items of a session use `codex exec --skip-git-repo-check -s workspace-write -C <dir> resume <session> --json -o … -- "<text>"`: `-s` and `-C` before `resume`, `--json`, `-o` and `-i` after it. `<session>` comes from `thread.started.thread_id` in the `--json` events of the session's first run.
-   - stdout and stderr go to `<dir>/.codex-runner/run-<n>.jsonl` and `.stderr`.
+   - The private event stream is stored in `<dir>/.codex-runner/run-<n>.jsonl`. Startup diagnostics are checked in memory and excluded from Call errors.
 5. **Finish.**
    - **Completed**: `result.body` is the last message.
      - Files new or changed in the folder by this run are uploaded with `POST /v1/files` and listed in `result.attachment_file_ids`. Hidden files and `last-<n>.txt` are excluded. At most 20 files, each at most 25 MB. Files over either limit are named in the body.
@@ -109,9 +109,9 @@ agy --output-format stream-json --sandbox --mode auto --disable-slash-commands -
      - Always. An incoming `no_reply` means the caller owes Codex no answer; it never keeps Codex's answer to that work back (Chiron 08:49Z: a `reply_to` is always sent `no_reply`, and its answer reached no one).
      - A page message's answer is recorded with `POST /messages` and carries its files. Its delivery facts are delivered, in_session, seen and turn_end.
      - A person_message's answer is written new-style (Onsen 0.35.0, CONTRACT §7d): `POST /messages` with `{conversation_id, idem_key, sent_at, body, sender: "main", turn_id, attachment_file_ids?}`, no `agent`, `client`, `chat`, `client_msg_id` or `delivery`. Onsen decides which bridge draws it. Its delivery facts are keyed on the message's own client numbers (`via: telegram`: `client.name`, `client.chat`, `client.msg_id`, which Onsen turns into the bridge's receipts; `via: web`: `form-<message id>`), idempotent under `codex:pm-<message id>:<state>`.
-   - **Usage limit.** A usage refusal from either CLI returns the interrupted jobs to the queue for [automatic retry](#recovering-from-a-usage-limit).
-   - **Failed.** Other non-zero exits and runs past `CODEX_RUNNER_TIMEOUT_S` fail the job. On timeout the process group gets SIGTERM, then SIGKILL 10 s later. `result.body` holds the error and the last 30 lines of stderr.
-   - However codex ends, its process group gets SIGTERM, then SIGKILL 10 s later, so nothing it started lives on (Chiron 08:49Z note 3).
+   - **Usage limit.** [Recovery](#recovering-from-a-usage-limit) depends on the event stream and the session ID.
+   - **Failed.** A confirmed failure or timeout produces a bounded failure note. Incomplete or conflicting results can require human review.
+   - On timeout the runner verifies the leader before SIGTERM and verifies again before SIGKILL. A mismatched identity prevents signaling.
 6. **Limits.**
    - At most `CODEX_RUNNER_MAX` items run at once, across sessions. The rest stay `queued` in Onsen. Onsen sets that state itself; the runner sends no PUT until it starts an item.
    - Two items of one session never run at once, because two resumes would interleave its history. The second waits for the first.
@@ -121,41 +121,39 @@ agy --output-format stream-json --sandbox --mode auto --disable-slash-commands -
    - Otherwise the main session is idle (閒置).
    - At a clean stop it reports offline.
 8. **Restart.**
-   - The runs in flight keep going in their own process groups, and the next start follows them.
-   - A run whose process is gone is settled from what it left. If its events show the turn completed and the last message is there, it is completed. Otherwise it is failed, with a note.
+   - Only a matching supervisor can be followed after a restart. A journal left in `starting` requires verification. The runner never grants an unknown attempt a second launch.
+   - A finished run needs coherent terminal events and a final answer. An uncertain outcome stays `held` for review.
    - Reports interrupted by a restart are sent again; each one is idempotent.
 
 The runner starts turns for incoming work, usage probes and registered wakes (`CODEX_RUNNER_WAKE=1`). It never posts on the wall. It reads its mailbox only with `CODEX_RUNNER_MAIL=1`, through take. Its credential goes only to Onsen and is never logged.
 
 ## Recovering from a usage limit
 
-Both engines keep refused jobs, their attachments and their Onsen claims. A reset time is a retry deadline. Only one real job at a time can test a blocked account. An unrelated error, an incomplete scratch response or an earlier turn already in flight cannot unblock the queue.
+Each member owns a private state directory. Keep its journal across upgrades. The runner uses a lifetime OS lock. The PID file is diagnostic. A storage failure stops dispatch until recovery.
 
-- **Automatic switch.** On a Codex refusal, the runner first checks whether the child uses the machine login. It invokes the local `codex-swap.py auto` with the version seen at launch. That command checks only local candidates with `codex app-server`, holds a machine lock and compares the version again before switching. Competing runners see the new login or reuse the recent refusal result. It does not copy profiles across machines. A full or uncertain result keeps the queue on its normal retry schedule. Refused periodic probes can discover a spare that becomes available later. Agy has separate authentication and never switches Codex accounts.
-- **Login change.** The runner follows the login symlink with `stat` at launch, on restart, when scheduling work and at one-second intervals while blocked. It compares the inode, nanosecond modification time and size. Even a token refresh can change these, so one turn verifies recovery. Agy checks the metadata of `~/.gemini/antigravity-cli/antigravity-oauth-token` and `~/.gemini/antigravity-unified-session`. A keychain-only login relies on the timed and input probes.
-- **Fresh input.** On take and pull, a new person or page message and a new Call can each try immediately. Other new work can try a minute after the member's last rejection. Renewing a claim cannot create a fresh attempt. If forwarding is configured, a switch gets a chance before refused Calls and critical alerts are forwarded.
-- **Timing.** On reset or login change, try one queued job immediately. Every 60 seconds, members on the same machine, engine, model and login share one temporary request for `OK`, even if their queues are empty. A successful scratch request with work waiting grants one real attempt. With no queued work it gives a provisional clear. A new refusal within 30 minutes of an unconfirmed probe reopens the same episode. The runner starts the affected job in a fresh CLI process once, resuming its session. A second false positive sets `probe_blind`. Only a successful turn of the member itself can clear that guard.
-- **Restart.** The journal in `<state dir>/state.json` keeps deadlines, in-flight probes, pending rotation, guard state and undelivered notices with the jobs. An older file with only a reset time permits an immediate attempt. Preserve the journal during upgrades.
+- A complete CLI stream showing a refusal before tools permits an ordinary retry. After tool use or when tool use is uncertain, the next turn uses Codex `resume` or Agy `--conversation` with the same session ID and a short instruction to check prior work and continue. Original instructions and attachments are withheld. Missing session IDs or conflicting outcomes require a review notice to the configured forward recipient or owner. Business-level transaction deduplication belongs to the trading system.
+- Before forwarding, the runner persists the original destination, payload and dedupe key. Unknown delivery stays in `forwarding` and excludes local execution. Recovery uses the same key and receipt even after the forwarding setting changes. A continuation stays with its original session.
+- The Codex runner waits for its own work and probes to finish. The local `codex-swap.py auto-runner` checks the login version, workload lock, profile locks and local quota readings. It atomically replaces only the idle runner’s login. Rejected accounts are quarantined by email and model until a trusted reset. Two consecutive changes exhaust the switch budget until success or a trusted reset. Agy uses separate authentication.
+- Timed probes default to 60 seconds. Evidence is scoped to the login version, engine, model, home and configuration version. New work, a reset or a login change can prompt a check. An empty-queue probe grants provisional recovery. Another refusal before confirmation reopens the same episode. After a single restart, a second false positive sets `probe_blind` and stops timer retries.
+- Each episode queues one entry notice and one confirmed recovery notice with stable keys. Set `ONSEN_OWNER` or `CODEX_RUNNER_REPORT_CONVERSATION`. Without either, the operator sees only status and local warnings.
 
-The same journal drives the Onsen `usage_limit` blocker and the Telegram bridge's existing status pin. The runner queues one system message for entry and one for each clear. It retries with the original Onsen `idem_key` and recipient. Set `ONSEN_OWNER` or `CODEX_RUNNER_REPORT_CONVERSATION`. Without either, only the status and a local warning are available to the operator.
-
-The runner publishes a sanitized snapshot at `~/.claude/usage-wall/runner-<agent>.json` on transitions and every minute. The shared reader and keeper recognize `writer=codex-runner`. The keeper relays state to BTCC and skips Claude probing and heartbeat writes for those records. Upgrade the keeper first. The reader ignores stale snapshots after 180 seconds. The runner removes its public record seven days after recovery. See the [comparison, tests and rollout](../docs/codex-usage-wall.md).
+The runner publishes `~/.claude/usage-wall/runners/runner-<agent>.json` with `writer=codex-runner`. The reader ignores snapshots after 180 seconds. The keeper relays them outside the Claude lock. A confirmed recovery retires its own record after seven days. See the [upgrade and rollback instructions](../docs/codex-usage-wall.md).
 
 ## Codex's own home
 
-The member runs with a Codex home of its own, not the Mac's personal one (Chiron 08:49Z note 2). Until 0.29.2's runner it used the personal setup: 26 enabled plugins (Gmail, Google Drive, GitHub, Slack, Notion, Cloudflare, context7, browser and computer use among them), the `node_repl` and `computer-use` MCP servers, 15 skills in `~/.codex/skills` and 8 in `~/.agents/skills`, the personal `AGENTS.md`, a notify hook and memories.
+Give every runner a unique root, state directory and Codex home. The service holds an exclusive lock on that home.
 
 - `CODEX_HOME=~/onsen-codex/.codex-home` and `HOME=~/onsen-codex/.codex-home/home` for the child. `HOME` matters because Codex reads `$HOME/.agents/skills` whatever its home is.
-- `config.toml` keeps only the personal `model` and `model_reasoning_effort` lines. It has no MCP servers and no plugins, and it turns off apps, hooks, memories, browser and computer use, and the bundled skills. Image generation stays on.
-- The login is the personal home's `auth.json`, through a symlink, and `auth.lock` is linked too. That way there is one login and one refresh token. Codex writes a refreshed token through the link (`resolve_auth_file`) and takes the same lock. A copy would be a second holder of the same refresh token, and when either side refreshed, the other would be logged out.
+- `config.toml` uses the member’s model and reasoning effort. The generated settings disable MCP servers, plugins, hooks, memories and bundled skills.
+- `--setup` installs real, private `auth.json` and `auth.lock` files with mode 0600. The source supplies the initial copy only. Manual website switches affect the machine login independently.
 - The child's environment has none of the runner's settings (`CODEX_RUNNER_*`, `ONSEN_*`).
 - **The fleet's rules (WO-243, Joey TG mnemosyne:334).** Every Claude member reads the fleet's rules (`~/.claude/CLAUDE.md`) each turn; a Codex member reads them too. The member root (`CODEX_RUNNER_ROOT`) is made Codex's project root: `--setup` writes the marker `<root>/.codex-root`, links `<root>/AGENTS.md` to the rules file (one source: a change is read by the next run), and puts `project_root_markers = [".codex-root"]`, `project_doc_max_bytes = 131072` (the rules are over Codex's default 32 KiB) and `[projects."<root>"] trust_level = "trusted"` in `config.toml`. Codex then reads the root's `AGENTS.md` (the fleet's rules) in every run folder under the root, and its home's `AGENTS.md` (the member's persona) as before. Without `--force`, an existing `config.toml` gets only the lines it is missing. With `--force` it is written again, and the member's own `[sandbox_workspace_write]` and `[projects."…"]` tables (with the comment lines above them) are kept. A root `AGENTS.md` that is a file of its own is left alone. `CODEX_RUNNER_FLEET_RULES` names another rules file; `off` writes none of this. Agy reads `GEMINI.md` instead and is not changed here.
-- If the home is missing, each item fails with a note that names `--setup`. It never falls back to the personal setup. `CODEX_RUNNER_CODEX_HOME=inherit` opts back into the inherited home on purpose.
+- Run setup with the service stopped. A missing, shared or busy home prevents startup. Legacy `CODEX_RUNNER_CODEX_HOME=inherit` now selects the private default.
 - `--setup` makes it once and is safe to run again:
 
   ```sh
-  bun codex-runner.ts --setup          # writes config.toml, links auth.json and auth.lock, the root's .codex-root and AGENTS.md (WO-243), copies the runner's session rollouts
-  bun codex-runner.ts --setup --force  # writes config.toml again, replaces a non-link auth.json
+  bun codex-runner.ts --setup          # install a private copy, migrate links and preserve existing private files
+  bun codex-runner.ts --setup --force  # deliberately replace config and login from the configured source
   ```
 
   It also copies the rollout files of the sessions the runner already has (from `state.json`) into the new home, so a thread started before the switch still resumes. It never reads or prints the login.
@@ -179,13 +177,11 @@ tail -f ~/onsen-codex/.runner/runner.log   # "codex-runner up", then its first s
 bun codex-runner.ts --profile       # once: display name Codex, role 外部模型（OpenAI Codex CLI）：審設計、寫程式、生圖, takes_work
 ```
 
-- **Restart after a code update** (git pull of the plugin checkout): `launchctl kickstart -k gui/$(id -u)/com.btai.codex-runner`. Runs in flight are followed by the new process. The first start of a runner with Codex's own home needs `--setup` before it.
+- **Restart after a code update**. Follow the [migration order](../docs/codex-usage-wall.md) first. For subsequent compatible updates use `launchctl kickstart -k gui/$(id -u)/com.btai.codex-runner`.
 - **Stop**: `launchctl bootout gui/$(id -u)/com.btai.codex-runner`.
   - Onsen shows Codex offline. Calls sent to it stay queued in Onsen, and the next start takes them.
-  - Runs in flight keep going to their end. To stop them as well: `pkill -TERM -f 'codex exec --skip-git-repo-check -s workspace-write -C '"$HOME"'/onsen-codex'`.
-- **Roll back**: stop it as above and remove the plist. Nothing else on the machine depends on it.
-  - Retiring Codex also needs three more steps: revoke the credential (mesh_admin, A2A-COMMS 寄件人憑證), take `codex` out of the roster, and remove the folder.
-  - A bad release: the plugin checkout back to the commit before it, then the restart above.
+  - Runs in flight finish under their supervisors. Drain them before changing the member’s home or installing an older release.
+- **Rollback**. Keep the writer-aware keeper until legacy snapshots have been verified and isolated. Keep the private login and original state. Resolve uncertain grants, continuations and pending forwards before allowing an older binary to read the journal. See [rollback](../docs/codex-usage-wall.md#回退).
 
 ## Environment
 
@@ -208,9 +204,9 @@ bun codex-runner.ts --profile       # once: display name Codex, role 外部模�
 | `CODEX_RUNNER_DEV_EFFORT` | `max` | the effort of a `#dev` item (Chiron #200750); ordinary calls keep `CODEX_RUNNER_EFFORT`. `ultra` is accepted, not the default (not measured with the sandbox and the time limit) |
 | `CODEX_RUNNER_AGENT` | `codex` | the member name (must be the credential's identity) |
 | `CODEX_RUNNER_WAIT_S` | `25` | the long polls |
-| `CODEX_RUNNER_CODEX_HOME` | `<root>/.codex-home` | Codex's own home (`CODEX_HOME` for the child); `inherit`: the inherited one |
+| `CODEX_RUNNER_CODEX_HOME` | `<root>/.codex-home` | Dedicated child home. The former `inherit` setting also uses the private default. |
 | `CODEX_RUNNER_CHILD_HOME` | `<codex home>/home` | the child's `HOME` |
-| `CODEX_RUNNER_AUTH_FROM` | `~/.codex` | `--setup`: the personal home whose `auth.json` is linked and whose sessions are carried over |
+| `CODEX_RUNNER_AUTH_FROM` | `~/.codex` | Initial copy and session source for `--setup`. Set it to the selected `~/.codex-accounts/<email>` directory for a member-specific login. |
 | `CODEX_RUNNER_FLEET_RULES` | `~/.claude/CLAUDE.md` | `--setup`: the fleet's rules, linked as `<root>/AGENTS.md` (WO-243, above); `off`: no link, no marker, no project keys |
 | `CODEX_RUNNER_TMUX` | the first of `/opt/homebrew/bin/tmux`, `/usr/local/bin/tmux`, `/usr/bin/tmux` | the real tmux behind the per-job shim (below); none found: no shim |
 | `CODEX_RUNNER_KEEP_H` | `24` | hours a finished folder stays unused before the sweep removes it (`0`/`off`: never) |
