@@ -2398,7 +2398,7 @@ export class CodexRunner {
     j.state = 'running'
     this.stats.runs++
     this.procs.set(j.id, child)
-    this.log('info', `${j.id}: ${this.cfg.engine} ${j.resumed ? `resume ${j.resumed}` : 'new session'} in ${j.dir} (run ${j.n}, pid ${j.pid}, ${j.images?.length ?? 0} image(s))`)
+    this.log('info', `${j.id}: ${this.cfg.engine} ${j.fork ? `fork ${j.fork.of} (while ${j.fork.main} runs)` : j.resumed ? `resume ${j.resumed}` : 'new session'} in ${j.dir} (run ${j.n}, pid ${j.pid}, ${j.images?.length ?? 0} image(s))`)
     this.changed(j)
     child.on('error', e => { if (j.state === 'running') { j.why = `無法啟動 ${this.cfg.engine}（${e.message}）`; this.exited(j, null, null) } })
     child.on('exit', (code, signal) => this.exited(j, code, signal))
