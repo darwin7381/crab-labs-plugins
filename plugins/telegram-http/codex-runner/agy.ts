@@ -26,7 +26,11 @@ export function readAgyEvents(file: string) {
       const r = e.result
       status = r.status
       if (typeof r.response === 'string') response = r.response.trim()
-      if (status !== 'SUCCESS') error = String(r.error || r.finished_reason || status || 'agy failed')
+      if (status !== 'SUCCESS') {
+        const e = r.error
+        error = typeof e === 'string' && e ? e : [e?.code, e?.status, e?.message, r.finished_reason, status]
+          .filter(Boolean).join(' ') || 'agy failed'
+      }
       else if (!session && typeof r.conversation_id === 'string') session = r.conversation_id
     }
     const s = e?.step_update

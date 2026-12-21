@@ -1,0 +1,80 @@
+// The runner journal is the only decision maker. The public record is a
+// projection for usage-wall.ts and usage_wall.py, never another input to it.
+import { createHash } from 'node:crypto'
+import { mkdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { wallKey } from '../usage-wall.ts'
+import type { Cfg, State } from './codex-runner.ts'
+
+export type Episode = {
+  id: string; since: string; walls: number; reopened: number
+  cleared_at?: string; cleared_by?: 'ok_turn' | 'probe_retry'; confirmed_at?: string
+  restarted_at?: string; blind_at?: string; restart_wanted?: boolean
+  checked_at?: string; pending?: boolean; told?: boolean
+  events: ReturnType<typeof publicRow>[]
+}
+
+export function newEpisode(agent: string, since: string): Episode {
+  return { id: agent + '-' + crypto.randomUUID(), since, walls: 0, reopened: 0, events: [] }
+}
+
+// Only inspect failed CLI events, never user prompts, tool output or assistant prose.
+export function usageWall(error: string | null | undefined, now: number): number | null {
+  const e = String(error ?? '')
+  if (!/\busage[ _-]limit|\brate[ _-]?limit(?:ed|[ _-](?:exceeded|reached|error))?\b|\b(?:billing_error|insufficient_quota|resource_exhausted)\b|\bquota[ _-](?:has been |is )?(?:limit|exhausted|exceeded|reached)|\b(?:exhausted|exceeded) (?:your |the )?(?:model )?quota|\b(?:HTTP(?: status)? |status(?: code)? |code[:= ]+)?429\b/i.test(e)) return null
+  const absolute = /(?:try again at|resets? (?:at|on))\s+(.+?)\.?\s*$/i.exec(e)
+  const t = absolute ? Date.parse(absolute[1]!.replace(/(\d+)(st|nd|rd|th)\b/, '$1')) : NaN
+  if (Number.isFinite(t) && t > now) return t
+  const duration = /(?:try again|retry|resets?) in\s+((?:\d+\s*(?:days?|hours?|minutes?|seconds?|[dhms])\s*)+)/i.exec(e)
+  const units: Record<string, number> = { d: 86400, h: 3600, m: 60, s: 1 }
+  let seconds = 0
+  for (const m of (duration?.[1] ?? '').matchAll(/(\d+)\s*([dhms])/gi)) seconds += Number(m[1]) * units[m[2]!.toLowerCase()]!
+  return now + (seconds > 0 && seconds < 366 * 86400 ? seconds : 3600) * 1000
+}
+
+/** stat follows the same symlink as the CLI. The local swap command compares the same tuple under its lock. */
+export function loginIdentity(cfg: Cfg): string | null {
+  const path = cfg.engine === 'agy' ? cfg.agyLoginFile : join(cfg.codexHome ?? cfg.inheritedHome, 'auth.json')
+  if (!path) return null
+  try {
+    const s = statSync(path, { bigint: true })
+    return `${s.ino}:${s.mtimeNs}:${s.size}`
+  } catch { return null }
+}
+
+export const fingerprint = (data: string) => createHash('sha256').update(data).digest('hex').slice(0, 16)
+
+function publicRow(cfg: Cfg, s: State, ep: Episode, at: string) {
+  const waiting = s.jobs.filter(j => j.state === 'queued' || j.state === 'lookup')
+  const tg = waiting.filter(j => j.source !== 'call').length
+  return {
+    agent: cfg.agent, tmux: wallKey('runner-' + cfg.agent), engine: cfg.engine, writer: 'codex-runner',
+    in_wall: !!s.walled_until, episode: ep.id, since: ep.since, updated_at: at,
+    last_wall_at: s.wall_last_at ?? null, resets_at: s.walled_until ?? null, kind: 'usage_limit',
+    model: cfg.model, account_fp: s.wall_auth ? fingerprint(s.wall_auth) : null, walls: ep.walls,
+    cleared_at: ep.cleared_at ?? null, cleared_by: ep.cleared_by ?? null, confirmed_at: ep.confirmed_at ?? null,
+    reopened: ep.reopened, restarted_at: ep.restarted_at ?? null, probe_blind: !!ep.blind_at,
+    blind_at: ep.blind_at ?? null, held: { tg, inbox: waiting.length - tg },
+  }
+}
+
+export function recordTransition(cfg: Cfg, s: State, now: number) {
+  const ep = s.episode!
+  // Multiple transitions can finish in one clock tick. The keeper uses this
+  // monotonic timestamp as its acknowledgement cursor.
+  const prev = ep.events.at(-1)?.updated_at
+  const at = new Date(Math.max(now, prev ? Date.parse(prev) + 1 : 0)).toISOString()
+  ep.events.push(publicRow(cfg, s, ep, at))
+  ep.events = ep.events.slice(-32)
+}
+
+export function publishWall(cfg: Cfg, s: State, now: number) {
+  const ep = s.episode
+  if (!ep) return
+  const row = publicRow(cfg, s, ep, new Date(now).toISOString())
+  mkdirSync(cfg.wallDir, { recursive: true, mode: 0o700 })
+  const path = join(cfg.wallDir, row.tmux + '.json')
+  const tmp = path + '.' + process.pid + '.tmp'
+  writeFileSync(tmp, JSON.stringify({ ...row, runner_events: ep.events }), { mode: 0o600 })
+  renameSync(tmp, path)
+}

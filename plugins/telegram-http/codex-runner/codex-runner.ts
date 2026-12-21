@@ -57,6 +57,8 @@
 //             symlink (one login, one refresh token; Codex writes through the link and locks auth.lock, linked too). `--setup` makes it.
 //
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
+import { loginIdentity, newEpisode, publishWall, recordTransition, usageWall, type Episode } from './runner-wall.ts'
+export { usageWall } from './runner-wall.ts'
 import { agyArgv, readAgyEvents } from './agy.ts'
 import { readRegs, writeReg, type WakeReg } from './codex-wake.ts'
 import { serviceJson, warnWrite } from '../outbound-log.ts'
@@ -170,6 +172,8 @@ export type Cfg = {
   wallForward?: string | null
   /** CODEX_RUNNER_WALL_PROBE_S: retry one waiting job this long after the last usage refusal. */
   wallProbeMs: number
+  wallDir: string; swapTool: string; agyLoginFile?: string
+  runnerHome: string; inheritedHome: string
   /** how often the registrations are looked at (CODEX_RUNNER_WAKE_POLL_S, default 3 s) */
   wakePollMs?: number
   log?:(level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
@@ -248,7 +252,11 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     wake: (env.CODEX_RUNNER_WAKE ?? '').trim() === '1',
     mergeCalls: (env.CODEX_RUNNER_MERGE_CALLS ?? '').trim() === '1',
     wallForward: MEMBER_NAME_RE.test((env.CODEX_RUNNER_WALL_FORWARD ?? '').trim()) ? env.CODEX_RUNNER_WALL_FORWARD!.trim() : null,
-    wallProbeMs: num(env.CODEX_RUNNER_WALL_PROBE_S, 1800) * 1000,
+    wallProbeMs: num(env.CODEX_RUNNER_WALL_PROBE_S, 60) * 1000,
+    runnerHome: home, inheritedHome: env.CODEX_HOME || join(home, '.codex'),
+    wallDir: env.USAGE_WALL_DIR?.trim() || join(home, '.claude', 'usage-wall'),
+    swapTool: env.CODEX_RUNNER_SWAP_TOOL ?? join(home, '.claude', 'tools', 'codex-swap.py'),
+    agyLoginFile: env.CODEX_RUNNER_AGY_LOGIN_FILE,
     wakeBad: /^(0|1)?$/.test((env.CODEX_RUNNER_WAKE ?? '').trim()) ? null : env.CODEX_RUNNER_WAKE!.trim().slice(0, 60),
     wakePollMs: Math.max(1, Math.min(60, Number(env.CODEX_RUNNER_WAKE_POLL_S) || 3)) * 1000,
     priorityBad: /^(0|1)?$/.test((env.CODEX_RUNNER_PRIORITY ?? '').trim()) ? null : env.CODEX_RUNNER_PRIORITY!.trim().slice(0, 60),
@@ -494,6 +502,10 @@ export type Job = {
   own_text?: string
   /** Queued: a fresh item gets one attempt. Starting/running: only this job can clear the wall, even after restart. */
   wall_probe?: WallProbe
+  run_auth?: string | null
+  run_model?: string | null
+  run_walls?: number
+  shared_ok?: string
   /** Number of forwards shown in this run (older state used true). Later forwards stay for the next run. */
   wall_list?: number | true
   /** WO-237: this job reads the answer to a Call this member made (that Call's id); its reaction goes where that Call was made for */
@@ -532,6 +544,7 @@ export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, S
   /** The reset time is a probe deadline. Keep the episode (and the bridge's blocker) until a probe gets through. */
   walled_until?: string | null; walled_since?: string | null; walled_note?: string | null
   wall_last_at?: string | null; wall_auth?: string | null
+  episode?: Episode
   /** Saved with the transition. A lost acknowledgement replays the exact same Onsen write. */
   wall_notices?: Array<{ to?: string; conversation_id?: string; sender: 'system:alert'; body: string; idem_key: string; sent_at: string }>
   /** CODEX_RUNNER_WALL_FORWARD: what was forwarded while walled (listed at the start of the first run after) */
@@ -673,15 +686,6 @@ export function wakePrompt(r: WakeReg, what: 'done' | 'overdue', o: { exit?: str
   return [...head, '', WAKE_FOOTER].join('\n')
 }
 export const WAKE_FOOTER = 'runner 在你用 codex-wake 登記的背景工作有了結果時叫醒你。沒有人在等這一跑的回覆，最後一段話不會送給任何人；接著做下一步，要讓誰知道就用你平常寄東西的方法。'
-/** the account's usage limit in a run's error (Codex: 「You've hit your usage limit. … try again at Dec 27th, 2026 8:41 AM」, the Mac's local
- *  time): when it lifts (epoch ms; an hour from now when no time is given); null: not a usage limit */
-export function usageWall(error: string | null | undefined, now: number): number | null {
-  const e = String(error ?? '')
-  if (!/usage limit/i.test(e)) return null
-  const m = /try again at\s+(.+?)\.?\s*$/i.exec(e)
-  const t = m ? Date.parse(m[1]!.replace(/(\d+)(st|nd|rd|th)\b/, '$1')) : NaN
-  return Number.isFinite(t) && t > now ? t : now + 3_600_000
-}
 /** CODEX_RUNNER_WALL_FORWARD: an alert the forward member gets as a Call while the limit holds (Nestor #216700: a warning has its own copy
  *  addressed to him already, a forwarded one only rang Joey twice for one event) */
 const critical = (text: unknown): boolean => /【警報\s*critical/i.test(String(text ?? ''))
@@ -745,8 +749,11 @@ export function readEvents(file: string): { session: string | null; completed: b
     try { e = JSON.parse(line) } catch { continue }
     if (e?.type === 'thread.started' && typeof e.thread_id === 'string' && !session) session = e.thread_id
     else if (e?.type === 'turn.completed') completed = true
-    else if (e?.type === 'turn.failed') { failed = true; error = String(e?.error?.message ?? e?.message ?? error ?? 'turn failed') }
-    else if (e?.type === 'error') error = String(e?.message ?? e?.error?.message ?? 'error')
+    else if (e?.type === 'turn.failed' || e?.type === 'error') {
+      if (e.type === 'turn.failed') failed = true
+      const msg = [e.error?.code, e.code, e.error?.status, e.status, e.error?.message ?? e.message].filter(Boolean).join(' ')
+      if (!error || !usageWall(error, 0)) error = msg || error || 'turn failed'
+    }
   }
   return { session, completed: completed && !failed, failed, error }
 }
@@ -954,6 +961,7 @@ export class CodexRunner {
     this.onsen = new Onsen(cfg.base, cfg.credentialFile, (l, m) => this.log(l, m))
     mkdirSync(cfg.stateDir, { recursive: true, mode: 0o700 })
     this.state = this.load()
+    this.restoreEpisode()
     this.inbox = new OnsenInbox({ file: join(cfg.stateDir, 'onsen-inbox.json'), log: (l, m) => this.log(l, m) })
     this.puller = new OnsenPuller({ req: (m, p, b, t) => this.onsen.req(m, p, b, t), base: cfg.base, inbox: this.inbox, host: cfg.host,
       deliver: it => this.deliver(it), log: (l, m) => this.log(l, m), waitS: cfg.waitS })
@@ -1010,6 +1018,7 @@ export class CodexRunner {
       s.jobs = s.jobs.filter(j => !drop.has(j.id))
     }
     if (s.says.length > 2000) s.says = s.says.slice(-2000)
+    this.restoreEpisode()
     const f = join(this.cfg.stateDir, 'state.json'), tmp = f + '.tmp'
     try { writeFileSync(tmp, JSON.stringify(s, null, 1), { mode: 0o600 }); renameSync(tmp, f) } catch (e) { this.log('error', `state not written: ${e}`) }
   }
@@ -1040,6 +1049,7 @@ export class CodexRunner {
     this.installTmuxShim()
     if (this.cfg.wake) this.installWake()
     this.recover()
+    this.wallHeartbeat()
     void this.flushWallNotices()
     if (this.take) {
       // WO-212: Onsen says which path this member is on (the daemons' probe); the pull starts only on its explicit pull answer
@@ -1826,13 +1836,27 @@ export class CodexRunner {
   // -------------------------------------------------------------- account usage limit
   walled(): boolean { return !!this.state.walled_until }
 
-  /** stat follows the runner home's symlink. Never open the login or include it in the logs. */
-  private loginIdentity(): string | null {
-    const home = this.cfg.codexHome ?? (process.env.CODEX_HOME || join(homedir(), '.codex'))
-    try {
-      const s = statSync(join(home, 'auth.json'), { bigint: true })
-      return `${s.ino}:${s.mtimeNs}:${s.size}`
-    } catch { return null }
+  private restoreEpisode(): void {
+    const s = this.state
+    if (s.walled_until && !s.episode) {
+      s.walled_since ??= s.wall_last_at ?? this.iso()
+      s.episode = { ...newEpisode(this.cfg.agent, s.walled_since), walls: 1, told: true }
+      recordTransition(this.cfg, s, this.now())
+    }
+  }
+  private publishWall(): void {
+    if (this.stopped) return
+    try { publishWall(this.cfg, this.state, this.now()) }
+    catch { this.log('warn', 'usage state unavailable, retrying on the next heartbeat') }
+  }
+  private wallHeartbeat(): void {
+    this.publishWall()
+    this.later(60_000, () => this.wallHeartbeat())
+  }
+  private transition(): void {
+    recordTransition(this.cfg, this.state, this.now())
+    this.changed()
+    this.publishWall()
   }
   private nextWallProbe(): number {
     const s = this.state
@@ -1841,7 +1865,7 @@ export class CodexRunner {
     return Math.min(Date.parse(s.walled_until!), Date.parse(s.wall_last_at) + this.cfg.wallProbeMs) || 0
   }
   private wallDue(): WallProbe | null {
-    const auth = this.loginIdentity()
+    const auth = loginIdentity(this.cfg)
     if (auth && this.state.wall_auth !== undefined && auth !== this.state.wall_auth) return 'probe_after_switch'
     if (this.now() >= Date.parse(this.state.walled_until!)) return 'probe_after_reset'
     return this.now() >= this.nextWallProbe() ? 'probe_retry' : null
@@ -1854,10 +1878,10 @@ export class CodexRunner {
       if (this.stopped || !this.walled()) return
       this.pump()
       this.armWallCheck()
-    }, left > 0 ? Math.min(left, 30_000) : 30_000)
+    }, left > 0 ? Math.min(left, 1000) : 1000)
   }
   /** The refused jobs keep their claims. Restore each part of a merged run before saving the episode. */
-  private hitWall(j: Job, until: number, error: string): void {
+  private hitWall(j: Job, until: number): void {
     const first = !this.walled()
     const iso = new Date(until).toISOString()
     const back = [j, ...(j.merged ?? []).map(id => this.state.jobs.find(y => y.id === id)).filter((x): x is Job => !!x)]
@@ -1872,28 +1896,47 @@ export class CodexRunner {
       x.wall_probe = undefined; x.wall_list = undefined; x.updated_at = this.iso()
     }
     j.merged = undefined; j.parts = undefined
-    this.state.walled_since ??= this.iso()
-    this.state.walled_until = iso
-    this.state.walled_note = cut(error, 300)
-    this.state.wall_last_at = this.iso()
-    this.state.wall_auth = this.loginIdentity()
-    if (first) this.wallNotice('enter', `⚠️ ${this.cfg.agent} 的 Codex 用量到上限了，預計台北時間 ${taipei(iso)} 重置。新訊息、Call 和登入變更都會觸發重試。`)
+    const s = this.state
+    if (first) {
+      const ep = newEpisode(this.cfg.agent, this.iso())
+      ep.events = s.episode?.events ?? []
+      s.episode = ep
+      s.walled_since = ep.since
+    }
+    s.walled_until = iso
+    s.walled_note = 'usage_limit'
+    s.wall_last_at = this.iso()
+    s.wall_auth = j.run_auth === undefined ? loginIdentity(this.cfg) : j.run_auth
+    s.episode!.walls++
+    if (first) this.tellWall()
     this.closeSpanIfIdle('interrupted')
     this.log('warn', `${j.id}: usage limit: ${back.length} job(s) wait, reset ${iso}, next timed probe ${this.iso(this.nextWallProbe())}`)
-    this.changed()
+    if (first) this.transition()
+    else { this.changed(); this.publishWall() }
     this.armWallCheck()
     this.alertsWaiting.clear()                                     // peek re-lists them under the new rules
     if (this.cfg.wallForward) void this.forwardQueued().then(() => this.pump())
     else queueMicrotask(() => this.pump())                         // recover() may still be walking the jobs
     if (this.take?.canReceive) this.peek?.reset()                  // what waits in Onsen is looked at again (WALL_FORWARD takes it on)
   }
-  private clearWall(j: Job): void {
-    this.log('info', `${j.id}: the usage limit has lifted (${j.wall_probe})`)
-    this.wallNotice('clear', `✅ ${this.cfg.agent} 的 Codex 用量上限解除，已恢復處理排隊的工作。`)
+  private tellWall(note = ''): void {
+    const s = this.state, ep = s.episode!
+    if (ep.told) return
+    ep.told = true
+    this.wallNotice('enter', `⚠️ ${this.cfg.agent} 的 ${this.name} 用量到上限了。${note}工作已保留，預計台北時間 ${taipei(s.walled_until!)} 重試。新訊息和 Call 也會觸發重試。`)
+  }
+  private clearWall(by: 'ok_turn' | 'probe_retry'): void {
+    const s = this.state, ep = s.episode!
+    this.log('info', `usage limit lifted (${by})`)
+    ep.cleared_by = by
+    ep.cleared_at = this.iso()
+    ep.confirmed_at = by === 'ok_turn' ? ep.cleared_at : undefined
+    ep.blind_at = undefined
+    this.wallNotice('clear', `✅ ${this.cfg.agent} 的 ${this.name} 用量上限解除，已恢復處理排隊的工作。`)
     clearTimeout(this.wallTimer)
-    const s = this.state
     s.walled_until = s.walled_since = s.walled_note = s.wall_last_at = s.wall_auth = null
     for (const x of s.jobs) x.wall_probe = undefined
+    this.transition()
     if (this.take?.canReceive) this.peek!.reset()
   }
   /** The bridge updates its existing status pin from observation(). Only the two transitions need messages. */
@@ -1903,7 +1946,8 @@ export class CodexRunner {
       this.log('warn', `usage limit ${event}: no ONSEN_OWNER or CODEX_RUNNER_REPORT_CONVERSATION for the notice`)
       return
     }
-    const episode = this.state.walled_since ?? this.state.walled_until
+    const ep = this.state.episode!
+    const episode = ep.id + (event === 'clear' ? ':' + ep.cleared_at : '')
     ;(this.state.wall_notices ??= []).push({ ...(owner ? { to: owner } : { conversation_id: reportConversation! }),
       sender: 'system:alert', body, idem_key: `codex:wall:${agent}:${episode}:${event}`, sent_at: this.iso() })
     queueMicrotask(() => void this.flushWallNotices()) // changed() saves the transition before the first send
@@ -1940,13 +1984,13 @@ export class CodexRunner {
   /** send it on and settle the original; false: not sent */
   private async forwardOne(itemId: string, from: string, kind: string, callId: string | null, at: string, text: string): Promise<boolean> {
     const to = this.cfg.wallForward!, until = this.state.walled_until ?? ''
-    const body = [`〔轉給你：原收件人 ${this.cfg.agent}，它的 Codex 用量到上限（到 ${until}）〕`,
+    const body = [`〔轉給你：原收件人 ${this.cfg.agent}，它的 ${this.name} 用量到上限（到 ${until}）〕`,
       `原寄件人 ${from}（${kind === 'alert' ? '警報' : '呼叫'}${callId ? ` Call ${callId}` : ''}，${at.slice(0, 16).replace('T', ' ')}Z）`, '', text].join('\n')
     let r: Answer = null
     try { r = await this.onsen.req('POST', '/send', { to, kind: 'peer_call', dedupe: `wall-forward:${itemId}`, payload: { text: cut(body, SEND_TEXT_MAX) } }) } catch (e) { this.stats.last_error = String(e) }
     if (r?.status !== 200) { this.log('warn', `item ${itemId}: forward to ${to}: ${r ? `HTTP ${r.status} ${JSON.stringify(r.json?.detail ?? '').slice(0, 160)}` : 'no answer'}; left waiting`); return false }
     const seq = r.json?.results?.[0]?.seq ?? r.json?.results?.[0]?.call_id ?? ''
-    await this.settleUnrun(itemId, callId, `（codex-runner）${this.cfg.agent} 的 Codex 用量到上限（到 ${until}），這一件轉給 ${to}${seq ? `（#${seq}）` : ''}處理。`,
+    await this.settleUnrun(itemId, callId, `（codex-runner）${this.cfg.agent} 的 ${this.name} 用量到上限（到 ${until}），這一件轉給 ${to}${seq ? `（#${seq}）` : ''}處理。`,
       `codex-runner: forwarded to ${to} during the usage limit`)
     ;(this.state.wall_forwarded ??= []).push({ at: this.iso(), from, kind, call_id: callId, line: cut(text.split('\n').find(l => l.trim()) ?? '', 120), to, until })
     this.log('info', `item ${itemId}: ${kind}${callId ? ` Call ${callId}` : ''} from ${from} forwarded to ${to} (usage limit)`)
@@ -2124,7 +2168,7 @@ export class CodexRunner {
     if (this.state.wall_forwarded?.length && (!this.walled() || j.wall_probe)) {
       const w = this.state.wall_forwarded
       j.own_text ??= j.text
-      j.text = [`〔你的 Codex 用量到上限那段時間（到 ${w[0]!.until}），runner 把 ${w.length} 件轉給 ${w[0]!.to} 處理〕`,
+      j.text = [`〔你的 ${this.name} 用量到上限那段時間（到 ${w[0]!.until}），runner 把 ${w.length} 件轉給 ${w[0]!.to} 處理〕`,
         ...w.map(f => `- ${f.at.slice(0, 16).replace('T', ' ')}Z ${f.from} 的${f.kind === 'alert' ? '警報' : '呼叫'}${f.call_id ? ` Call ${f.call_id}` : ''}：${f.line}`), '', j.text].join('\n')
       j.wall_list = w.length
     }
@@ -2446,6 +2490,9 @@ export class CodexRunner {
     let child: ChildProcess
     try {
       mkdirSync(join(this.tmuxDir(j), 'tmp'), { recursive: true, mode: 0o700 })
+      j.run_auth = loginIdentity(this.cfg)
+      j.run_model = this.cfg.model
+      j.run_walls = this.state.episode?.walls
       child = spawn(this.cfg.engine === 'agy' ? this.cfg.agyBin : this.cfg.codexBin, this.argv(j), { cwd: j.dir!, detached: true, stdio: ['ignore', out, err], env: this.childEnv(j) })
     } finally { closeSync(out); closeSync(err) }
     j.pid = child.pid ?? null
@@ -2554,14 +2601,21 @@ export class CodexRunner {
     }
     this.tmuxCleanup(j)                                             // after the one #dev continuation above: the job is over now
     this.later(this.cfg.killGraceMs + 1_000, () => this.reapStrays(j))   // after the group's SIGKILL: what left the group (Call 1197)
-    const wall = !agy && code !== 0 ? usageWall(ev.error, this.now()) : null
-    if (wall) return this.hitWall(j, wall, ev.error ?? '')         // the account's limit: the job waits, it did not fail
+    const wall = !ev.completed ? usageWall(ev.error, this.now()) : null
+    if (wall) return this.hitWall(j, wall)         // the account's limit: the job waits, it did not fail
     const adopted = code === null && signal === null && !j.why
     const noLast = !!j.mail && !last                                // WO-240: a mail run that left no last message has nothing to reply: failed
-    const ok = !j.timed_out && !j.why && !noLast && (!agy || agy.completed) && (adopted ? ev.completed && !!last : code === 0)
-    // A pre-wall run finishing late says nothing about the account now. A real non-limit reply
-    // releases the queue, even if this particular job failed. A spawn error or lost process cannot.
-    if (j.wall_probe && (ok || ev.error)) this.clearWall(j)
+    const ok = !ev.failed && !j.timed_out && !j.why && !noLast && (!agy || agy.completed) && (adopted ? ev.completed && !!last : code === 0)
+    // Only a completed turn on the login and model we still use can release other jobs.
+    const fresh = j.run_auth === loginIdentity(this.cfg) && j.run_model === this.cfg.model
+    if (ok && ev.completed && fresh) {
+      const ep = this.state.episode
+      if (j.wall_probe && ep && ep.walls === j.run_walls && this.walled()) this.clearWall('ok_turn')
+      else if (ep?.cleared_by === 'probe_retry' && !ep.confirmed_at && ep.walls === j.run_walls) {
+        ep.confirmed_at = this.iso()
+        this.publishWall()
+      }
+    }
     if (ok) {
       if (j.wall_list) this.state.wall_forwarded = j.wall_list === true ? [] : this.state.wall_forwarded?.slice(j.wall_list)
       j.outcome = 'completed'

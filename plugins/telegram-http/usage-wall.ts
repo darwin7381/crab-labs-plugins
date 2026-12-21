@@ -22,6 +22,8 @@ export function personCanProbe(lastWallMs: number | null | undefined, now = Date
 export const CACHE_MS = 5_000
 
 export type WallState = {
+  /** CLI runners deliver their own durable notices through Onsen. */
+  runner?: boolean
   walled: boolean
   episode: string
   since: string | null
@@ -64,6 +66,7 @@ function toState(st: any, key: string): WallState {
   const transcript = toMs(st.last_transcript_wall), hook = toMs(st.last_wall_at)
   const lastWallMs = st.in_wall && transcript != null && hook != null ? Math.max(transcript, hook) : transcript ?? hook
   return {
+    ...(st.writer === 'codex-runner' ? { runner: true } : {}),
     walled: st.in_wall === true, episode: st.episode, since: str(st.since), kind: str(st.kind), text: str(st.text),
     resets_at: str(st.resets_at), cleared_at: str(st.cleared_at), cleared_by: str(st.cleared_by), agent: str(st.agent),
     tmux: str(st.tmux), session: str(st.session), key, sinceMs: toMs(st.since), clearedMs: toMs(st.cleared_at),
@@ -244,7 +247,7 @@ export class WallAlerts {
   }
 
   tick(w: WallState | null, notify: (text: string) => void = this.o.notify ?? (() => {})): 'enter' | 'clear' | null {
-    if (!w || takeModeActive(this.o.takeMode) || this.o.takeMode?.checking) return null
+    if (!w || w.runner || takeModeActive(this.o.takeMode) || this.o.takeMode?.checking) return null
     const now = this.o.now?.() ?? Date.now()
     const db = this.load()
     const rec = db[w.episode]
