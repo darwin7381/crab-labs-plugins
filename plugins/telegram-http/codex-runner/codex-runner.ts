@@ -75,7 +75,7 @@ import { redact } from '../duty-officer.ts'
 import { ObservationAccepts, featureOn } from '../onsen-accepts.ts'
 import { BridgeSwitch } from '../onsen-connector.ts'
 import { fleetConfigApplied, switchOn } from '../fleet-config.ts'
-import { TakeMode } from '../onsen-take.ts'
+import { TakeMode, deliveryMode } from '../onsen-take.ts'
 import { ItemPeek, itemRef, type InboxItem } from '../onsen-items.ts'
 import { ItemReceiver, type ClaimStore } from '../onsen-receive.ts'
 import { RunnerItems, type ItemsState } from './items.ts'
@@ -559,6 +559,10 @@ export type Job = {
 /** one Codex session: an agent's thread (key t:<thread>) or a person's conversation (key say:<chat>: the page's say rows and that chat's
  *  person_message items alike, one conversation; conv:<conversation id> for a person_message with no client chat) */
 export type Sess = { dir: string; conversation_id: string | null; session_id: string | null; runs: number; thread: string | null; first_number: number | null }
+type Forward = {
+  item_id: string; call_id: string | null; job?: string; to: string; dedupe: string
+  from: string; kind: string; until: string; body: string; line: string; receipt?: string
+}
 export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, Sess>; says: string[]
   span: { id: string; started_at: string; trigger: any } | null; last_turn: { id: string; outcome: 'done' | 'failed' | 'interrupted'; ended_at: string } | null
   idle_since: string | null; last_activity_at: string | null
@@ -570,6 +574,7 @@ export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, S
   /** Saved with the transition. A lost acknowledgement replays the exact same Onsen write. */
   wall_notices?: Array<{ to?: string; conversation_id?: string; sender: 'system:alert'; body: string; idem_key: string; sent_at: string }>
   /** CODEX_RUNNER_WALL_FORWARD: what was forwarded while walled (listed at the start of the first run after) */
+  forwards?: Record<string, Forward>
   wall_forwarded?: Array<{ at: string; from: string; kind: string; call_id: string | null; line: string; to: string; until: string }> } & ItemsState
 const BUSY: ReadonlySet<JobState> = new Set(['starting', 'running', 'finishing'])
 const OPEN: ReadonlySet<JobState> = new Set(['lookup', 'queued', 'held', 'forwarding', 'starting', 'running', 'finishing'])
@@ -942,7 +947,9 @@ export class CodexRunner {
   private sendingWallNotices = false
   private rotating?: { ep: Episode; refused: State['wall_auth'] }
   private checking?: { ep: Episode; auth: string | null; model: string | null; walls: number }
+  private deferred = new Set<string>()
   private forwarding = new Set<string>()
+  private sendingForwards = new Set<string>()
   private reporting = new Set<string>()
   private stopped = false
   private formsLoop: Promise<void> | null = null
@@ -977,7 +984,7 @@ export class CodexRunner {
     this.inbox = new OnsenInbox({ file: join(cfg.stateDir, 'onsen-inbox.json'), log: (l, m) => this.log(l, m) })
     this.puller = new OnsenPuller({ req: (m, p, b, t) => this.onsen.req(m, p, b, t), base: cfg.base, inbox: this.inbox, host: cfg.host,
       deliver: it => this.deliver(it), log: (l, m) => this.log(l, m), waitS: cfg.waitS })
-    this.items = new RunnerItems({ state: () => this.state, save: () => this.save(), req: (m, p, b, t) => this.onsen.req(m, p, b, t),
+    this.items = new RunnerItems({ state: () => this.state, mode: () => this.take, save: () => this.save(), req: (m, p, b, t) => this.onsen.req(m, p, b, t),
       log: (l, m) => this.log(l, m), now: cfg.now, retryMs: cfg.retryMs, changed: () => { if (!this.stopped) this.obs.update(this.observation()) },
       drained: () => { if (this.take?.canReceive) this.peek!.reset() } })
     if (cfg.take) {
@@ -1654,6 +1661,8 @@ export class CodexRunner {
       this.log('info', `onsen take: ${this.cfg.agent} takes Items (${this.items.pending() ? 'the reports kept from before go first' : 'nothing kept to report'})`)
       void this.items.flush()
       this.peek!.reset()
+      this.retryForwards()
+      this.pump()
     } else this.peek?.stop()
     if (!this.stopped) this.changed()
   }
@@ -1693,6 +1702,14 @@ export class CodexRunner {
     if (rec && row.version <= rec.version) return  // a listing older than this runner's own take (every change after it raised the version)
     const settled = rec?.end === 'completed' || rec?.end === 'not_applied'      // not_taken: handed back on purpose, taken as new below
     if (rec) this.items.lose(row.id)                // held before: that claim is gone (the row is waiting); taken again below
+    const pending = this.state.forwards?.[row.id]
+    if (pending) {
+      if ((await this.takeRows([row])).has(row.id)) {
+        this.items.takeGiven(row.id)
+        await this.reconcile(pending)
+      }
+      return
+    }
     if (rec && (rec.job || settled)) {
       const job = rec.job ? this.state.jobs.find(j => j.id === rec.job) : undefined
       const runs = job && this.carrier(job)                     // a merged message: the run it joined reports it
@@ -1701,6 +1718,7 @@ export class CodexRunner {
       if (job && runs && OPEN.has(runs.state)) {
         this.log('warn', `item ${row.id} (${job.id}${runs !== job ? ` in ${runs.id}` : ''}) came back waiting (${row.reason ?? change ?? 'its claim lapsed'}): taken again for the same job, no second one`)
         if (BUSY.has(runs.state)) this.items.report(row.id, 'in_session', { session_id: 'main' })
+        this.pump()
         return
       }
       // its job is over (or it never had one): Onsen gave back what is done; completed again, never run twice (CONTRACT §4b 舊資料)
@@ -1831,6 +1849,8 @@ export class CodexRunner {
     if (callId) for (let k = 0; k < 3; k++) {
       let r: Answer = null
       try { r = await this.onsen.req('PUT', `/v1/calls/${encodeURIComponent(callId)}/state`, { result: { body: { format: 'markdown', text } } }) } catch (e) { this.stats.last_error = String(e) }
+      if (this.stopped) return
+      if (this.state.forwards?.[itemId] && r?.status !== 200) return
       if (r && r.status < 500) {
         if (r.status !== 200) this.log('warn', `Call ${callId}: its note not taken (HTTP ${r.status}); completed anyway`)
         break
@@ -2150,30 +2170,59 @@ export class CodexRunner {
       }
     } finally { this.sendingWallNotices = false }
   }
-  /** CODEX_RUNNER_WALL_FORWARD: a critical alert sent while walled goes directly to the forward member as a Call; the original's
-   *  result says so and its Item is completed. Not sent (no answer, a refusal): the row goes back to waiting */
   private async forwardRow(row: InboxItem): Promise<void> {
     if (!(await this.takeRows([row])).has(row.id)) return
     const given = this.items.takeGiven(row.id) ?? row
-    const text = String((given.payload ?? {}).text ?? '')
-    if (await this.forwardOne(given.id, given.from, given.kind, given.call_id ?? null, given.created_at ?? this.iso(), text)) return
-    this.items.report(given.id, 'not_taken', { note: 'codex-runner: the forward during the usage limit did not go; waiting again' })
+    await this.forwardOne(given.id, given.from, given.kind, given.call_id ?? null, given.created_at ?? this.iso(),
+      String((given.payload ?? {}).text ?? ''))
   }
-  /** send it on and settle the original; false: not sent */
-  private async forwardOne(itemId: string, from: string, kind: string, callId: string | null, at: string, text: string): Promise<boolean> {
+
+  /** Record the destination, dedupe key and exact payload before the first
+   * send. From here on the item can only reconcile that one delivery. */
+  private async forwardOne(itemId: string, from: string, kind: string, callId: string | null, at: string, text: string, job?: Job): Promise<void> {
     const to = this.cfg.wallForward!, until = this.state.walled_until ?? ''
     const body = [`〔轉給你：原收件人 ${this.cfg.agent}，它的 ${this.name} 用量到上限（到 ${until}）〕`,
       `原寄件人 ${from}（${kind === 'alert' ? '警報' : '呼叫'}${callId ? ` Call ${callId}` : ''}，${at.slice(0, 16).replace('T', ' ')}Z）`, '', text].join('\n')
-    let r: Answer = null
-    try { r = await this.onsen.req('POST', '/send', { to, kind: 'peer_call', dedupe: `wall-forward:${itemId}`, payload: { text: cut(body, SEND_TEXT_MAX) } }) } catch (e) { this.stats.last_error = String(e) }
-    if (r?.status !== 200) { this.log('warn', `item ${itemId}: forward to ${to}: ${r ? `HTTP ${r.status} ${JSON.stringify(r.json?.detail ?? '').slice(0, 160)}` : 'no answer'}; left waiting`); return false }
-    const seq = r.json?.results?.[0]?.seq ?? r.json?.results?.[0]?.call_id ?? ''
-    await this.settleUnrun(itemId, callId, `（codex-runner）${this.cfg.agent} 的 ${this.name} 用量到上限（到 ${until}），這一件轉給 ${to}${seq ? `（#${seq}）` : ''}處理。`,
-      `codex-runner: forwarded to ${to} during the usage limit`)
-    ;(this.state.wall_forwarded ??= []).push({ at: this.iso(), from, kind, call_id: callId, line: cut(text.split('\n').find(l => l.trim()) ?? '', 120), to, until })
-    this.log('info', `item ${itemId}: ${kind}${callId ? ` Call ${callId}` : ''} from ${from} forwarded to ${to} (usage limit)`)
-    this.save()
-    return true
+    const pending = this.state.forwards ??= {}
+    pending[itemId] ??= { item_id: itemId, call_id: callId, job: job?.id, to, from, kind, until,
+      dedupe: `wall-forward:${itemId}`, body: cut(body, SEND_TEXT_MAX), line: cut(text.split('\n').find(l => l.trim()) ?? '', 120) }
+    if (job) job.state = 'forwarding'
+    if (this.save()) await this.reconcile(pending[itemId]!)
+  }
+
+  private async reconcile(intent: Forward): Promise<void> {
+    const { item_id: id, call_id: callId, to, from, kind, until, line, dedupe } = intent
+    if (this.stopped || this.sendingForwards.has(id) || this.state.forwards?.[id] !== intent) return
+    this.sendingForwards.add(id)
+    try {
+      if (!intent.receipt) {
+        if (!await this.authorized([intent])) return
+        const r = await this.onsen.req('POST', '/send', { to, kind: 'peer_call', dedupe, payload: { text: intent.body } }).catch(() => null)
+        const result = r?.json?.results?.[0]
+        const seq = result?.seq ?? result?.call_id
+        if (this.stopped || r?.status !== 200 || (result?.to && result.to !== to) || !seq) return
+        intent.receipt = String(seq)
+        if (!this.save()) return
+      }
+      if (!this.items.ended(id)) {
+        if (!await this.authorized([intent])) return
+        await this.settleUnrun(id, callId, `（codex-runner）${this.cfg.agent} 的 ${this.name} 用量到上限（到 ${until}），這一件轉給 ${to}（#${intent.receipt}）處理。`,
+          `codex-runner: forwarded to ${to} during the usage limit`)
+        if (!this.items.ended(id)) return
+      }
+      const j = this.state.jobs.find(x => x.id === intent.job)
+      if (j) { j.state = 'skipped'; j.why = `用量上限期間轉給 ${to}` }
+      ;(this.state.wall_forwarded ??= []).push({ at: this.iso(), from, kind, call_id: callId, line, to, until })
+      delete this.state.forwards![id]
+      this.changed(j)
+    } finally {
+      this.sendingForwards.delete(id)
+      if (this.state.forwards?.[id] === intent) this.later(this.cfg.retryMs, () => void this.reconcile(intent))
+    }
+  }
+  private retryForwards(): void {
+    if (!this.take?.canReceive) return
+    for (const intent of Object.values(this.state.forwards ?? {})) void this.reconcile(intent)
   }
   /** CODEX_RUNNER_WALL_FORWARD, when the limit is hit: the Calls and alerts already taken and waiting to start go on too (the member's own wakes,
    *  schedules and mail stay) */
@@ -2185,8 +2234,8 @@ export class CodexRunner {
     try {
       for (const x of pending) {
         if (this.stopped || x.state !== 'queued') continue
-        if (!(await this.forwardOne(x.item_id!, x.caller ?? '?', x.kind === 'alert' ? 'alert' : 'call', x.call_id ?? null, x.received_at, x.own_text ?? x.text))) continue
-        x.state = 'skipped'; x.why = `用量上限期間轉給 ${this.cfg.wallForward}`; this.changed(x)
+        await this.forwardOne(x.item_id!, x.caller ?? '?', x.kind === 'alert' ? 'alert' : 'call',
+          x.call_id ?? null, x.received_at, x.own_text ?? x.text, x)
       }
     } finally {
       for (const x of pending) this.forwarding.delete(x.id)
@@ -2231,7 +2280,9 @@ export class CodexRunner {
     // and a person's message, a Call, a mail before the member's own wakes (12-20 20:1xZ: Nestor's release order behind 17 wakes)
     const low = (j: Job) => j.kind === 'alert' || j.kind === 'scheduled'
     const order = this.cfg.priority ? [...this.state.jobs.filter(j => !low(j) && !j.wake), ...this.state.jobs.filter(j => !!j.wake), ...this.state.jobs.filter(low)] : this.state.jobs
-    const canOffer = (j: Job) => j.state === 'queued' && !keys.has(j.key)
+    const canOffer = (j: Job) => j.state === 'queued' && !keys.has(j.key) && !this.deferred.has(j.id)
+      && !this.forwarding.has(j.id) && (!j.item_id || (this.take?.canReceive && this.items.owns(j.item_id)))
+      && (!this.take || this.take.canReceive || this.legacyOn)
     const fresh = restart?.state === 'queued' ? restart
       : wall && order.find(j => canOffer(j) && (j.wall_probe || (j.wall_fresh && this.programCanProbe())))
     if (due && free > 0 && !grant && !fresh && !ep?.blind_at) {
@@ -2246,7 +2297,7 @@ export class CodexRunner {
     }
     for (const j of fresh ? [fresh] : order) {
       if (free <= 0) break
-      if (j.state !== 'queued' || keys.has(j.key)) continue
+      if (!canOffer(j)) continue
       if (wall) {
         if (!due && !fresh) continue
         j.wall_probe = due ?? 'probe_retry'
@@ -2377,6 +2428,40 @@ export class CodexRunner {
     for (const x of more) { x.state = 'skipped'; x.why = `併入 ${j.id}`; x.merged_into = j.id; x.started_at = this.iso(); this.changed(x) }
     this.log('info', `${j.id}: ${more.length} queued job(s) of this session join this run: ${more.map(x => `${x.id} (${this.turnKind(x)}${x.call_id ? ` Call ${x.call_id}` : ''})`).join(', ')}`)
   }
+  private participants(j: Job): Job[] {
+    return [j, ...(j.merged ?? []).map(id => this.state.jobs.find(x => x.id === id)!).filter(Boolean)]
+  }
+
+  private async authorized(rows: Array<Pick<Job, 'item_id' | 'call_id' | 'wake'>>): Promise<boolean> {
+    const mode = this.take
+    if (this.stopped || (mode && !mode.canReceive && !this.legacyOn)) return false
+    const listed = mode?.canReceive
+    if (listed) {
+      const check = await deliveryMode(mode.req, mode.path, mode.connector)
+      if (!check.take) { mode.unconfirmed(check.response); return false }
+    }
+    const guards = await Promise.all(rows.map(async x => {
+      if (x.call_id) {
+        const c = await this.callRecord(x.call_id)
+        if (!c || !['queued', 'accepted', 'running'].includes(c.state) || c.result ||
+          (c.recipient && c.recipient !== this.cfg.agent)) return null
+      }
+      if (x.item_id) return listed ? this.items.verifyLease(x.item_id, mode!) : null
+      if (listed && x.call_id && !x.wake) return null
+      return () => true
+    }))
+    return !this.stopped && (!listed || !!mode?.canReceive) && guards.every(test => test?.())
+  }
+
+  private deferLaunch(j: Job): void {
+    if (this.stopped) return
+    j.state = 'queued'
+    this.deferred.add(j.id)
+    this.closeSpanIfIdle('interrupted')
+    this.changed(j)
+    this.later(this.cfg.retryMs, () => { this.deferred.delete(j.id); this.pump() })
+  }
+
   /** accept → folder and attachments → running → codex */
   private async begin(j: Job): Promise<void> {
     j.state = 'starting'
@@ -2391,6 +2476,7 @@ export class CodexRunner {
       j.wall_list = w.length
     }
     else if (j.wake && !j.continuation && !j.wall_probe) this.mergeWakes(j)
+    if (this.participants(j).some(x => x.item_id) && !await this.authorized(this.participants(j))) return this.deferLaunch(j)
     // WO-212: the Item is in the session now (its Call reads running); the messages merged into this run with it
     for (const x of [j, ...(j.merged ?? []).map(id => this.state.jobs.find(y => y.id === id))]) if (x?.item_id) this.items.report(x.item_id, 'in_session', { session_id: 'main' })
     this.openSpan(j)
@@ -2405,6 +2491,7 @@ export class CodexRunner {
       const conv = await this.session(j)
       if (j.source === 'call') {
         const ok = await this.callState(j, 'accepted')
+        if (ok === 'retry') return this.deferLaunch(j)
         if (ok === 'gone') { j.state = 'skipped'; j.why = 'the Call is over (cancelled, or done elsewhere) before it started'; this.log('info', `${j.id}: ${j.why}`); this.after(j); return }
       }
       j.dir = conv.dir
@@ -2426,9 +2513,12 @@ export class CodexRunner {
       if (this.stopped) return                                      // stopping: still 'starting' on disk, queued again at the next start
       const notReady = codexHomeReady(this.cfg)                     // Codex's own home missing: this item fails with the note, never runs elsewhere
       if (notReady) throw new Error(notReady)
-      if (j.source === 'call') await this.callState(j, 'running')
+      if (j.source === 'call') {
+        if (await this.callState(j, 'running') !== 'ok') return this.deferLaunch(j)
+      }
       else void this.facts(j, ['in_session', 'seen'])
       if (this.stopped) return
+      if (!await this.authorized(this.participants(j))) return this.deferLaunch(j)
       this.spawnRun(j)
     } catch (e) {
       this.log('error', `${j.id}: could not start: ${e instanceof Error ? e.message : e}`)
@@ -2832,8 +2922,12 @@ export class CodexRunner {
       j.text = `時間到了（${dur(this.limit(j))}），你被停下來了。請在同一個分支接著把剩下的做完，做完照原本的格式回覆（commit 清單、跑過的、跑不了的、要負責人定的）。`
       j.started_at = this.iso()
       this.log('info', `${j.id}: #dev stopped at its limit: going on once in the same session (run ${j.n})`)
+      j.state = 'starting'
       this.changed(j)
-      this.spawnRun(j)
+      void this.authorized(this.participants(j)).then(ok => {
+        if (ok) this.spawnRun(j)
+        else { this.hold(j, '無法確認接續工作的租約，請核對。'); this.changed(j) }
+      })
       return
     }
     this.tmuxCleanup(j)                                             // after the one #dev continuation above: the job is over now
@@ -3402,10 +3496,11 @@ export class CodexRunner {
   /** what the last process left: a job half started goes back to the queue; a run still going is followed; one gone is settled; reports go again */
   recover(): void {
     let n = 0
+    this.retryForwards()
     // WO-212: an open claim whose job is not on disk (stopped between the take and the job): handed back (not_taken), taken again as new;
     // one whose job is over but whose report never went (its claim was lapsed then): completed now
     for (const [id, r] of Object.entries(this.state.items ?? {})) {
-      if (r.end || r.lost) continue
+      if (r.end || r.lost || this.state.forwards?.[id]) continue
       const j = r.job ? this.state.jobs.find(x => x.id === r.job) : undefined
       if (!j) {
         this.log('warn', `item ${id}: held with no job (the last process stopped between the take and the job): not_taken, taken again`)

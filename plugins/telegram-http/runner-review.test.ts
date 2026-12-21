@@ -96,6 +96,7 @@ function fixture(engine='codex') {
     writeFileSync(login,'private')
     writeFileSync(join(cfg.codexHome,'config.toml'),'model = "free"')
   }
+  cfg.take = true
   cfg.log = () => {}
   cfg.tmuxBin = null
   cfg.adoptPollMs = 25
@@ -107,9 +108,18 @@ function fixture(engine='codex') {
   const open = () => {
     const r: any = new CodexRunner(cfg)
     runners.push(r)
+    r.take.checking = false
+    r.peek.reset = () => {}
+
     r.onsen.req = async (method:string, path:string, body:any) => {
       calls.push([method,path,body])
       if (path === '/messages') notice.push(body)
+      if (path.includes('/items?')) return {status:200,json:{items:[],changed_after:iso(),as_of:iso()}}
+      if (method === 'GET' && path.startsWith('/v1/items/')) {
+        const id=path.split('/').at(-1)!
+        return {status:200,json:{as_of:iso(),data:{id,state:'claimed',member:'review',claim:{
+          id:r.items.rec(id)?.claim,connector:r.take.connector,expires_at:far}}}}
+      }
       if (method === 'GET' && path.startsWith('/v1/calls/')) return {status:200,json:{data:{state:'running'}}}
       return ack
     }
@@ -525,4 +535,27 @@ test('P0-4 rotation waits for every other job in this runner', async () => {
   expect(existsSync(join(f.home,'attempted'))).toBe(false)
   await until(()=>slow.state==='done')
   await until(()=>existsSync(join(f.home,'attempted')))
+})
+
+for (const problem of ['expired','offline','changed','closed']) test('R13 blocks launch and forward on '+problem,async()=>{
+  const f=fixture(), r=f.open(), j=f.queue(r,'act stale')
+  const req=r.onsen.req
+  r.onsen.req=async(m:string,p:string,b:any)=>{
+    const res=await req(m,p,b)
+    if (p.startsWith('/v1/items/') && m==='GET') {
+      if (problem==='offline') return null
+      if (problem==='expired') res.json.data.claim.expires_at=iso(Date.now()-5000)
+      if (problem==='changed') res.json.data.claim.id='elsewhere'
+    }
+    if (p.startsWith('/v1/calls/') && m==='GET' && problem==='closed') res.json.data.state='completed'
+    return res
+  }
+  r.pump()
+  await Bun.sleep(120)
+  expect(f.effects()).toHaveLength(0)
+  expect(j.state).toBe('queued')
+  f.wall(r)
+  f.cfg.wallForward='peer'
+  await r.resolveWall()
+  expect(f.calls.some(x=>x[1]==='/send')).toBe(false)
 })

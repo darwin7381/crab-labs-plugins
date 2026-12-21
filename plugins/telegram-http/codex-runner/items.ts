@@ -15,6 +15,7 @@
 //             claim whose terminal report has not landed yet.
 //   lost      a held Item seen `waiting` again (its lease ran out while the runner was away): lose() marks it, so ItemReceiver takes it
 //             again; taken() then moves the same ledger row (and its job) to the new claim.
+import type { TakeMode } from '../onsen-take.ts'
 import type { InboxItem, ItemRef } from '../onsen-items.ts'
 import type { Outcome, ReportFields } from '../onsen-receive.ts'
 
@@ -50,7 +51,7 @@ export class RunnerItems {
   private stopped = false
   /** the row as the take gave it (its payload, its claim), until the runner made it a job */
   private given = new Map<string, InboxItem>()
-  constructor(private o: { state: () => ItemsState; save: () => void; req: ItemReq; log: Log; now?: () => number
+  constructor(private o: { state: () => ItemsState; mode?: () => TakeMode | null; save: () => void; req: ItemReq; log: Log; now?: () => number
     /** the first retry's delay (2 s, doubling to 60 s; tests shorten it) */
     retryMs?: number
     /** the observation and the queue changed (a claim taken or settled) */
@@ -71,8 +72,26 @@ export class RunnerItems {
 
   // ------------------------------------------------------------------ ClaimStore (the subset ItemReceiver uses)
   blocked(): boolean { return this.lines.length > 0 }
-  needsConfirmation(_id: string): boolean { return false }
-  async confirmLease(_id: string): Promise<boolean> { return true }
+  needsConfirmation(id: string): boolean { return this.owns(id) }
+  async confirmLease(id: string): Promise<boolean> {
+    const mode = this.o.mode?.()
+    return !!mode && !!(await this.verifyLease(id, mode))?.()
+  }
+
+  /** Recheck the local claim at the point of use too. Subtract the whole
+   * request duration from the server's remaining lease, independent of clock skew. */
+  async verifyLease(id: string, mode: TakeMode): Promise<(() => boolean) | null> {
+    if (!mode.canReceive || !this.owns(id)) return null
+    const rec = this.recs[id]!
+    const start = performance.now()
+    const r = await this.o.req('GET', '/v1/items/' + encodeURIComponent(id), undefined, 5000).catch(() => null)
+    const row: InboxItem = r?.json?.data
+    if (r?.status !== 200 || row?.id !== id || row.member !== mode.member || row.state !== 'claimed'
+        || row.claim?.id !== rec.claim || row.claim.connector !== mode.connector) return null
+    const expiry = Math.min(Date.parse(row.claim.expires_at), row.expires_at ? Date.parse(row.expires_at) : Infinity)
+    const deadline = start + expiry - Date.parse(r.json.as_of)
+    return () => mode.canReceive && this.recs[id] === rec && this.owns(id) && performance.now() < deadline
+  }
   waitingForMainCall(_id: string): boolean { return false }
   taken(row: InboxItem, _ref: ItemRef): void {
     const claim = row.claim!
