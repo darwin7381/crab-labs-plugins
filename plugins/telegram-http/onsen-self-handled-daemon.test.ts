@@ -10,7 +10,7 @@ import { test, expect, afterAll, beforeAll } from 'bun:test'
 import { mkdtempSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { spawnSync } from 'child_process'
+import { idlePane, defaultSocket, fixtureTmux } from './test-fixtures/fixture-tmux.ts'
 import { startBotApiMock, dm, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startOnsenStandin, type OnsenStandin } from './test-fixtures/onsen-standin.ts'
 import { tgDaemonFixture, until, sleep, freePort, type TgDaemon } from './test-fixtures/tg-daemon.ts'
@@ -22,14 +22,14 @@ const JOEY = 1828
 const CRED = 'mesh_SELFHANDLEDsecretSECRETsecretSECRET1'
 const TMUX = `selfh-d-${process.pid}`
 let api: BotApiMock, onsen: OnsenStandin, d: TgDaemon, root = '', sock = ''
-const tmuxEnv = (): Record<string, string> => { const e = { ...process.env, TMUX_TMPDIR: sock } as Record<string, string>; delete e.TMUX; return e }
-const tm = (...a: string[]) => spawnSync('tmux', a, { env: tmuxEnv(), encoding: 'utf8' })
+const runTmux = fixtureTmux()
+const tm = (...a: string[]) => runTmux(defaultSocket(sock), ...a)
 
 beforeAll(async () => {
   api = startBotApiMock({}, { pollHoldMs: 300 })
   root = mkdtempSync(join(tmpdir(), 'self-handled-daemon-'))
   sock = mkdtempSync(join(tmpdir(), 'self-handled-tmux-'))
-  const made = tm('new-session', '-d', '-s', TMUX, '-x', '100', '-y', '20', 'cat')
+  const made = tm('new-session', '-d', '-s', TMUX, '-x', '100', '-y', '20', ...idlePane())
   if (made.status !== 0) throw new Error(`tmux: ${made.stderr}`)
   onsen = startOnsenStandin({ [CRED]: 'adam' }, await freePort())
   writeFileSync(join(root, 'cred'), CRED + '\n')
@@ -38,7 +38,7 @@ beforeAll(async () => {
   d = await startTgDaemon(api, root, JOEY, { GENESIS_LANES: '0', CHANNEL_BOT_TMUX_SESSION: TMUX, TMUX_TMPDIR: sock, CHANNEL_BOT_CONTROL_WAIT_MS: '300',
     ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_CREDENTIAL_FILE: join(root, 'cred'), ONSEN_PEER_LOOKUP: '0' })
 }, 40000)
-afterAll(async () => { await d?.stop(); api?.stop(); onsen?.stop(); tm('kill-server') })
+afterAll(async () => { await d?.stop(); api?.stop(); onsen?.stop() })
 
 /** what the connector said in Onsen (the answers: POST /v1/messages), with their turn */
 const outs = () => onsen.connector.filter(x => x.who === 'adam' && x.kind === 'message').map(x => x.body)

@@ -4,7 +4,7 @@ import { test, expect, describe, afterAll } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { spawnSync } from 'child_process'
+import { idlePane, defaultSocket, fixtureTmux } from './test-fixtures/fixture-tmux.ts'
 import { OnsenClient, inboundItem, outboundRecord, withSender, sendCtx, liftData, idemLine, formatFull, restartHead, behindLine } from './onsen-client.ts'
 import { editHeader, editorName, originalTime, rewriteQueued, deliverEdit, DeliveredIndex, carries, rewritten, JOEY_TG_ID } from './onsen-edit.ts'
 
@@ -291,17 +291,16 @@ describe('an edited message reaches the agent', () => {
 describe('/clear: the line first, then the keys; the button on the reply', () => {
   // tmux on its own socket dir: the machine's tmux server (every agent's TUI) is never touched
   const sock = mkdtempSync(join(tmpdir(), 'onsen-tmux-'))
-  const env = { ...process.env, TMUX_TMPDIR: sock } as Record<string, string>
-  delete env.TMUX
-  const tm = (...a: string[]) => spawnSync('tmux', a, { env, encoding: 'utf8' })
+  const runTmux = fixtureTmux()
+  const tm = (...a: string[]) => runTmux(defaultSocket(sock), ...a)
   const saved = { TMUX: process.env.TMUX, TMUX_TMPDIR: process.env.TMUX_TMPDIR }
-  afterAll(() => { tm('kill-server'); process.env.TMUX_TMPDIR = saved.TMUX_TMPDIR ?? ''; if (saved.TMUX) process.env.TMUX = saved.TMUX; if (!saved.TMUX_TMPDIR) delete process.env.TMUX_TMPDIR })
+  afterAll(() => { process.env.TMUX_TMPDIR = saved.TMUX_TMPDIR ?? ''; if (saved.TMUX) process.env.TMUX = saved.TMUX; if (!saved.TMUX_TMPDIR) delete process.env.TMUX_TMPDIR })
 
   test('WO-185: /clear is typed first, then afterClear sends the reply (its button); false or a throw: the plain reply; a failed /clear: the failure only; no hooks: as before', async () => {
     process.env.TMUX_TMPDIR = sock; delete process.env.TMUX
     const { forwardSharedTuiSlash } = await import('./channel-bot-control.ts')
     const name = `onsen-step2-${process.pid}`
-    const made = tm('new-session', '-d', '-s', name, '-x', '80', '-y', '10', 'cat')
+    const made = tm('new-session', '-d', '-s', name, '-x', '80', '-y', '10', ...idlePane())
     if (made.status !== 0) throw new Error(`tmux: ${made.stderr}`)
     const pane = () => tm('capture-pane', '-p', '-t', name).stdout
     const replies: Array<{ msg: string; opts?: any }> = []

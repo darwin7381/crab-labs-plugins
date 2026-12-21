@@ -8,7 +8,8 @@
 //              v7 (kinds absent) and v8 (kinds present) both work; the observation sends Onsen only the kinds it takes
 //   one look   pane-look.ts: the escapes stripped as `capture-pane -p` gives them; the reader shares one capture, feeds the record once per look; a
 //              real tmux capture on a PRIVATE server (-S, TMUX unset) splits scrollback from the visible rows
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
+import { fixtureTmux, idlePane } from './test-fixtures/fixture-tmux.ts'
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -288,16 +289,15 @@ describe('pane-look.ts: the one capture', () => {
     clock += 2000
     expect((await r.fresh(1000))!.seq).toBe(2); expect(n).toBe(2); expect(heard).toEqual([1, 2])
   })
+  const runTmux = fixtureTmux(afterEach)
   const HAS_TMUX = spawnSync('tmux', ['-V'], { encoding: 'utf8' }).status === 0
   test.skipIf(!HAS_TMUX || !!process.env.TMUX)('snapPaneLook on a PRIVATE tmux server (-S, TMUX unset): one run, the visible rows, the scrollback, the escapes', async () => {
     const root = mkdtempSync(join(tmpdir(), 'wo168-tmux-')), sock = join(root, 'sock')
-    if (!sock.startsWith(tmpdir())) throw new Error('refusing to run tmux outside the test socket')
-    const env: Record<string, string> = { ...process.env as Record<string, string> }; delete env.TMUX; delete env.TMUX_PANE
-    const t = (...a: string[]) => spawnSync('tmux', ['-S', sock, ...a], { encoding: 'utf8', env })
+    const t = (...a: string[]) => runTmux(sock, ...a)
     try {
-      const script = join(root, 'show.sh')
-      writeFileSync(script, `for i in $(seq 1 30); do echo "old line $i"; done; printf '\\033[2mdim\\033[22m plain\\n'; exec sleep 3600\n`)
-      expect(t('new-session', '-d', '-s', 'wo168', '-x', '80', '-y', '10', `sh ${script}`).status).toBe(0)
+      const rows = Array.from({ length: 30 }, (_, i) => 'old line ' + (i + 1))
+      const screen = [...rows, '\x1b[2mdim\x1b[22m plain', ''].join('\n')
+      expect(t('new-session', '-d', '-s', 'wo168', '-x', '80', '-y', '10', ...idlePane(screen)).status).toBe(0)
       await new Promise(r => setTimeout(r, 400))
       const l = await snapPaneLook('wo168', { socket: sock, scrollback: 60 })
       expect(l).not.toBeNull()

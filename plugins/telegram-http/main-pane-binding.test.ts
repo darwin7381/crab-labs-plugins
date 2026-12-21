@@ -1,18 +1,24 @@
-import { expect, test } from 'bun:test'
-import { execFileSync } from 'node:child_process'
+import { afterEach, expect, test } from 'bun:test'
+import { fixtureTmux, idlePane } from './test-fixtures/fixture-tmux.ts'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MainPaneBinding } from './pane-look'
 import { Registry, Streams } from './onsen-status'
 
+const runTmux = fixtureTmux(afterEach)
+function tmuxCmd(socket: string, ...args: string[]) {
+  const r = runTmux(socket, ...args)
+  if (r.status !== 0) throw Error(r.stderr)
+  return r.stdout.trimEnd()
+}
 const installed = !!Bun.which('tmux')
 test.skipIf(!installed)('the registered pane survives split and window focus changes, and rejects another server or a recreated session', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'p-'))
   const socket = join(dir, 'a'), otherSocket = join(dir, 'b')
-  const tmux = (s: string, ...args: string[]) => execFileSync('tmux', ['-S',s,'-f','/dev/null',...args], { encoding:'utf8', stdio:['ignore','pipe','pipe'] }).trimEnd()
+  const tmux = tmuxCmd
   const name = 'model-main'
-  const create = (s: string, label: string) => tmux(s, 'new-session','-d','-s',name,'-P','-F','#{pane_id} #{pane_pid}', 'printf "%s\\n" "'+label+'"; exec sleep 120')
+  const create = (s: string, label: string) => tmux(s, 'new-session','-d','-s',name,'-P','-F','#{pane_id} #{pane_pid}', ...idlePane(label + '\n'))
   try {
     const [id, pid] = create(socket, 'Fable 5.2').split(' ')
     // the pane's command prints its label after tmux returns: on a loaded machine a look taken at once saw an empty pane
@@ -20,19 +26,19 @@ test.skipIf(!installed)('the registered pane survives split and window focus cha
     const main = { sessionId:'main', pid:Number(pid), transcript:join(dir,'main.jsonl') }
     const binding = new MainPaneBinding(name, socket)
     const read = () => binding.look(main)
-    const other = tmux(socket, 'split-window','-t',id,'-P','-F','#{pane_id}','printf "Opus 5.5\\n"; exec sleep 120')
+    const other = tmux(socket, 'split-window','-t',id,'-P','-F','#{pane_id}',...idlePane('Opus 5.5\n'))
     tmux(socket, 'select-pane','-t',other)
     expect(tmux(socket,'display-message','-p','-t',name,'#{pane_id}')).toBe(other)
     let look = await read()
     expect(look?.paneId).toBe(id); expect(look?.visible).toContain('Fable 5.2')
-    tmux(socket, 'new-window','-t',name,'printf "Opus 5.5\\n"; exec sleep 120')
+    tmux(socket, 'new-window','-t',name,...idlePane('Opus 5.5\n'))
     expect(tmux(socket,'display-message','-p','-t',name,'#{pane_id}')).not.toBe(id)
     look = await read()
     expect(look?.visible).toContain('Fable 5.2'); expect(look?.visible).not.toContain('Opus')
     expect(await binding.look({...main,paneId:other})).toBeNull()
     expect(create(otherSocket, 'Opus 5.5').split(' ')[0]).toBe(id)
     expect(await new MainPaneBinding(name, otherSocket).look(main)).toBeNull()
-    tmux(socket,'new-session','-d','-s','keep-server','exec sleep 120')
+    tmux(socket,'new-session','-d','-s','keep-server',...idlePane(''))
     tmux(socket,'kill-session','-t','='+name); create(socket,'Opus 5.5')
     expect(await read()).toBeNull()
   } finally {
@@ -102,11 +108,11 @@ test('a closed, unknown or unready notification stream cannot vouch for a model 
 
 test.skipIf(!installed)('the target window checks synchronize-panes in tmux for every command and confirmation key', async () => {
   const dir = mkdtempSync(join(tmpdir(), 's-')), socket = join(dir, 's')
-  const tmux = (...args: string[]) => execFileSync('tmux', ['-S', socket, '-f', '/dev/null', ...args], { encoding: 'utf8' })
+  const tmux = (...args: string[]) => tmuxCmd(socket, ...args)
   try {
-    tmux('new-session', '-ds', 'model', 'exec cat')
-    tmux('split-window', '-t', 'model:', 'exec cat')
-    tmux('new-window', '-t', 'model:', 'exec cat')
+    tmux('new-session', '-ds', 'model', ...idlePane())
+    tmux('split-window', '-t', 'model:', ...idlePane())
+    tmux('new-window', '-t', 'model:', ...idlePane())
     const binding = new MainPaneBinding('model', socket)
     tmux('set-window-option', '-t', '%0', 'synchronize-panes', 'on')
     for (const keys of [['/model opus', 'Enter'], ['Down'], ['Enter']]) {

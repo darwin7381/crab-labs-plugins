@@ -1,7 +1,8 @@
 // session-finder.test.ts (board WO-183): the shared session finder. The listings are faked through the runner, except the last test,
 // which starts a tmux server of its own on a private socket (-S, TMUX unset) and lists it; it never touches the user's tmux server, and
 // is skipped where tmux is missing or TMUX is set.
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
+import { fixtureTmux, idlePane } from './test-fixtures/fixture-tmux.ts'
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -134,17 +135,15 @@ describe('which tmux', () => {
   })
 })
 
+const runTmux = fixtureTmux(afterEach)
 const tmuxOk = !process.env.TMUX && spawnSync('tmux', ['-V']).status === 0
 describe('a private tmux server (txmonster; -S, TMUX unset)', () => {
   test.skipIf(!tmuxOk)('listPanes and listSessions find a process in its pane', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'finder-tmux-'))
     const sock = join(dir, 's')
-    const env = { ...process.env }
-    delete env.TMUX
-    delete env.TMUX_PANE
-    const tm = (...a: string[]) => spawnSync('tmux', ['-S', sock, '-f', '/dev/null', ...a], { env, encoding: 'utf8' })
+    const tm = (...a: string[]) => runTmux(sock, ...a)
     try {
-      expect(tm('new-session', '-d', '-s', 'wo183-finder', 'sleep 60').status).toBe(0)
+      expect(tm('new-session', '-d', '-s', 'wo183-finder', ...idlePane('')).status).toBe(0)
       const panes = await listPanes({ tmuxArgs: ['-S', sock] })
       expect(panes!.length).toBe(1)
       // launchd and systemd give no UTF-8 locale: tmux then prints a tab in a format as "_" (the Mac mini install found 0 panes, 10:13Z)

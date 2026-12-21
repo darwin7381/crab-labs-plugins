@@ -8,7 +8,7 @@ import { test, expect, beforeAll, afterAll } from 'bun:test'
 import { mkdtempSync, writeFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { spawnSync } from 'child_process'
+import { bunPane, defaultSocket, fixtureTmux } from './test-fixtures/fixture-tmux.ts'
 import { startBotApiMock, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startOnsenStandin, type OnsenStandin } from './test-fixtures/onsen-standin.ts'
 import { tgDaemonFixture, freePort, until, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
@@ -36,8 +36,8 @@ process.stdin.resume()
 let root = '', sock = '', machine = '', apiN: BotApiMock, apiS: BotApiMock, onsen: OnsenStandin, named: TgDaemon, sw: TgDaemon
 const panes = { n: '', s: '' }
 const menus = { n: '', s: '' }
-const tmuxEnv = (): Record<string, string> => { const e = { ...process.env, TMUX_TMPDIR: sock } as Record<string, string>; delete e.TMUX; return e }
-const tm = (...a: string[]) => spawnSync('tmux', a, { env: tmuxEnv(), encoding: 'utf8' })
+const runTmux = fixtureTmux()
+const tm = (...a: string[]) => runTmux(defaultSocket(sock), ...a)
 const health = (d: TgDaemon) => fetch(`http://127.0.0.1:${d.port}/healthz`).then(r => r.json()) as Promise<any>
 const made = (who: string, pred: (a: any) => boolean) => [...onsen.actions.values()].filter(a => a.requested_by === who && pred(a))
 const ask = async (d: TgDaemon, request_id: string, description: string) =>
@@ -50,7 +50,7 @@ beforeAll(async () => {
   for (const k of ['n', 's'] as const) {
     panes[k] = `connact-${k}-${process.pid}`
     menus[k] = join(root, `menu-${k}.json`)
-    const r = tm('new-session', '-d', '-s', panes[k], '-x', '120', '-y', '24', process.execPath, join(root, 'fake-tui.ts'), menus[k])
+    const r = tm('new-session', '-d', '-s', panes[k], '-x', '120', '-y', '24', ...bunPane, join(root, 'fake-tui.ts'), menus[k])
     if (r.status !== 0) throw new Error(`tmux: ${r.stderr}`)
   }
   onsen = startOnsenStandin({ [CRED.n]: 'n', [CRED.s]: 's' }, await freePort())
@@ -67,7 +67,7 @@ beforeAll(async () => {
       CHANNEL_BOT_TMUX_SESSION: panes.s }),
   ])
 }, 60000)
-afterAll(async () => { await Promise.all([named?.stop(), sw?.stop()]); apiN?.stop(); apiS?.stop(); onsen?.stop(); tm('kill-server'); try { rmSync(sock, { recursive: true }) } catch {} })
+afterAll(async () => { await Promise.all([named?.stop(), sw?.stop()]); apiN?.stop(); apiS?.stop(); onsen?.stop(); try { rmSync(sock, { recursive: true }) } catch {} })
 
 test('named at start, ONSEN_ACTIONS=0: a permission prompt is one Action and a menu on its pane one Action; no Bot API call', async () => {
   expect((await health(named)).onsen.actions.on).toBe(true)

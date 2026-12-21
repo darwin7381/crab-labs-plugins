@@ -6,7 +6,7 @@ import { test, expect, beforeAll, afterAll } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { spawnSync } from 'child_process'
+import { bunPane, defaultSocket, fixtureTmux } from './test-fixtures/fixture-tmux.ts'
 import { startBotApiMock, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startOnsenStandin, type OnsenStandin } from './test-fixtures/onsen-standin.ts'
 import { tgDaemonFixture, freePort, until, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
@@ -42,8 +42,8 @@ process.stdin.on('data', (b: Buffer) => {
 draw()
 `
 let root = '', sock = '', api: BotApiMock, onsen: OnsenStandin, d: TgDaemon, pane = '', menu = '', out = ''
-const tmuxEnv = (): Record<string, string> => { const e = { ...process.env, TMUX_TMPDIR: sock } as Record<string, string>; delete e.TMUX; return e }
-const tm = (...a: string[]) => spawnSync('tmux', a, { env: tmuxEnv(), encoding: 'utf8' })
+const runTmux = fixtureTmux()
+const tm = (...a: string[]) => runTmux(defaultSocket(sock), ...a)
 const chosen = (): any[] => existsSync(out) ? readFileSync(out, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : []
 const cancelOf = (id: string) => onsen.acalls.find(c => c.method === 'POST' && c.path === `/v1/actions/${id}/cancel`)
 const made = (pred: (a: any) => boolean) => [...onsen.actions.values()].filter(a => a.requested_by === 'p' && pred(a))
@@ -53,7 +53,7 @@ beforeAll(async () => {
   sock = mkdtempSync(join(tmpdir(), 'osf-'))
   writeFileSync(join(root, 'fake-tui.ts'), FAKE_TUI)
   pane = `scrfast-${process.pid}`; menu = join(root, 'menu.json'); out = join(root, 'chosen.jsonl')
-  const r = tm('new-session', '-d', '-s', pane, '-x', '120', '-y', '24', process.execPath, join(root, 'fake-tui.ts'), menu, out)
+  const r = tm('new-session', '-d', '-s', pane, '-x', '120', '-y', '24', ...bunPane, join(root, 'fake-tui.ts'), menu, out)
   if (r.status !== 0) throw new Error(`tmux: ${r.stderr}`)
   onsen = startOnsenStandin({ [CRED]: 'p' }, await freePort())
   onsen.st.version.p = '0.35.3'
@@ -62,7 +62,7 @@ beforeAll(async () => {
   d = await startTgDaemon(api, join(root, 'p'), JOEY, { ROAMER_MODE: '1', GENESIS_LANES: '0', ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_PEER_LOOKUP: '0',
     ONSEN_CLAUDE_BIN: '/nonexistent/claude', TMUX_TMPDIR: sock, ONSEN_CREDENTIAL_FILE: join(root, 'cred'), CHANNEL_BOT_TMUX_SESSION: pane })
 }, 60000)
-afterAll(async () => { await d?.stop(); api?.stop(); onsen?.stop(); tm('kill-server'); try { rmSync(sock, { recursive: true }) } catch {} })
+afterAll(async () => { await d?.stop(); api?.stop(); onsen?.stop(); try { rmSync(sock, { recursive: true }) } catch {} })
 
 test('a prompt answered on the screen (the poll at its default 8 s): its Action is cancelled within ~5 s of the answer, its Telegram copy closed', async () => {
   expect(d.log()).toContain('startup-picker interceptor ON (poll=8s; 2s for a pane with an open Onsen Action)')

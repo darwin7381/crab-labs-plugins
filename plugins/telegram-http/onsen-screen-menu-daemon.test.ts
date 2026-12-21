@@ -11,7 +11,7 @@ import { test, expect, beforeAll, afterAll } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { spawnSync } from 'child_process'
+import { bunPane, defaultSocket, fixtureTmux } from './test-fixtures/fixture-tmux.ts'
 import { startBotApiMock, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startOnsenStandin, type OnsenStandin } from './test-fixtures/onsen-standin.ts'
 import { tgDaemonFixture, freePort, until, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
@@ -49,8 +49,8 @@ draw()
 type Pane = { name: string; menu: string; out: string }
 let root = '', sock = '', apiC: BotApiMock, apiP: BotApiMock, onsen: OnsenStandin, conn: TgDaemon, poll: TgDaemon
 const panes: Record<'c' | 'p', Pane> = {} as any
-const tmuxEnv = (): Record<string, string> => { const e = { ...process.env, TMUX_TMPDIR: sock } as Record<string, string>; delete e.TMUX; return e }
-const tm = (...a: string[]) => spawnSync('tmux', a, { env: tmuxEnv(), encoding: 'utf8' })
+const runTmux = fixtureTmux()
+const tm = (...a: string[]) => runTmux(defaultSocket(sock), ...a)
 const health = (d: TgDaemon) => fetch(`http://127.0.0.1:${d.port}/healthz`).then(r => r.json()) as Promise<any>
 const draw = (p: Pane, id: string, title: string, options: string[]) => writeFileSync(p.menu, JSON.stringify({ id, title, options }))
 const chosen = (p: Pane): any[] => existsSync(p.out) ? readFileSync(p.out, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : []
@@ -72,7 +72,7 @@ beforeAll(async () => {
   writeFileSync(join(root, 'fake-tui.ts'), FAKE_TUI)
   for (const k of ['c', 'p'] as const) {
     panes[k] = { name: `scrmenu-${k}-${process.pid}`, menu: join(root, `menu-${k}.json`), out: join(root, `chosen-${k}.jsonl`) }
-    const r = tm('new-session', '-d', '-s', panes[k].name, '-x', '120', '-y', '24', process.execPath, join(root, 'fake-tui.ts'), panes[k].menu, panes[k].out)
+    const r = tm('new-session', '-d', '-s', panes[k].name, '-x', '120', '-y', '24', ...bunPane, join(root, 'fake-tui.ts'), panes[k].menu, panes[k].out)
     if (r.status !== 0) throw new Error(`tmux: ${r.stderr}`)
   }
   onsen = startOnsenStandin({ [CRED.c]: 'c', [CRED.p]: 'p' }, await freePort())
@@ -91,7 +91,7 @@ beforeAll(async () => {
     c.fallbackNotificationHandler = async n => { if (n.method === 'notifications/claude/channel/permission') perms[k].push(n.params) }
   }
 }, 60000)
-afterAll(async () => { await Promise.all([conn?.stop(), poll?.stop()]); apiC?.stop(); apiP?.stop(); onsen?.stop(); tm('kill-server'); try { rmSync(sock, { recursive: true }) } catch {} })
+afterAll(async () => { await Promise.all([conn?.stop(), poll?.stop()]); apiC?.stop(); apiP?.stop(); onsen?.stop(); try { rmSync(sock, { recursive: true }) } catch {} })
 
 test('1a connector: a menu on the pane (/model) is one Onsen Action with its options; no Bot API call; a press in Onsen presses the keys on the pane, then applied', async () => {
   draw(panes.c, 'm1', 'Select model', ['Default (recommended)', 'Opus', 'Haiku'])

@@ -11,6 +11,7 @@
 // program): no judge, statusOf's view judged_by program, Jev never asked.
 import { test, expect, afterAll, beforeAll } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
+import { idlePane, defaultSocket, fixtureTmux } from './test-fixtures/fixture-tmux.ts'
 import { spawnSync } from 'child_process'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -33,14 +34,9 @@ const got: Array<{ item: any; at: number }> = []
 const wakes: any[] = []
 const asked: Array<{ body: any; at: number }> = []
 let root = '', tmuxEnv: Record<string, string> = {}, sock = '', onsenPort = 0, jevPort = 0
-/** this test's private tmux server only: an explicit socket under the temp dir, TMUX removed from the env */
-const tmux = (...a: string[]) => {
-  if (!sock || !sock.startsWith(root + '/') || !root.startsWith(tmpdir())) throw new Error('refusing to run tmux outside the test socket')
-  const env: Record<string, string> = { ...process.env as Record<string, string>, ...tmuxEnv }
-  delete env.TMUX; delete env.TMUX_PANE
-  return spawnSync('tmux', ['-S', sock, ...a], { encoding: 'utf8', env })
-}
-const show = (text: string) => { writeFileSync(join(root, 'screen.txt'), text); return tmux('respawn-pane', '-k', '-t', 'jevtest-adam', `cat ${join(root, 'screen.txt')}; exec sleep 3600`) }
+const runTmux = fixtureTmux()
+const tmux = (...a: string[]) => runTmux(sock, ...a)
+const show = (text: string) => tmux('respawn-pane', '-k', '-t', 'jevtest-adam', ...idlePane(text))
 const statuses = (agent = 'adam') => got.map(g => g.item).filter(i => i.agent === agent)
 /** Onsen's member_status_now for an agent, as fleet-core onsen3.py keeps it from the reports it took: the latest report (by at; one at a time, an
  *  older one ignored), since = the at of the first report of its state, last_activity_at = the newest non-null one */
@@ -70,11 +66,8 @@ beforeAll(async () => {
   root = mkdtempSync(join(tmpdir(), 'screen-daemon-'))
   // the daemon (no TMUX in its env) finds the server at $TMUX_TMPDIR/tmux-<uid>/default: the test's socket is that path
   tmuxEnv = { TMUX_TMPDIR: join(root, 'tmux') }
-  const uid = typeof process.getuid === 'function' ? process.getuid() : 0
-  mkdirSync(join(tmuxEnv.TMUX_TMPDIR!, `tmux-${uid}`), { recursive: true, mode: 0o700 })
-  sock = join(tmuxEnv.TMUX_TMPDIR!, `tmux-${uid}`, 'default')
-  writeFileSync(join(root, 'screen.txt'), IDLE)
-  expect(tmux('new-session', '-d', '-s', 'jevtest-adam', '-x', '100', '-y', '30', `cat ${join(root, 'screen.txt')}; exec sleep 3600`).status).toBe(0)
+  sock = defaultSocket(tmuxEnv.TMUX_TMPDIR!)
+  expect(tmux('new-session', '-d', '-s', 'jevtest-adam', '-x', '100', '-y', '30', ...idlePane(IDLE)).status).toBe(0)
   api = startBotApiMock({}, { pollHoldMs: 300 })
   onsenPort = await freePort(); jevPort = await freePort()
   onsen = Bun.serve({ port: onsenPort, hostname: '127.0.0.1', async fetch(req) {
@@ -97,14 +90,14 @@ beforeAll(async () => {
     menu: { type: 'choice', instructions: 'z', criteria: { none: 'n', model_picker: 'm', other: 'o' } } } }
   writeFileSync(join(root, 'questions.json'), JSON.stringify(q))
   mkdirSync(join(root, 'cred'), { recursive: true }); writeFileSync(join(root, 'cred', 'mesh-credential'), CRED + '\n')
-  // the duty officer off for every pane; the stand-in pane runs `sleep`, which counts as Claude Code here (its config's claude_cmds)
+  // the duty officer off for every pane; the stand-in pane runs `bun`, which counts as Claude Code here (its config's claude_cmds)
   mkdirSync(join(root, 'd', 'home', '.claude', 'duty-officer'), { recursive: true })
-  writeFileSync(join(root, 'd', 'home', '.claude', 'duty-officer', 'config.json'), JSON.stringify({ enabled: [], claude_cmds: ['sleep'] }))
+  writeFileSync(join(root, 'd', 'home', '.claude', 'duty-officer', 'config.json'), JSON.stringify({ enabled: [], claude_cmds: ['bun'] }))
   d = await startTgDaemon(api, join(root, 'd'), TEST_ACCOUNT, { GENESIS_LANES: '0', ONSEN_BASE: `http://127.0.0.1:${onsenPort}/api/onsen`, ONSEN_CREDENTIAL_FILE: join(root, 'cred', 'mesh-credential'),
     ONSEN_PEER_LOOKUP: '0', ONSEN_REGISTRY_CLI: '0', CHANNEL_BOT_TMUX_SESSION: 'jevtest-adam', ...tmuxEnv, JEV_SCREEN: 'adam', JEV_SCREEN_QUESTIONS: join(root, 'questions.json'),
     TYPESAFE_API_KEY: 'test-key-not-real', TYPESAFE_KEY_FILE: '', TYPESAFE_BASE_URL: `http://127.0.0.1:${jevPort}` })
 }, 40000)
-afterAll(async () => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } await d?.stop(); api?.stop(); onsen?.stop(true); jev?.stop(true); if (HAS_TMUX && root) tmux('kill-server') })
+afterAll(async () => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } await d?.stop(); api?.stop(); onsen?.stop(true); jev?.stop(true) })
 
 test.skipIf(!HAS_TMUX)("JEV_SCREEN on: Onsen gets Jev's reading of the pane, it follows the pane within the poll, and every call is logged", async () => {
   // no registration (no session file under the daemon's HOME): statusOf says offline no_registration, Claude Code runs in the pane → asked; WO-169
@@ -173,11 +166,10 @@ test.skipIf(!HAS_TMUX)("JEV_SCREEN on: Onsen gets Jev's reading of the pane, it 
 }, 40000)
 
 test.skipIf(!HAS_TMUX)("lanes on (LANES_WAKE_DECIDE, ONSEN_WAKE_LOG): a menu on the pane → a colleague's call is decided by the record (waiting) and its wake row says member_state waiting", async () => {
-  writeFileSync(join(root, 'bea-screen.txt'), MENU)
-  expect(tmux('new-session', '-d', '-s', 'jevtest-bea', '-x', '100', '-y', '30', `cat ${join(root, 'bea-screen.txt')}; exec sleep 3600`).status).toBe(0)
+  expect(tmux('new-session', '-d', '-s', 'jevtest-bea', '-x', '100', '-y', '30', ...idlePane(MENU)).status).toBe(0)
   const api2 = startBotApiMock({}, { pollHoldMs: 300 })
-  mkdirSync(join(root, 'bea', 'home', '.claude', 'duty-officer'), { recursive: true })                 // `sleep` counts as Claude Code here, as for adam
-  writeFileSync(join(root, 'bea', 'home', '.claude', 'duty-officer', 'config.json'), JSON.stringify({ enabled: [], claude_cmds: ['sleep'] }))
+  mkdirSync(join(root, 'bea', 'home', '.claude', 'duty-officer'), { recursive: true })                 // `bun` counts as Claude Code here, as for adam
+  writeFileSync(join(root, 'bea', 'home', '.claude', 'duty-officer', 'config.json'), JSON.stringify({ enabled: [], claude_cmds: ['bun'] }))
   writeFileSync(join(root, 'registry.json'), JSON.stringify({ eve: { url: 'http://127.0.0.1:9' }, bea: { url: 'http://127.0.0.1:9' } }))   // eve is a colleague here
   register(join(root, 'bea'))                                                        // registered (not connected): past "starting"
   const b = await startTgDaemon(api2, join(root, 'bea'), JOEY, { GENESIS_LANES: '1', LANES_AGENT: 'bea', AGENT_INBOX_SELF: 'bea', LANES_WAKE_DECIDE: 'bea', ONSEN_WAKE_LOG: 'bea',
@@ -212,12 +204,10 @@ test.skipIf(!HAS_TMUX)("lanes on (LANES_WAKE_DECIDE, ONSEN_WAKE_LOG): a menu on 
 // WO-177 ⑤ (Chiron 03:41Z): with no judge the program's own cut of the screen is still read: Jev is never asked, the record is judged_by program, and a pane
 // that shows work (an activity fact) keeps it busy
 test.skipIf(!HAS_TMUX)('SCREEN_JUDGE=program: no judge; Jev never asked; the record judged_by program — statusOf\'s on an idle pane, busy on a pane that shows work (WO-177 ⑤: the pane is read)', async () => {
-  const cydScreen = join(root, 'screen-cyd.txt')
-  writeFileSync(cydScreen, IDLE)
-  expect(tmux('new-session', '-d', '-s', 'jevtest-cyd', '-x', '100', '-y', '30', `cat ${cydScreen}; exec sleep 3600`).status).toBe(0)
+  expect(tmux('new-session', '-d', '-s', 'jevtest-cyd', '-x', '100', '-y', '30', ...idlePane(IDLE)).status).toBe(0)
   const api3 = startBotApiMock({}, { pollHoldMs: 300 })
   mkdirSync(join(root, 'cyd', 'home', '.claude', 'duty-officer'), { recursive: true })                 // the pane counts as Claude Code: still not read
-  writeFileSync(join(root, 'cyd', 'home', '.claude', 'duty-officer', 'config.json'), JSON.stringify({ enabled: [], claude_cmds: ['sleep'] }))
+  writeFileSync(join(root, 'cyd', 'home', '.claude', 'duty-officer', 'config.json'), JSON.stringify({ enabled: [], claude_cmds: ['bun'] }))
   register(join(root, 'cyd'))                                                        // registered (not connected): past "starting"
   const n0 = asked.length
   const c = await startTgDaemon(api3, join(root, 'cyd'), JOEY, { GENESIS_LANES: '0', LANES_AGENT: 'cyd', AGENT_INBOX_SELF: 'cyd', SCREEN_JUDGE: 'program',
@@ -235,8 +225,8 @@ test.skipIf(!HAS_TMUX)('SCREEN_JUDGE=program: no judge; Jev never asked; the rec
     expect(String(h.onsen.status.screen_status.why)).toContain('SCREEN_JUDGE=program')
     expect(c.log()).toContain('screen-status: off for cyd (SCREEN_JUDGE=program: no screen judge)')
     // the pane now shows work: an activity line with no finished marker after it → busy, judged_by program, Jev still not asked
-    writeFileSync(cydScreen, ['⏺ Reading the logs.', '', '✻ Pondering… (12s · ↓ 1.2k tokens)', '', R, '❯ ', R, '  Opus 5.5 · 7d 71%', '  ⏵⏵ bypass permissions on'].join('\n'))
-    expect(tmux('respawn-pane', '-k', '-t', 'jevtest-cyd', `cat ${cydScreen}; exec sleep 3600`).status).toBe(0)
+    const busy = ['⏺ Reading the logs.', '', '✻ Pondering… (12s · ↓ 1.2k tokens)', '', R, '❯ ', R, '  Opus 5.5 · 7d 71%', '  ⏵⏵ bypass permissions on'].join('\n')
+    expect(tmux('respawn-pane', '-k', '-t', 'jevtest-cyd', ...idlePane(busy)).status).toBe(0)
     expect(await until(() => statuses('cyd').some(s => s.state === 'busy' && s.detail?.judged_by === 'program'), 15000)).toBe(true)
     expect(asked.length).toBe(n0)
   } finally { await c.stop(); api3.stop() }

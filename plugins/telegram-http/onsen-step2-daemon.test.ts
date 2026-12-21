@@ -9,7 +9,7 @@ import { test, expect, afterAll, beforeAll } from 'bun:test'
 import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, readFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { spawnSync } from 'child_process'
+import { idlePane, defaultSocket, fixtureTmux } from './test-fixtures/fixture-tmux.ts'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { startBotApiMock, dm, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
@@ -26,8 +26,8 @@ type Got = { method: string; path: string; body: any; at: number; paneHadClear?:
 const got: Got[] = []
 const lines: any[] = []
 let next = 1
-const tmuxEnv = (): Record<string, string> => { const e = { ...process.env, TMUX_TMPDIR: sock } as Record<string, string>; delete e.TMUX; return e }
-const tm = (...a: string[]) => spawnSync('tmux', a, { env: tmuxEnv(), encoding: 'utf8' })
+const runTmux = fixtureTmux()
+const tm = (...a: string[]) => runTmux(defaultSocket(sock), ...a)
 const pane = () => tm('capture-pane', '-p', '-t', TMUX).stdout ?? ''
 
 function startOnsen(): void {
@@ -61,7 +61,7 @@ beforeAll(async () => {
   api = startBotApiMock({}, { pollHoldMs: 300 })
   root = mkdtempSync(join(tmpdir(), 'onsen2-daemon-'))
   sock = mkdtempSync(join(tmpdir(), 'onsen2-tmux-'))
-  const made = tm('new-session', '-d', '-s', TMUX, '-x', '100', '-y', '20', 'cat')
+  const made = tm('new-session', '-d', '-s', TMUX, '-x', '100', '-y', '20', ...idlePane())
   if (made.status !== 0) throw new Error(`tmux: ${made.stderr}`)
   onsenPort = await freePort()
   mkdirSync(join(root, 'cred'), { recursive: true })
@@ -70,7 +70,7 @@ beforeAll(async () => {
   d = await startTgDaemon(api, root, JOEY, { GENESIS_LANES: '0', CHANNEL_BOT_TMUX_SESSION: TMUX, TMUX_TMPDIR: sock,
     ONSEN_BASE: `http://127.0.0.1:${onsenPort}/api/onsen`, ONSEN_CREDENTIAL_FILE: join(root, 'cred', 'mesh-credential') })
 }, 40000)
-afterAll(async () => { await d?.stop(); api?.stop(); up?.stop(true); tm('kill-server') })
+afterAll(async () => { await d?.stop(); api?.stop(); up?.stop(true) })
 
 const received: Array<{ content: string; meta: Record<string, string> }> = []
 async function session(): Promise<Client> {

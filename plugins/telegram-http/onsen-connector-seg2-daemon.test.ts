@@ -1,5 +1,5 @@
 // WO-197 segment 2 (Chiron; CONTRACT §7d 「連接器這一頭」, rulings mesh 12869 / 12878, Onsen 0.35.8): the connector does the rest through Onsen. Real
-// daemons (server.ts, lanes on, control mode on a tmux pane running `cat`) against the Bot API stand-in and the Onsen stand-in (its bridge simulated);
+// daemons (server.ts, lanes on, control mode on a echoing tmux pane) against the Bot API stand-in and the Onsen stand-in (its bridge simulated);
 // the hand-over of a person's item (POST /onsen/person) and of a press (POST /onsen/action) is the test's (the agent-inbox daemon's place).
 //   commands   the list setMyCommands gives Telegram is PUT /v1/members/<agent>/commands (no /start, /help: the bridge's own); /status from Onsen is
 //              answered by today's handler as one Onsen message in the command's turn; /model is one Action (menu model_picker, the answer its body,
@@ -14,7 +14,7 @@ import { test, expect, beforeAll, afterAll } from 'bun:test'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { spawnSync } from 'child_process'
+import { idlePane, fixtureTmux } from './test-fixtures/fixture-tmux.ts'
 import { startBotApiMock, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startOnsenStandin, type OnsenStandin } from './test-fixtures/onsen-standin.ts'
 import { tgDaemonFixture, freePort, until, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
@@ -25,8 +25,8 @@ const JOEY = 1828
 const CRED = { k: 'mesh_SEG2connectorSECRETsecretSECRETsec01', n: 'mesh_SEG2noownerSECRETsecretSECRETsecr01' }
 let root = '', sock = '', pane = '', apiK: BotApiMock, apiN: BotApiMock, onsen: OnsenStandin, k: TgDaemon, n: TgDaemon
 let clearDaemon: TgDaemon, clearPane = '', clearDir = ''
-const tmuxEnv = (): Record<string, string> => { const e = { ...process.env, TMUX_TMPDIR: sock } as Record<string, string>; delete e.TMUX; return e }
-const tm = (...a: string[]) => spawnSync('tmux', ['-S', join(sock, 's'), ...a], { env: tmuxEnv(), encoding: 'utf8' })
+const runTmux = fixtureTmux()
+const tm = (...a: string[]) => runTmux(join(sock, 's'), ...a)
 const health = (d: TgDaemon) => fetch(`http://127.0.0.1:${d.port}/healthz`).then(r => r.json()) as Promise<any>
 const hand = async (d: TgDaemon, payload: Record<string, unknown>, seq: number) => {
   const r = await fetch(`http://127.0.0.1:${d.port}/onsen/person`, { method: 'POST', headers: { 'content-type': 'application/json' },
@@ -53,7 +53,7 @@ beforeAll(async () => {
   root = mkdtempSync(join(tmpdir(), 'onsen-connector-seg2-'))
   sock = mkdtempSync(join(tmpdir(), 'ocs2-'))
   pane = `seg2-${process.pid}`
-  const r = tm('new-session', '-d', '-s', pane, '-x', '120', '-y', '30', 'cat')
+  const r = tm('new-session', '-d', '-s', pane, '-x', '120', '-y', '30', ...idlePane())
   if (r.status !== 0) throw new Error(`tmux: ${r.stderr}`)
   onsen = startOnsenStandin({ [CRED.k]: 'k', [CRED.n]: 'n' }, await freePort())
   onsen.st.botUsername = 'fixture_bot'
@@ -87,7 +87,7 @@ beforeAll(async () => {
   if (started.status !== 0 || !await until(() => existsSync(join(clearDir, 'ready')), 8000)) throw Error('fixture main did not connect')
 
 }, 60000)
-afterAll(async () => { await Promise.all([k?.stop(), n?.stop(), clearDaemon?.stop()]); apiK?.stop(); apiN?.stop(); onsen?.stop(); tm('kill-server'); try { rmSync(sock, { recursive: true }) } catch {} })
+afterAll(async () => { await Promise.all([k?.stop(), n?.stop(), clearDaemon?.stop()]); apiK?.stop(); apiN?.stop(); onsen?.stop(); try { rmSync(sock, { recursive: true }) } catch {} })
 
 test('1. the command list: PUT /v1/members/adam/commands at start, the list setMyCommands gives Telegram without /start and /help, in the fleet order', async () => {
   expect(await until(() => onsen.commands.some(c => c.who === 'k'), 10000)).toBe(true)

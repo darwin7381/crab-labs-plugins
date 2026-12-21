@@ -3,6 +3,7 @@
 // Mid-turn it behaves like Claude Code 2.1.332 (measured 2026-12-01 in a lab pane):
 // /model applies at once and the turn runs on; anything else is queued; Esc ends
 // the turn and runs the queued command; ctrl+x ctrl+s does not release it.
+import './fixture-guard.mjs'
 import { appendFileSync, existsSync, writeFileSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
