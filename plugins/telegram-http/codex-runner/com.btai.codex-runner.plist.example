@@ -23,6 +23,8 @@
 		<string>__HOME__/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
 		<key>ONSEN_HOST</key>
 		<string>macmini</string>
+		<!-- Set ONSEN_OWNER in the machine config or here for limit and recovery notices.
+         The fallback is CODEX_RUNNER_REPORT_CONVERSATION. -->
 		<key>CODEX_RUNNER_CREDENTIAL_FILE</key>
 		<string>__HOME__/.config/mesh/codex.credential</string>
 		<key>CODEX_RUNNER_ROOT</key>

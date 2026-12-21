@@ -25,6 +25,8 @@
 		<string>agy</string>
 		<key>CODEX_RUNNER_AGENT</key>
 		<string>agy</string>
+		<!-- Set ONSEN_OWNER in the machine config or here for limit and recovery notices.
+         The fallback is CODEX_RUNNER_REPORT_CONVERSATION. -->
 		<key>CODEX_RUNNER_CREDENTIAL_FILE</key>
 		<string>__HOME__/.config/mesh/agy.credential</string>
 		<key>CODEX_RUNNER_ROOT</key>

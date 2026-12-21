@@ -1,8 +1,8 @@
 // usage-wall.ts — WO-120: an agent inside a usage-limit wall is one state, not a stream of events (Chiron; Joey TG
 // chiron:2001; design ~/cc-workspaces/claude-epeius/knowledge/wo120-usage-wall-design.md).
 //
-// The state is decided by ONE program, ~/Development/Joey-Crablabs-Skills/tools/harness/usage_wall.py (its docstring is
-// the contract), which writes ~/.claude/usage-wall/<tmux key>.json. The daemons read it for probes and notices.
+// One writer per member publishes ~/.claude/usage-wall/<tmux key>.json. JCS tools/harness/usage_wall.py
+// owns Claude sessions and defines the contract. CLI runners own their records and send their own notices.
 //
 // READER RULE (mandatory): the file is trusted only while its updated_at is under 180 s old and <dir>/OFF does not
 // exist; USAGE_WALL_READ=0 turns reading off. Otherwise wallState() is null and every caller behaves exactly as before

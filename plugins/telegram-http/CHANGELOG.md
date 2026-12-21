@@ -1,7 +1,8 @@
 ## 未發版
 
-- `codex-runner` 撞到 Codex 用量上限後，登入檔改變、收到真人訊息或 Call、定時重試或額度重置時，都會先跑一件工作。預設每 30 分鐘重試，可用 `CODEX_RUNNER_WALL_PROBE_S` 調整。重啟後沿用等待進度，只有舊重置時間的狀態會立即試一次。登入檔只比對 symlink 目標的 inode、修改時間和大小。
-- 試探再撞上限時保留工作，不計失敗，並沿用 `CODEX_RUNNER_WALL_FORWARD` 轉送規則。恢復時繼續處理佇列，Telegram bridge 更新原釘選。每次撞限和恢復各通知一次，優先送給 `ONSEN_OWNER`，未設定時送到 `CODEX_RUNNER_REPORT_CONVERSATION`。
+- `codex-runner` 的 Codex 與 agy 成員共用上限處理。登入異動、額度重置、新訊息和 Call 都可提早試探。同機同引擎、模型與登入預設每 60 秒共用一次試探。試探通過但原工作仍被拒絕時，只重開該工作一次。再次誤判就只接受成員自己的成功回合。
+- Codex 確認碰限後，先用本機 `codex-swap.py` 查有餘額的帳號並換帳，跨 runner 上鎖和去重。全滿或讀數不確定時保留工作，沿用轉送設定。agy 使用獨立登入。
+- 上限狀態、Onsen 釘選、進入與解除通知都跟著同一份工作紀錄。升級時先安裝新版 JCS keeper 和本機換帳工具，再重啟 runner。詳見[十二條路徑與部署順序](docs/codex-usage-wall.md)。
 
 ## 1.59.60 — 2026-12-15
 
