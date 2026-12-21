@@ -60,3 +60,25 @@ test('roamer and bridge keep unchanged edits and successful rich fallbacks quiet
   expect(warnings).toHaveLength(2)
   expect(warnings.every(m => m.includes('tool=sendRichMessage chat=1') && m.includes('chat not found'))).toBe(true)
 })
+
+for (const scenario of [302, 307, 'missing id', 'missing id on fallback']) {
+  test(`grammY refuses a plain send receipt with ${scenario} without another write`, async () => {
+    const methods: string[] = []
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+      await req.text()
+      const method = new URL(req.url).pathname.split('/').pop()!
+      methods.push(method)
+      if (method === 'sendRichMessage') return Response.json({ ok: false, error_code: 400, description: 'unsupported rich text' }, { status: 400 })
+      if (method === 'receipt') return Response.json({ ok: true, result: { message_id: 91 } })
+      if (typeof scenario === 'number') return Response.json({ ok: true, result: { message_id: 12 } },
+        { status: scenario, headers: { location: '/receipt' } })
+      return Response.json({ ok: true, result: {} })
+    } })
+    try {
+      const roamer = new RoamerTelegram({ token: crypto.randomUUID(), log: () => {}, apiRoot: 'http://127.0.0.1:' + server.port })
+      const useRich = scenario === 'missing id on fallback'
+      await expect(roamer.sendParts('1', { rich: ['r'], plain: ['p'] }, { what: 'reply', useRich, quiet: {}, topicF: {} })).rejects.toThrow()
+      expect(methods).toEqual(useRich ? ['sendRichMessage', 'sendMessage'] : ['sendMessage'])
+    } finally { await server.stop(true) }
+  })
+}

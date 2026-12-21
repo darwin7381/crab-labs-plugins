@@ -191,25 +191,36 @@ export class RoamerTelegram {
       const chat = 'chat_id' in payload ? payload.chat_id : undefined
       const run = (s: AbortSignal) => this.requestSignal.run(s, () => prev(method, payload, s))
       return this.boundedSend(method, run, signal).then(answer => {
+        if (method === 'sendMessage' && answer.ok && !Number.isSafeInteger((answer.result as { message_id?: number })?.message_id))
+          throw Error('Missing Telegram message_id')
         if (!answer.ok && unchangedTelegramEdit(method, answer.error_code, answer.description)) return { ok: true, result: true } as Awaited<ReturnType<typeof run>>
         if (!answer.ok) warnSend(this.log, method, chat, `${answer.error_code} ${answer.description}`)
         return answer
-      }, e => { warnSend(this.log, method, chat, e); throw e })
+      }).catch(e => { warnSend(this.log, method, chat, e); throw e })
     })
   }
 
   /** grammY creates a private abort-controller signal for its own timeout and upload
    * errors. That polyfill drops the original reason. Keep the native send or poll
    * deadline alongside it so a timeout counts, while bot.stop() still cancels. */
-  private grammyFetch(url: string | URL, init?: RequestInit): Promise<Response> {
+  private async grammyFetch(url: string | URL, init?: RequestInit): Promise<Response> {
     const bound = this.requestSignal.getStore(), inner = init?.signal
-    if (!bound) return this.fetch(url, init)
-    if (!inner) return this.fetch(url, { ...init, signal: bound })
-    const ac = new AbortController()
-    const abort = () => ac.abort(bound.reason ?? inner.reason)
-    if (inner.aborted) abort()
-    else inner.addEventListener('abort', abort, { once: true })
-    return this.fetch(url, { ...init, signal: AbortSignal.any([bound, ac.signal]) })
+    let signal = bound ?? inner
+    if (bound && inner) {
+      const ac = new AbortController()
+      const abort = () => ac.abort(bound.reason ?? inner.reason)
+      if (inner.aborted) abort()
+      else inner.addEventListener('abort', abort, { once: true })
+      signal = AbortSignal.any([bound, ac.signal])
+    }
+    // grammY reads JSON without checking HTTP status. A redirect can carry
+    // a plausible success body even though the write has no valid receipt.
+    const response = await this.fetch(url, { ...init, signal, redirect: 'manual' })
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel()
+      throw Error(`HTTP ${response.status} without a valid Telegram receipt`)
+    }
+    return response
   }
 
   private get log(): Log { return this.o.log }
