@@ -58,7 +58,7 @@
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
 import { personCanProbe } from '../usage-wall.ts'
 import { groupProbe } from './group-probe.ts'
-import { installProfile, installSessions, sessionHistory } from './profile.ts'
+import { installProfile, installSessions, resumeProof, sessionHistory } from './profile.ts'
 import { exclusive } from './locks.ts'
 import { turnEvidence } from './turn.ts'
 import { effectiveModel, fingerprint, canRotate, privateHome, privateLogin, modelIdentity, rotate, loginIdentity, newEpisode, publishWall, recordTransition, startupWall, usageWall, providerReset, type Episode } from './runner-wall.ts'
@@ -494,6 +494,8 @@ export type Job = {
   cli_lock?: string
   attempt?: string; generation?: number; process_start?: string; group?: number
   continuation?: string
+  resume_from?: number; resume_proof?: string; resume_granted?: boolean
+  workspace?: string; input_files?: string[]; output_owner?: string
   run_auth?: string | null
   run_model?: string | null; run_config?: string; interrupted?: boolean
   run_walls?: number
@@ -1222,7 +1224,7 @@ export class CodexRunner {
     if (!(this.cfg.keepMs > 0) || this.sweeping) return { removed, kept }
     this.sweeping = true
     try {
-      const busy = (d: string): boolean => this.state.jobs.some(j => j.dir === d && !['done', 'failed', 'skipped'].includes(j.state))
+      const busy = (d: string): boolean => this.state.jobs.some(j => (j.dir === d || j.dir?.startsWith(d + '/') || this.state.sessions[j.key]?.dir === d) && !['done', 'failed', 'skipped'].includes(j.state))
       let tops: string[] = []
       try { tops = readdirSync(this.cfg.root) } catch { return { removed, kept } }
       for (const t of tops) {
@@ -2426,7 +2428,7 @@ export class CodexRunner {
   /** CODEX_RUNNER_WAKE=1: every wake of this session still queued joins this run (a Claude agent reads the notifications that came in during its
    *  turn at once): one run, each ended or overdue job its own section, in the order they came */
   private mergeWakes(j: Job): void {
-    const more = this.state.jobs.filter(x => x !== j && !x.continuation && !x.merged?.length && x.wake && x.key === j.key && x.state === 'queued')
+    const more = this.state.jobs.filter(x => x !== j && !x.interrupted && !x.continuation && !x.merged?.length && x.wake && x.key === j.key && x.state === 'queued')
     if (!more.length) return
     const body = (t: string) => t.endsWith(WAKE_FOOTER) ? t.slice(0, -WAKE_FOOTER.length).trimEnd() : t
     j.own_text ??= j.text
@@ -2441,7 +2443,7 @@ export class CodexRunner {
   /** CODEX_RUNNER_MERGE_CALLS=1: the Calls of this session still queued join this run, in the order they came, each its own section; each is
    *  answered with this run's last message (report: its result, its reply, its Item) */
   private mergeCalls(j: Job): void {
-    const more = this.state.jobs.filter(x => x !== j && !x.continuation && !x.merged?.length && x.key === j.key && x.state === 'queued' && this.mergeable(x))
+    const more = this.state.jobs.filter(x => x !== j && !x.interrupted && !x.continuation && !x.merged?.length && x.key === j.key && x.state === 'queued' && this.mergeable(x))
     if (!more.length) return
     const head = (x: Job) => `── ${x.caller ?? '?'}${x.call_id ? `（Call ${x.call_id}` : '（'}，${x.received_at.slice(11, 16)}Z）──`
     j.own_text ??= j.text
@@ -2497,7 +2499,8 @@ export class CodexRunner {
   private async mergeTurn(j: Job): Promise<void> {
     await this.pullLow(j)
     if (this.cfg.priority) this.collapseQueuedAlerts()
-    const more = this.state.jobs.filter(x => x !== j && !x.continuation && !x.merged?.length && x.key === j.key && x.state === 'queued' && this.turnKind(x))
+    const more = this.state.jobs.filter(x => x !== j && !x.interrupted && !x.continuation && !x.merged?.length && x.key === j.key && x.state === 'queued'
+      && !x.attachments.length && !j.attachments.length && this.turnKind(x))
     if (!more.length) return
     const kinds = ['call', 'wake', 'schedule', 'alert'] as const
     const all = [j, ...more]
@@ -2580,6 +2583,11 @@ export class CodexRunner {
 
   /** accept → folder and attachments → running → codex */
   private async begin(j: Job): Promise<void> {
+    if (j.continuation && !this.canContinue(j)) {
+      this.hold(j,'無法核對原對話的歷史、程式版本或接續次數，請核對已執行的操作。')
+      this.changed(j)
+      return
+    }
     j.state = 'starting'
     // A rejected turn keeps its own inputs and its place in the conversation.
     if (!j.merged?.length && !j.continuation && !j.interrupted && j.source === 'person') this.mergeQueued(j)
@@ -2616,21 +2624,27 @@ export class CodexRunner {
         if (ok === 'retry') return this.deferLaunch(j)
         if (ok === 'gone') { j.state = 'skipped'; j.why = 'the Call is over (cancelled, or done elsewhere) before it started'; this.log('info', `${j.id}: ${j.why}`); this.after(j); return }
       }
-      j.dir = conv.dir
-      mkdirSync(join(conv.dir, '.codex-runner'), { recursive: true, mode: 0o700 })
+      if (!j.dir) {
+        // A session owns history. Only this job can own files in this cwd.
+        mkdirSync(conv.dir,{recursive:true,mode:0o700})
+        j.workspace = crypto.randomUUID()
+        j.dir = join(conv.dir, j.id + '-' + j.workspace)
+        mkdirSync(j.dir,{mode:0o700})
+        j.output_owner = this.ownerOf(j)
+      }
+      mkdirSync(join(j.dir, '.codex-runner'), { recursive: true, mode: 0o700 })
       // 2026-12-16 (Joey TG 9875): agy reads GEMINI.md in its working folder, not above it: the member's instructions at the root are linked
       // into every conversation folder (Codex reads AGENTS.md from its own home instead)
       if (this.cfg.engine === 'agy') {
-        const rules = join(this.cfg.root, 'GEMINI.md'), here = join(conv.dir, 'GEMINI.md')
-        try { if (existsSync(rules) && !existsSync(here)) symlinkSync(relative(conv.dir, rules), here) } catch (e) { this.log('warn', `${j.id}: GEMINI.md not linked into ${conv.dir}: ${e}`) }
+        const rules = join(this.cfg.root, 'GEMINI.md'), here = join(j.dir, 'GEMINI.md')
+        try { if (existsSync(rules) && !existsSync(here)) symlinkSync(relative(j.dir, rules), here) } catch (e) { this.log('warn', `${j.id}: GEMINI.md not linked into ${conv.dir}: ${e}`) }
       }
-      if (!j.continuation) await this.fetchAttachments(j)
+      if (!j.continuation && !j.input_files) await this.fetchAttachments(j)
       const ask = devAsk(j.own_text ?? j.text)
-      if (ask && !j.continuation) this.prepareDev(j, ask)                              // the clone and its branch, before Codex starts (it never pushes)
+      if (ask && !j.dev && !j.continuation) this.prepareDev(j, ask)                              // the clone and its branch, before Codex starts (it never pushes)
       conv.runs++
       j.n = conv.runs
       j.resumed = j.continuation ?? conv.session_id
-      if (!j.continuation) j.before = snapshot(conv.dir, j.dev ? 'repo' : undefined)
       j.started_at = this.iso()
       if (this.stopped) return                                      // stopping: still 'starting' on disk, verified on recovery
       const notReady = codexHomeReady(this.cfg)                     // Codex's own home missing: this item fails with the note, never runs elsewhere
@@ -2697,7 +2711,7 @@ export class CodexRunner {
    *  session still queued go into this run, in the order they came, each with its time and message number. One Codex run, one answer; each
    *  merged message keeps its own delivery facts (in_session / seen now, turn_end with this run's end) */
   private mergeQueued(j: Job): void {
-    const more = this.state.jobs.filter(x => x !== j && !x.continuation && !x.merged?.length && x.state === 'queued' && x.source === 'person' && x.key === j.key)
+    const more = this.state.jobs.filter(x => x !== j && !x.interrupted && !x.continuation && !x.merged?.length && x.state === 'queued' && x.source === 'person' && x.key === j.key)
     if (!more.length) return
     const part = (x: Job) => ({ id: x.id, mid: x.message_id ?? (x.answer_to ? `（呼叫 ${x.answer_to} 的回覆）` : ''), at: x.received_at, text: x.text, ...(x.context?.length ? { context: x.context } : {}) })
     j.parts = [part(j), ...more.map(part)]
@@ -2808,7 +2822,7 @@ export class CodexRunner {
     try { return Math.max(0, ...readdirSync(dir).map(n => Number(/^last-(\d+)\.txt$/.exec(n)?.[1] ?? 0))) } catch { return 0 }
   }
   private async fetchAttachments(j: Job): Promise<void> {
-    j.images = []; j.notes = []
+    j.images = []; j.notes = []; j.input_files = []
     const taken = new Set<string>()
     for (const [i, a] of j.attachments.entries()) {
       let name = safeName(a.name, `attachment-${j.id}-${i + 1}${extname(String(a.name ?? '')) || ''}`)
@@ -2822,6 +2836,7 @@ export class CodexRunner {
         dest = join(j.dir!, `${b}-${k}${e}`)
       }
       taken.add(dest)
+      j.input_files.push(basename(dest))
       let got: { ok: boolean; why?: string } = { ok: false }
       try { got = await this.onsen.download(a.url, dest) } catch (e) { got = { ok: false, why: String(e) } }
       if (!got.ok) { j.notes.push(`附件 ${name} 沒下載到（${got.why}）`); this.log('warn', `${j.id}: attachment ${name}: ${got.why}`); continue }
@@ -2847,7 +2862,9 @@ export class CodexRunner {
       : [...brief, ...body, ...(j.notes?.length ? ['', ...j.notes.map(n => `（${n}）`)] : [])].join('\n')
     const effort = j.dev ? this.cfg.devEffort ?? this.cfg.effort : this.cfg.effort     // Chiron #200750: #dev at max, the rest as set
     if (this.cfg.engine === 'agy') return agyArgv(j.dir!, j.resumed ?? null, this.cfg.model, effort, text, j.continuation ? [] : j.images ?? [], this.cfg.sandbox === 'danger-full-access')
-    const model = [...(this.cfg.model ? ['-m', this.cfg.model] : []), ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : []),
+    const spec = effectiveModel(this.cfg,j.dir,!!j.dev)
+    const model = [...(spec.valid && spec.model ? ['-m', spec.model] : []),
+      ...(spec.valid && spec.provider ? ['-c','model_provider='+JSON.stringify(spec.provider)] : []), ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : []),
       ...(j.dev ? ['-c', 'sandbox_workspace_write.network_access=true'] : [])]   // #dev: 127.0.0.1 and the throwaway PG (it opens the internet too)
     return ['exec', '--skip-git-repo-check', '-s', this.cfg.sandbox, '-C', j.dir!, ...model, ...(j.resumed ? ['resume', j.resumed] : []), ...out, ...imgs, '--', text]
   }
@@ -2980,13 +2997,24 @@ export class CodexRunner {
           child.stdin.destroy()
           return
         }
+        if (j.continuation && !this.canContinue(j)) {
+          this.procs.delete(j.id)
+          this.hold(j,'接續前歷史或對話已變動，請核對。')
+          this.changed(j)
+          child.stdin.destroy()
+          return
+        }
         j.state = 'running'
+        if (j.continuation) j.resume_granted = true
         this.changed(j)
         if (this.stopped) return abort()
         // The journal fsync may have used up a short lease.
         if (!valid() || !ownsProcess(j) || this.walled()) {
           this.procs.delete(j.id)
-          this.deferLaunch(j)
+          if (j.continuation) {
+            this.hold(j,'放行時租約失效，請核對接續狀態。')
+            this.changed(j)
+          } else this.deferLaunch(j)
           child.stdin.destroy()
           return
         }
@@ -3134,7 +3162,7 @@ export class CodexRunner {
       if (ev.effects !== 'none' && !j.continuation) {
         // A resumed command is still a new user turn. A possible side
         // effect binds *all* merged jobs to this one continuation.
-        j.continuation = ev.session ?? undefined
+        this.bindContinuation(j, ev.session)
         if (!j.continuation) this.hold(j, '用量中斷，找不到可接續的對話。請先核對已執行的操作，避免重做。')
       }
       return this.hitWall(j, wall, providerReset(ev.error, this.now()) !== null)
@@ -3168,7 +3196,7 @@ export class CodexRunner {
       if (j.wall_list) this.state.wall_forwarded = j.wall_list === true ? [] : this.state.wall_forwarded?.slice(j.wall_list)
       j.outcome = 'completed'
       j.result_text = last || '（Codex 沒有留下最後一則訊息）'
-      const made = madeBy(j.dir!, j.before ?? {}, j.dev ? 'repo' : undefined)
+      const made = this.ownedFiles(j)
       const big: string[] = [], over: string[] = []
       const files: string[] = []
       for (const rel of made.slice().reverse()) {            // the newest first when more than the limit were made
@@ -3225,6 +3253,12 @@ export class CodexRunner {
       const ids: string[] = []
       const noUploads = (j.source === 'person' && this.textOnly(j.conversation_id)) || !!j.mail || (!!j.wake && !j.merged?.length)   // WO-240: a mail's reply carries no files; a wake alone answers no one
       for (const rel of noUploads ? [] : (j.files ?? [])) {
+        if (j.output_owner && (j.output_owner !== this.ownerOf(j) ||
+            !this.validOutput(j,rel))) {
+          this.hold(j,'附件來源或收件者已變動，請核對。')
+          this.changed(j)
+          return
+        }
         if (!j.uploads[rel]) {
           const name = rel === `last-${j.n}.txt` ? `${this.cfg.engine}-answer-${j.n}.md` : basename(rel)
           let r: Answer = null
@@ -3243,9 +3277,9 @@ export class CodexRunner {
         for (const id of j.merged ?? []) {                          // MERGE_CALLS: each Call this run answered
           const x = this.state.jobs.find(y => y.id === id)
           if (!x || x.state === 'done' || x.state === 'failed') continue
-          Object.assign(x, { outcome: j.outcome, result_text: j.result_text, files: j.files, skipped_files: j.skipped_files, uploads: j.uploads, dir: j.dir, n: j.n, ended_at: j.ended_at })
+          Object.assign(x, { outcome:j.outcome, result_text:j.result_text, files:[], uploads:{}, ended_at:j.ended_at })
           x.steps ??= {}
-          if (await this.callSteps(x, ids, fileLines)) return void (retry = true)
+          if (await this.callSteps(x, [], [])) return void (retry = true)
           x.state = j.outcome === 'completed' ? 'done' : 'failed'
           this.itemDone(x)
           this.changed(x)
@@ -3693,15 +3727,68 @@ export class CodexRunner {
   }
 
   // ---------------------------------------------------------------- restart
+  private bindContinuation(j: Job, session: string | null) {
+    if (!session || !j.dir || !j.n || this.state.sessions[j.key]?.session_id !== session) return
+    j.continuation = session
+    j.resume_from = j.n
+    j.resume_proof = resumeProof(this.cfg,session,j.dir,j.n) ?? undefined
+  }
+
+  private canContinue(j: Job): boolean {
+    return !!(j.continuation && j.dir && j.resume_from && !j.resume_granted && j.resume_proof &&
+      this.state.sessions[j.key]?.session_id === j.continuation &&
+      resumeProof(this.cfg,j.continuation,j.dir,j.resume_from) === j.resume_proof)
+  }
+
+  private ownerOf(j: Job): string {
+    return fingerprint(JSON.stringify([this.cfg.agent,j.id,j.call_id,j.caller,j.conversation_id,j.key,j.workspace]))
+  }
+
+  private validOutput(j: Job, rel: string): boolean {
+    try {
+      if (!j.dir || !j.workspace || j.dir !== join(this.state.sessions[j.key]!.dir,j.id+'-'+j.workspace)
+          || !lstatSync(j.dir).isDirectory()) return false
+      let path = j.dir
+      for (const part of rel.split('/')) {
+        if (!part || part.startsWith('.')) return false
+        path = join(path,part)
+        if (lstatSync(path).isSymbolicLink()) return false
+      }
+      const st = lstatSync(path)
+      return st.isFile() && st.nlink === 1 && !j.input_files?.includes(rel)
+    } catch { return false }
+  }
+
+  private ownedFiles(j: Job): string[] {
+    if (!j.workspace || !j.dir || j.output_owner !== this.ownerOf(j) ||
+        j.dir !== join(this.state.sessions[j.key]!.dir,j.id + '-' + j.workspace)) return []
+    const names: Array<[string,number]> = []
+    const collect = (dir:string, depth:number) => {
+      if (depth > 6 || !lstatSync(dir).isDirectory()) return
+      for (const name of readdirSync(dir)) {
+        if (names.length >= SCAN_MAX) return
+        if (name.startsWith('.') || (!depth && (j.input_files?.includes(name) || /^last-\d+\.txt$/.test(name)
+          || name === 'GEMINI.md' || (j.dev && name === 'repo')))) continue
+        const path = join(dir,name), st = lstatSync(path,{throwIfNoEntry:false})
+        if (st?.isDirectory()) collect(path,depth+1)
+        else if (st?.isFile() && st.nlink === 1) names.push([relative(j.dir!,path),st.mtimeMs])
+      }
+    }
+    collect(j.dir,0)
+    return names.sort((a,b) => a[1]-b[1] || a[0].localeCompare(b[0])).map(x=>x[0])
+  }
+
   /** Older versions unconditionally requeued refused attempts. Inspect
    * their stream before granting a retry or considering forwarding. */
   private migrateRetry(j: Job): void {
+    if (j.continuation && !j.resume_proof) return this.hold(j, '舊接續缺少原對話歷史證據，請核對。')
     if (!j.dir || !j.n || j.continuation || j.attempt) return
+    j.interrupted = true
     const file = join(j.dir, '.codex-runner', `run-${j.n}.jsonl`)
     const ev = this.cfg.engine === 'agy' ? readAgyEvents(file) : readEvents(file)
     if (ev.ambiguous || ev.completed) return this.hold(j, '舊工作有互相矛盾或已完成的紀錄，請先核對結果。')
     if (ev.effects === 'none') return
-    j.continuation = ev.session ?? undefined
+    this.bindContinuation(j, ev.session)
     if (!j.continuation) this.hold(j, '舊工作缺少可接續的對話，請先核對進度。')
   }
 

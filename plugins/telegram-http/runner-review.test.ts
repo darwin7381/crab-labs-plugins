@@ -587,8 +587,8 @@ for (const engine of ['codex','agy']) test('R1 '+engine+' cannot confirm a diffe
   await until(()=>['held','failed','done'].includes(j.state))
   expect(j.state).toBe('held')
   expect(f.effects()).toEqual(['act refuse'])
-  expect(f.runs()[1][1]).not.toContain('act refuse')
-  expect(f.notice.some(n=>n.to==='peer' && n.body.includes('核對'))).toBe(true)
+  expect(f.runs()).toHaveLength(1)
+  expect(f.notice.some(n=>n.to==='review-owner' && n.body.includes('核對'))).toBe(true)
 })
 
 test('R13 missing claim records for a merged participant stop the entire launch',async()=>{

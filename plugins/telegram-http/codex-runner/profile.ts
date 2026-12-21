@@ -1,4 +1,4 @@
-import { closeSync, constants, copyFileSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
+import { realpathSync, closeSync, constants, copyFileSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
   readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import type { Cfg } from './codex-runner.ts'
@@ -109,4 +109,22 @@ export function installSessions(cfg: Cfg) {
     copied++
   }
   return 'sessions: ' + sessions.length + ' checked, ' + copied + ' copied'
+}
+
+// Read-only proof, checked again immediately before grant. A binary upgrade,
+// switched native history, changed transcript or missing conversation requires
+// human review. No CLI is invoked for this check.
+export function resumeProof(cfg: Cfg, id: string, cwd: string, run: number): string | null {
+  try {
+    const native = sessionHistory(cfg,id)
+    const bin = Bun.which(cfg.engine === 'agy' ? cfg.agyBin : cfg.codexBin)
+    if (!native || !bin) return null
+    const stamp = (path: string) => {
+      const s = lstatSync(path,{bigint:true})
+      if (!s.isFile() || s.nlink !== 1n || !s.size) throw Error()
+      return [s.dev,s.ino,s.ctimeNs,s.size].join(':')
+    }
+    const transcript = join(cwd,'.codex-runner','run-'+run+'.jsonl')
+    return [stamp(realpathSync(bin)),stamp(native),stamp(transcript)].join('/')
+  } catch { return null }
 }

@@ -472,3 +472,31 @@ test.if(!!process.env.REVIEW_PRIOR)('N26 downgrade guard blocks dangerous v1 inp
   expect(guard.exitCode).toBe(2)
   expect(guard.stderr.toString()).toContain('held')
 })
+
+for (const engine of ['codex','agy']) test('N08 '+engine+' lost native history is held without launching a resume',async()=>{
+  const f=fixture(engine),r=f.open(),j=f.queue(r,'act refuse')
+  r.pump()
+  await until(()=>r.walled() && j.state==='queued')
+  const {unlinkSync}=await import('node:fs')
+  unlinkSync(engine==='agy' ? join(f.home,'.gemini/antigravity/conversations/thread.pb')
+    : join(f.cfg.codexHome,'sessions/rollout-thread.jsonl'))
+  f.switchLogin()
+  r.pump()
+  await until(()=>j.state==='held' || j.state==='done')
+  expect(j.state).toBe('held')
+  expect(f.runs()).toHaveLength(1)
+})
+
+test('failed scratch never touches queued prompts, attachments or the session', async()=>{
+  const f=fixture(),r=f.open(),j=f.queue(r,'act refuse')
+  r.pump()
+  await until(()=>r.walled() && j.state==='queued')
+  const count=r.state.sessions[j.key].runs
+  writeFileSync(join(f.cfg.codexHome,'config.toml'),'model="blocked"')
+  r.pump()
+  await until(()=>lines(join(f.home,'probes')).length>0 && !r.checking)
+  expect(f.effects()).toEqual(['act refuse'])
+  expect(r.state.sessions[j.key].runs).toBe(count)
+  expect(j.state).toBe('queued')
+  expect(r.walled()).toBe(true)
+})
