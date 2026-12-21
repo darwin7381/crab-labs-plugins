@@ -66,13 +66,25 @@ test('recovery cannot unlink an uncommitted worker database still open in anothe
 
 test('a failed strict close keeps an unfinished snapshot protected until the statement is finalized', () => {
   const { file, src } = fixture(), tmp = file + '.import-' + randomUUID()
-  const db = openState(tmp), statement = db.prepare('SELECT 1')
+  // Bun 1.4+ finalizes even explicit prepare() statements on close(true).
+  // Fail the native close captured by openState, below its lease release.
+  const close = Database.prototype.close
+  let blocked: Database | undefined
+  Database.prototype.close = function (strict) {
+    if (strict && this === blocked) throw Error('simulated strict close failure')
+    return close.call(this, strict)
+  }
   try {
-    const before = files(tmp)
-    expect(() => db.close(true)).toThrow()
-    expect(() => recoverPublication(src, file)).toThrow(/in use/)
-    expect(files(tmp)).toEqual(before)
-  } finally { statement.finalize(); db.close(true) }
+    const db = openState(tmp), statement = db.prepare('SELECT 1 n')
+    blocked = db
+    try {
+      const before = files(tmp)
+      expect(() => db.close(true)).toThrow('simulated strict close failure')
+      expect(() => recoverPublication(src, file)).toThrow(/in use/)
+      expect(files(tmp)).toEqual(before)
+      expect(statement.get()).toEqual({ n: 1 })
+    } finally { blocked = undefined; statement.finalize(); db.close(true) }
+  } finally { Database.prototype.close = close }
   recoverPublication(src, file)
   expect(existsSync(tmp)).toBe(false)
 })
@@ -140,22 +152,22 @@ for (const inject of [false,true]) test('publication recovery, cleanup, identity
     // Air returned 6922 on the existing reader after the extra links were
     // removed. The four names can be intact even when the handle is stale.
     const sql = 'SELECT COUNT(*) n FROM archived'
-    const read = () => reader.query(sql).get()
-    const original = Database.prototype.prepare
-    if (inject) Database.prototype.prepare = function (sql:string,...args:any[]) {
-      const stmt = original.call(this,sql,...args)
-      if (this === reader) stmt.get = () => { throw Object.assign(Error('disk I/O error'),{errno:6922}) }
-      return stmt
-    } as typeof original
-    let stale = false
+    // Inject below the statement wrapper. query() need not call public prepare().
+    let injected = false, stale = false
     try {
-      expect(read()).toEqual({ n: 1 })
+      const stmt = reader.query(sql)
+      if (inject) stmt.native.get = () => {
+        injected = true
+        throw Object.assign(Error('disk I/O error'), { errno: 6922 })
+      }
+      expect(stmt.get()).toEqual({ n: 1 })
       expect(connectionFailed(reader)).toBe(false)
     } catch (error) {
       expect(error).toMatchObject({code:'SQLITE_IOERR_VNODE',errno:6922})
       expect(connectionFailed(reader)).toBe(true)
       stale = true
-    } finally { Database.prototype.prepare = original }
+    }
+    expect(injected).toBe(inject)
     if (inject) expect(stale).toBe(true)
     expect(files(file)).toEqual(before)
     // Independently reopen the verified name. Never accept an unreadable DB,
@@ -256,28 +268,25 @@ test('a standalone history reader stops mid-scan and opens a fresh connection on
   const { file, dir } = fixture()
   new LaneHistory(dir, file).close()
   const inode = identity(file), reader = laneHistory(dir, file, true)
-  const prepare = Database.prototype.prepare, log = console.error, alerts: string[] = []
+  const log = console.error, alerts: string[] = []
   try {
     console.error = message => { alerts.push(String(message)) }
-    Database.prototype.prepare = function (sql: string, ...args: any[]) {
-      const stmt = prepare.call(this, sql, ...args)
-      if (this === reader['db']) {
-        const iterate = stmt.iterate.bind(stmt)
-        stmt.iterate = function* (...values) {
-          for (const row of iterate(...values)) {
-            if (identity(file) !== inode) throw Object.assign(Error('disk I/O error'), { errno: 6922 })
-            yield row
-          }
-        }
-      }
-      return stmt
-    } as typeof prepare
-    const rows = reader['db'].query('SELECT 1 n UNION ALL SELECT 2 n').iterate()
+    const stmt = reader['db'].query('SELECT 1 n UNION ALL SELECT 2 n')
+    const rows = stmt.iterate()
     expect(rows.next().value).toEqual({ n: 1 })
+    // Bun 1.5 uses iterateNext after the first row. Older Bun calls iterate again.
+    const native = stmt.native
+    const method = 'iterateNext' in native ? 'iterateNext' : 'iterate'
+    const step = native[method].bind(native)
+    native[method] = (...args: any[]) => {
+      if (identity(file) !== inode) throw Object.assign(Error('disk I/O error'), { errno: 6922 })
+      return step(...args)
+    }
     renameSync(dir, dir + '.old')
     mkdirSync(dir)
     writeFileSync(file, 'replacement')
     expect(() => rows.next()).toThrow(/SQLITE_IOERR_VNODE/)
+    expect(reader.invalid).toBe(true)
     expect(alerts).toHaveLength(1)
     expect(alerts[0]).toContain('SQLITE_IOERR_VNODE')
     renameSync(dir, dir + '.other')
@@ -287,9 +296,54 @@ test('a standalone history reader stops mid-scan and opens a fresh connection on
     expect(next.hasLedger()).toBe(true)
   } finally {
     console.error = log
-    Database.prototype.prepare = prepare
     closeLaneHistory(file)
   }
+})
+
+test('a cached query observes real SQLite step failures on every execution method', () => {
+  const { file } = fixture()
+  openState(file).close(true)
+  const sql = 'UPDATE meta SET invalid=invalid+1 RETURNING invalid'
+  for (const method of ['get', 'all', 'run', 'values', 'raw', 'iterate', Symbol.iterator] as const) {
+    using reader = openState(file, true)
+    const stmt = reader.query(sql), step = stmt[method]
+    // Cache hits must not wrap a statement again.
+    expect(reader.query(sql)[method]).toBe(step)
+    expect(connectionFailed(reader)).toBe(false)
+    expect(() => {
+      if (method === 'iterate' || method === Symbol.iterator) stmt[method]().next()
+      else stmt[method]()
+    }).toThrow(expect.objectContaining({ code: 'SQLITE_READONLY', errno: 8 }))
+    expect(connectionFailed(reader)).toBe(true)
+  }
+})
+
+test('BEGIN IMMEDIATE reports a real writer conflict before the transaction callback runs', () => {
+  const { file } = fixture()
+  using db = openState(file)
+  using other = new Database(file, { readwrite: true, create: false })
+  db.exec('PRAGMA busy_timeout=1')
+  other.exec('BEGIN IMMEDIATE')
+  let called = false
+  const tx = db.transaction(() => { called = true })
+  expect(() => tx.immediate()).toThrow(/external writer/)
+  expect(called).toBe(false)
+  expect(connectionFailed(db)).toBe(true)
+  expect(db.inTransaction).toBe(false)
+})
+
+test('a SQLite error from another database in the callback rolls back without failing state', () => {
+  const { file } = fixture()
+  using db = openState(file)
+  using other = new Database(':memory:')
+  other.exec('CREATE TABLE t(n); PRAGMA query_only=ON')
+  const tx = db.transaction(() => {
+    db.query('UPDATE meta SET invalid=invalid+1').run()
+    other.exec('INSERT INTO t VALUES(1)')
+  })
+  expect(tx).toThrow(expect.objectContaining({ code: 'SQLITE_READONLY' }))
+  expect(connectionFailed(db)).toBe(false)
+  expect(db.query('SELECT invalid FROM meta').get()).toEqual({ invalid: 0 })
 })
 
 test('shutdown waits for an in-flight digest, cancels queued pumps and closes every handle before tmp cleanup', async () => {
@@ -506,13 +560,19 @@ test('review5 6 even a caught reader fault forbids the open COMMIT and retained 
   try {
     const {stateFailure} = await import('./lanes-sqlite.ts')
     const write = db.query('UPDATE meta SET invalid=invalid+1')
+    let calls = 0, published = false
     const tx = db.transaction(()=>{
+      calls++
       write.run()
+      j.afterCommit(()=>{ published = true })
       try { stateFailure(reader,Error('broken state')) } catch {}
     })
     expect(()=>tx.immediate()).toThrow('broken state')
     expect(db.inTransaction).toBe(false)
-    expect(()=>write.run()).toThrow()
+    expect(()=>write.run()).toThrow('broken state')
+    expect(()=>tx.immediate()).toThrow('broken state')
+    expect(calls).toBe(1)
+    expect(published).toBe(false)
     expect(reader.query('SELECT invalid FROM meta').get()).toEqual({invalid:0})
     expect(alerts).toHaveLength(1)
   } finally { await L.stopLanes() }
