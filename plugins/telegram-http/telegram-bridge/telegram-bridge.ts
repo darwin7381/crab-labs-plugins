@@ -20,7 +20,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Agent } from './agent.ts'
 import { bridgeOwnsBot, carried, discover, MEMBER_RE, readSettings, readToken, settingsPath, type Found, type Settings } from './agents.ts'
-import { Poller, type PollerDeps } from './inbound.ts'
+import { abortableSleep, Poller, type PollerDeps } from './inbound.ts'
 import { errCode, errSaid, OnsenClient } from './onsen.ts'
 import { Drawer } from './outbound.ts'
 import { StageTwo } from './stage-two.ts'
@@ -155,6 +155,7 @@ export class Bridge {
   membersAt = -Infinity
   approvalsAt = 0
   running = false
+  private readonly sleep = abortableSleep
   private feedAc = new AbortController()
   private feedP: Promise<void> | null = null
   private quiet = new Map<string, number>()
@@ -469,9 +470,6 @@ export class Bridge {
     this.stats.feed_items += todo.length
     await Promise.all(todo.map(it => this.drawer.enqueue(it).then(() => { this.state.data.feed.drawn.push(String(it.seq)); this.state.dirty() })))
   }
-  private sleep(ms: number, signal: AbortSignal): Promise<void> {
-    return new Promise(res => { if (signal.aborted) return res(); const t = setTimeout(res, ms); signal.addEventListener('abort', () => { clearTimeout(t); res() }, { once: true }) })
-  }
 
   async start(): Promise<void> {
     this.running = true
@@ -483,6 +481,7 @@ export class Bridge {
     this.feedAc.abort()
     await this.feedP
     await Promise.all([...this.pollers.values()].map(p => p.stop()))
+    await this.drawer.drain()
     for (const a of this.agents.values()) a.stop()
     this.state.flush()
   }

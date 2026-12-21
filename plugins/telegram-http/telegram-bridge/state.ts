@@ -19,7 +19,7 @@ import { join } from 'node:path'
 
 // Scoped like blocked (member:chat:Telegram id). Only timing and delivery evidence, never message bodies.
 export type InboundRec = { at: number; sentAt?: number; messageId?: string; takenAt?: number; answered?: boolean; checked?: boolean }
-export type SentRec = { uncertain?: boolean; answerAt?: number; replyTo?: string; member: string; chat: string; text: number[]; files: number[]; label: string | null; at: number }
+export type SentRec = { uncertain?: boolean; textComplete?: boolean; answerAt?: number; replyTo?: string; member: string; chat: string; text: number[]; files: number[]; label: string | null; at: number }
 export type ActionRec = { member: string; chat: string; msgs: number[]; text: string; at: number; done?: boolean }
 export type KeyRec = { member: string; action: string; option: string; label: string; at: number; recipient?: string; used?: boolean }
 export type Progress = { text: number[]; files: number[] }
@@ -59,8 +59,7 @@ export type StateData = {
 const empty = (): StateData => ({ inboundGroups: {}, intakeUntil: {}, feed: { after: null, drawn: [] }, accepted: [], sent: {}, actions: {}, keys: {}, keySeq: 0, retries: [], reports: [], sorry: {}, topics: {}, lines: {}, blocked: {}, inbound: {} })
 
 /** keep the newest `max` of a record keyed map (by .at) */
-function trim<T extends { at: number }>(m: Record<string, T>, max: number): void {
-  const ks = Object.keys(m)
+function trim<T extends { at: number }>(m: Record<string, T>, max: number, ks = Object.keys(m)): void {
   if (ks.length <= max) return
   ks.sort((a, b) => m[a]!.at - m[b]!.at)
   for (const k of ks.slice(0, ks.length - max)) delete m[k]
@@ -135,7 +134,14 @@ export class StateStore {
     if (this.timer) { clearTimeout(this.timer); this.timer = null }
     const d = this.data
     trim(d.inbound, 5000)
-    trim(d.sent, 3000); trim(d.actions, 1000); trim(d.keys, 3000); trim(d.topics, 2000); trim(d.lines, 500); trim(d.blocked ?? {}, 500)
+    // Keep the on-disk map compatible. Successful traffic must never evict
+    // the separate window of attempts whose receipts were lost.
+    const ids = Object.keys(d.sent)
+    if (ids.length > 3000) {
+      trim(d.sent, 3000, ids.filter(id => !d.sent[id]!.uncertain))
+      trim(d.sent, 3000, ids.filter(id => d.sent[id]?.uncertain))
+    }
+    trim(d.actions, 1000); trim(d.keys, 3000); trim(d.topics, 2000); trim(d.lines, 500); trim(d.blocked ?? {}, 500)
     const sk = Object.keys(d.sorry)
     if (sk.length > 2000) { sk.sort((a, b) => d.sorry[a]! - d.sorry[b]!); for (const k of sk.slice(0, sk.length - 2000)) delete d.sorry[k] }
     try {

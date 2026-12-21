@@ -4,12 +4,12 @@
 // The token lives only in this object's private field. It is in every request URL, so no URL is ever logged or thrown: every error message
 // goes through scrub(), which replaces bot<id>:<secret> with bot<token>. The API root (TELEGRAM_API_ROOT) is a fake server in tests.
 //
-// Bounds (server.ts:342-347, item 7 there): a send gets TELEGRAM_SEND_TIMEOUT_S (45 s), a file upload TELEGRAM_UPLOAD_TIMEOUT_S (300 s); on expiry
-// the call fails with TgTimeout, which says the message MAY have been delivered (the bridge does not send that part again). getUpdates gets its
-// long-poll time plus 15 s.
+// Bounds: a send gets TELEGRAM_SEND_TIMEOUT_S (45 s), a file upload TELEGRAM_UPLOAD_TIMEOUT_S (300 s).
+// A deadline inside the connector can still prove the request was never written. Later timeouts
+// fail with TgTimeout because Telegram may have taken the message. getUpdates gets its long-poll time plus 15 s.
 
 import { richFormatRejected, sendError, telegramResponse, unchangedTelegramEdit, warnSend } from '../outbound-log.ts'
-import { serviceFetch, stderrLog, type HttpFetch, type HttpLog } from '../service-http.ts'
+import { RequestNotSentError, serviceFetch, stderrLog, type HttpFetch, type HttpLog } from '../service-http.ts'
 
 export const scrub = (s: string): string => s.replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot<token>')
 export const errText = (e: unknown): string => scrub((e instanceof Error ? e.message : String(e)).replace(/\s+/g, ' ')).slice(0, 300)
@@ -58,7 +58,9 @@ export class Tg {
       if (!data.ok) throw new TgError(method, data.error_code, data.description, data.parameters?.retry_after != null ? Number(data.parameters.retry_after) : undefined)
       return data.result
     } catch (e) {
-      const failure = outer?.aborted ? new Error(`${method}: aborted`) : deadline.aborted ? new TgTimeout(method, boundMs)
+      const failure = outer?.aborted ? new Error(`${method}: aborted`)
+        : e instanceof RequestNotSentError ? new RequestNotSentError(e, `${method}: ${sendError(e)}`)
+        : deadline.aborted ? new TgTimeout(method, boundMs)
         : e instanceof TgError ? e : new Error(`${method}: ${sendError(e)}`, { cause: e })
       const fallback = richFallback && failure instanceof TgError && richFormatRejected(failure.code, failure.description)
       if (!fallback && (SENDS.has(method) || UPLOADS.has(method))) warnSend(this.o.log ?? stderrLog, method, chat, failure)

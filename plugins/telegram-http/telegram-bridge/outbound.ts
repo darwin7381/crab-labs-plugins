@@ -22,10 +22,11 @@
 //                   5 s); only the newest of a batch; one older than 15 min dropped
 //   restart_line, thread, commands: stage-two.ts (DrawDeps.extra)
 import { inChat } from '../outbound-log.ts'
+import { RequestNotSentError } from '../service-http.ts'
 import { SEND_NOW } from '../control-wait.ts'
 import type { Agent } from './agent.ts'
 import { retryable, errSaid, type OnsenClient } from './onsen.ts'
-import { chatScope, type InboundRec, type Progress, type RetryRec, type StateStore } from './state.ts'
+import { chatScope, type InboundRec, type Progress, type ReportRec, type RetryRec, type StateStore } from './state.ts'
 import { editText, labelParts, MAX_CHUNK_LIMIT, sendTextParts, type Button } from './tg-format.ts'
 import { errText, TgError, TgTimeout } from './tg.ts'
 
@@ -62,6 +63,8 @@ class RetryDownload extends Error {}
 
 export class Drawer {
   private lanes = new Map<string, Promise<void>>()
+  private retrying = new Set<RetryRec>()
+  private reporting = new Set<ReportRec>()
   readonly stats = { items: 0, drawn: 0, failed: 0, retried: 0, reports: 0, reports_failed: 0, skipped: 0 }
   constructor(readonly d: DrawDeps) {}
   private now(): number { return (this.d.now ?? Date.now)() }
@@ -75,6 +78,8 @@ export class Drawer {
     void p.finally(() => { if (this.lanes.get(key) === p) this.lanes.delete(key) })
     return p
   }
+  /** After the last round and feed batch, wait for dispatched retries too. */
+  async drain(): Promise<void> { await Promise.all(this.lanes.values()) }
   /** one feed item, in its chat's order; resolves when its first try is over (sent, failed, or waiting for a retry) */
   enqueue(item: any): Promise<void> {
     this.stats.items++
@@ -171,7 +176,7 @@ export class Drawer {
         progress.files.push(Number(r.message_id))
       }
     } catch (e) {
-      return this.sendFailed(a, item, progress, rec, e)
+      return this.sendFailed(a, item, progress, rec, e, label, progress.text.length === parts.plain.length)
     }
     // done: every part went (a file Onsen could not give us is the one exception: reported failed with the rest)
     const fileIds = progress.files.filter(n => n > 0)
@@ -189,24 +194,24 @@ export class Drawer {
       : { client: 'telegram', state: 'sent', client_msg_ids: ids, at: new Date(this.now()).toISOString(), error: null })
   }
 
-  private async sendFailed(a: Agent, item: any, progress: Progress, rec: RetryRec | undefined, e: unknown): Promise<void> {
+  private async sendFailed(a: Agent, item: any, progress: Progress, rec: RetryRec | undefined, e: unknown,
+    label: string | null, textComplete: boolean): Promise<void> {
     const id = String(item.message.id)
-    // Retry only explicit transient Bot API refusals and downloads that
-    // failed before we attempted the corresponding Telegram upload.
-    const unknown = !(e instanceof RetryDownload || e instanceof TgError)
+    // A generic network error can also occur after Telegram took the write.
+    const unsent = e instanceof RetryDownload || e instanceof RequestNotSentError
+    const unknown = !unsent && !(e instanceof TgError)
     const why = (e instanceof TgTimeout ? 'timeout: ' : unknown ? 'delivery unknown: ' : '') + errText(e)
     const attempt = (rec?.attempt ?? 0) + 1
-    const retry = e instanceof RetryDownload || (e instanceof TgError && (e.code === 429 || e.code >= 500))
+    const retry = unsent || (e instanceof TgError && (e.code === 429 || e.code >= 500))
     const r429 = e instanceof TgError && e.code === 429 ? Math.max(1, e.retryAfter ?? 5) * 1000 : null
     const delays = this.d.retryDelaysMs ?? RETRY_DELAYS_MS
     if (!retry || attempt > delays.length) {
       if (rec) this.st.retries = this.st.retries.filter(r => r !== rec)
       if (unknown) {
-        // Remember the attempt before reporting it. A feed replay can have a
-        // different sequence number, even after a bridge restart.
+        // report() commits this marker, the known IDs and the pending
+        // failure in one snapshot before it contacts Onsen.
         this.st.sent[id] = { member: a.member, chat: String(item.chat), text: progress.text, files: progress.files.filter(n => n > 0),
-          label: item.author_label ?? null, at: this.now(), uncertain: true }
-        this.d.state.flush()
+          label, at: this.now(), uncertain: true, textComplete }
       } else this.d.state.dirty()
       this.stats.failed++; a.stats.draw_failed++
       this.d.log('warn', `${a.member}: message ${id} to chat ${item.chat} failed after ${attempt} tr${attempt > 1 ? 'ies' : 'y'} (${why}); ${progress.text.length + progress.files.filter(n => n > 0).length} part(s) went: reported failed`)
@@ -224,7 +229,16 @@ export class Drawer {
   }
 
   /** POST /api/onsen/v1/messages/<id>/delivery; one Onsen does not take now is kept and sent again */
-  async report(messageId: string, body: Record<string, unknown>, tries = 0): Promise<boolean> {
+  private async report(messageId: string, body: Record<string, unknown>, pending?: ReportRec): Promise<boolean> {
+    const uncertain = this.st.sent[messageId]?.uncertain
+    if (uncertain && !pending) {
+      pending = { message_id: messageId, body, tries: 0, due: this.now() }
+      this.st.reports.push(pending)
+      this.d.state.flush()
+    }
+    // Keep the entry in every snapshot until the response arrives, including
+    // during a retry. Only the live process needs the concurrency guard.
+    if (pending) this.reporting.add(pending)
     let ok = false, keep = false, said = ''
     try {
       const r = await this.d.onsen.req('POST', `/messages/${encodeURIComponent(messageId)}/delivery`, body)
@@ -232,8 +246,13 @@ export class Drawer {
       keep = !ok && retryable(r)
       said = `HTTP ${r.status || 'no credential'} ${errSaid(r)}`
     } catch (e) { keep = true; said = errText(e) }
-    if (ok) { this.stats.reports++; return true }
-    if (keep) {
+    if (pending) {
+      this.reporting.delete(pending)
+      this.st.reports = this.st.reports.filter(x => x !== pending)
+    }
+    if (ok) this.stats.reports++
+    else if (keep) {
+      const tries = pending?.tries ?? 0
       if (tries === 0) this.d.log('warn', `delivery report of message ${messageId} (${body.state}) not taken (${said}); sent again every 10 s`)
       this.st.reports = this.st.reports.filter(x => x.message_id !== messageId || x.body.state !== body.state)
       this.st.reports.push({ message_id: messageId, body, tries: tries + 1, due: this.now() + 10_000 })
@@ -242,37 +261,42 @@ export class Drawer {
       this.stats.reports_failed++
       this.d.log('warn', `delivery report of message ${messageId} (${body.state}) refused: ${said}; dropped`)
     }
-    this.d.state.dirty()
-    return false
+    if (uncertain) this.d.state.flush()
+    else if (pending || !ok) this.d.state.dirty()
+    return ok
   }
 
   /** every second: the retries and reports that are due */
   async tick(): Promise<void> {
     const t = this.now()
     for (const r of [...this.st.retries]) {
-      if (r.due > t) continue
-      r.due = Infinity                       // taken: not picked again while it runs
+      if (r.due > t || this.retrying.has(r)) continue
       const a = this.d.agentOf(String(r.item.member))
       if (!a) { this.st.retries = this.st.retries.filter(x => x !== r); this.d.state.dirty(); continue }
+      this.retrying.add(r)
       void this.lane(chatScope(a.member, String(r.item.chat)), () => inChat(r.item.chat, () => this.drawMessage(a, r.item, r)))
+        .finally(() => this.retrying.delete(r))
     }
     for (const x of [...this.st.reports]) {
-      if (x.due > t) continue
-      this.st.reports = this.st.reports.filter(y => y !== x)
-      await inChat(this.st.sent[x.message_id]?.chat, () => this.report(x.message_id, x.body, x.tries))
+      // A feed lane may have settled x while we awaited an earlier report.
+      if (x.due > t || this.reporting.has(x) || !this.st.reports.includes(x)) continue
+      await inChat(this.st.sent[x.message_id]?.chat, () => this.report(x.message_id, x.body, x))
     }
   }
 
   // ---- the other types -------------------------------------------------------------------------------------------------------------
   async drawEdit(a: Agent, item: any): Promise<void> {
     const chat = String(item.chat), rec = this.st.sent[String(item.message_id)]
-    if (rec?.uncertain) return
+    // An unconfirmed file doesn't invalidate the confirmed text. Never infer
+    // missing IDs from the feed or create more parts for an uncertain send.
+    if (rec?.uncertain && (!rec.textComplete || !rec.text.length || rec.member !== a.member || rec.chat !== chat)) return
     const ids: number[] = rec?.text?.length ? rec.text : (Array.isArray(item.client_msg_ids) ? item.client_msg_ids : []).map(Number).filter((n: number) => n > 0)
     if (!ids.length) { this.d.log('warn', `${a.member}: an edit of message ${item.message_id}: no Telegram message of it is known; not drawn`); return }
     const c = this.conf(a)
     const parts = labelParts(rec?.label ?? null, String(item.text ?? ''), c.limit, this.d.useRich, c.mode)
     const n = Math.min(ids.length, parts.plain.length)
     for (let i = 0; i < n; i++) await editText(a.tg, chat, ids[i]!, { rich: parts.rich[i]!, plain: parts.plain[i]! }, this.d.useRich)
+    if (rec?.uncertain) return
     const kept = ids.slice(0, n)
     for (const extra of ids.slice(n)) { try { await a.tg.call('deleteMessage', { chat_id: chat, message_id: extra }) } catch (e) { this.d.log('warn', `${a.member}: deleting part ${extra} of an edited message: ${errText(e)}`) } }
     if (parts.plain.length > n) {

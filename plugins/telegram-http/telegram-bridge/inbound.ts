@@ -129,7 +129,7 @@ export function clientMetaOf(m: any, o: { fromReply?: boolean; imageError?: bool
   return out
 }
 
-const defaultSleep = (ms: number, signal: AbortSignal): Promise<void> => new Promise(r => {
+export const abortableSleep = (ms: number, signal: AbortSignal): Promise<void> => new Promise(r => {
   if (signal.aborted) return r()
   const t = setTimeout(() => { signal.removeEventListener('abort', done); r() }, ms)
   const done = () => { clearTimeout(t); r() }
@@ -148,7 +148,7 @@ export class Poller {
   private readonly startupMemberships: Map<string, Promise<void>>
   constructor(readonly a: Agent, readonly d: PollerDeps) { this.startupMemberships = d.startupMemberships ?? new Map() }
   private now(): number { return (this.d.now ?? Date.now)() }
-  private sleep(ms: number): Promise<void> { return (this.d.sleep ?? defaultSleep)(ms, this.ac.signal) }
+  private sleep(ms: number): Promise<void> { return (this.d.sleep ?? abortableSleep)(ms, this.ac.signal) }
 
   start(): void {
     if (this.running) return
