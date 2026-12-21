@@ -491,10 +491,16 @@ describe('the registry: which session is the main, offline and why, files vs the
   })
 
   test('1.48.3 runCli: a run still going at its timeout is killed (SIGKILL) and answers null; a normal run answers its stdout', async () => {
-    const bin = join(mkdtempSync(join(tmpdir(), 'onsen-bin-')), 'slow.sh'), pidf = `${bin}.pid`
-    writeFileSync(bin, `#!/bin/sh\ntrap '' TERM\necho $$ > ${pidf}\nexec sleep 30\n`, { mode: 0o755 })              // ignores SIGTERM
+    const pidf = join(mkdtempSync(join(tmpdir(), 'onsen-bin-')), 'slow.pid')
+    const guard = join(import.meta.dir, 'test-fixtures/fixture-guard.mjs')
+    // The CLI must survive a plain TERM long enough to distinguish it from KILL.
+    const slow = `
+      process.on('SIGTERM', () => {})
+      await Bun.write(${JSON.stringify(pidf)}, String(process.pid))
+      setTimeout(() => {}, 30_000)
+    `
     const t0 = performance.now()
-    expect(await runCli(bin, [], 400)).toBe(null)
+    expect(await runCli(process.execPath, ['--no-env-file', '--no-install', '--preload', guard, '-e', slow], 400)).toBe(null)
     expect(performance.now() - t0).toBeLessThan(2_000)
     await sleep(100)
     const pid = Number(readFileSync(pidf, 'utf8'))
@@ -532,8 +538,9 @@ describe('the registry: which session is the main, offline and why, files vs the
 
   test('1.48.4 SharedCli: a holder that died mid-run: its run is killed (only that process), then the lock is taken over; a holder never frees a successor\'s lock', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'onsen-shared-crash-')), bin = join(dir, 'fake-claude.ts')
-    writeFileSync(bin, `setTimeout(() => {}, 60_000)\n`)                // its command line keeps "agents --json"
-    const orphan = fixtures.spawn([bin, 'agents', '--json'], { env: {} })                                              // the dead holder's run, still going
+    writeFileSync(bin, `process.on('SIGTERM', () => {}); setTimeout(() => {}, 60_000)\n`)
+    // The dead holder's run must keep "agents --json" in its command line.
+    const orphan = fixtures.spawn([bin, 'agents', '--json'], { env: {} })
     await sleep(100)
     writeFileSync(join(dir, 'agents-cli.lock'), JSON.stringify({ pid: 999_999, token: 'T', at: Date.now() - 30_000 }))
     writeFileSync(join(dir, 'agents-cli.run'), JSON.stringify({ token: 'T', pid: orphan.pid, at: Date.now() - 30_000 }))
@@ -592,7 +599,7 @@ describe('the registry: which session is the main, offline and why, files vs the
     writeFileSync(script, `import { SharedCli, runCli } from ${JSON.stringify(join(import.meta.dir, 'onsen-status.ts'))}\n` +
       `const s = new SharedCli({ dir: ${JSON.stringify(dir)}, run: () => runCli(${JSON.stringify(bin)}, [], 5_000) })\n` +
       `const v = await s.read(Date.now() - 5_000); console.log(v === null ? 'null' : v.trim())\n`)
-    const ps = Array.from({ length: 20 }, () => Bun.spawn(['bun', script], { stdout: 'pipe', stderr: 'pipe' }))
+    const ps = Array.from({ length: 20 }, () => fixtures.spawn([script], { env: { PATH: process.env.PATH, HOME: dir }, stdout: 'pipe' }))
     const outs = await Promise.all(ps.map(async p => { await p.exited; return (await new Response(p.stdout).text()).trim() }))
     expect(outs).toEqual(Array(20).fill('[]'))
     const lines = readFileSync(log, 'utf8').trim().split('\n')
