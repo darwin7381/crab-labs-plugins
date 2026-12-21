@@ -390,7 +390,7 @@ function setup(over: Partial<Cfg> = {}, o?: FakeOnsen): { onsen: FakeOnsen; cfg:
       if (m==='independent probe started') appendFileSync(process.env.FAKE_CODEX_LOG!, JSON.stringify({ev:'probe'})+'\n')
       log.push(`${l} ${m}`) }, ...over }
   if (cfg.codexHome && !('codexHome' in over)) {                              // Codex's own home, as --setup leaves it (a stand-in login)
-    mkdirSync(cfg.childHome!, { recursive: true })
+    mkdirSync(cfg.childHome!, { recursive: true, mode:0o700 })
     writeFileSync(join(cfg.codexHome, 'config.toml'), cleanConfig(''))
     writeFileSync(join(cfg.codexHome, 'auth.json'), standIn(), { mode: 0o600 })
     writeFileSync(join(cfg.codexHome, 'auth.lock'), '', { mode: 0o600 })

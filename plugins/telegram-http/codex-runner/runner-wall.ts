@@ -104,6 +104,14 @@ export function loginIdentity(cfg: Cfg): string | null {
   return null
 }
 
+export function repairVersion(cfg: Cfg) {
+  if (!cfg.codexHome) return null
+  try {
+    const email = account(readFileSync(join(cfg.codexHome,'auth.json')))
+    return email ? version(join(cfg.runnerHome,'.codex-accounts',email,'auth.json')) : null
+  } catch { return null }
+}
+
 export function loginVersion(cfg: Cfg): string | null {
   if (cfg.engine === 'codex') return version(join(cfg.codexHome ?? cfg.inheritedHome, 'auth.json'))
   if (cfg.agyLoginFile) return version(cfg.agyLoginFile)
@@ -229,7 +237,8 @@ export function privateHome(cfg: Cfg): boolean {
   if (!cfg.codexHome || cfg.engine !== 'codex') return false
   try {
     const home = realpathSync(cfg.codexHome)
-    if (lstatSync(cfg.codexHome).isSymbolicLink()) return false
+    const st = lstatSync(cfg.codexHome)
+    if (!st.isDirectory() || st.uid !== process.getuid!() || (st.mode & 0o777) !== 0o700) return false
     for (const reserved of [join(cfg.runnerHome, '.codex'), cfg.authFrom, join(cfg.runnerHome, '.codex-accounts')]) {
       if (!existsSync(reserved)) continue
       const root = realpathSync(reserved)

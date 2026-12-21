@@ -61,7 +61,7 @@ import { groupProbe } from './group-probe.ts'
 import { installProfile, installSessions } from './profile.ts'
 import { exclusive } from './locks.ts'
 import { invalidLoginMessage, turnEvidence } from './turn.ts'
-import { effectiveModel, fingerprint, canRotate, privateHome, privateLogin, modelIdentity, rotate, loginIdentity, loginVersion, newEpisode, publishWall, recordTransition, startupWall, usageWall, providerReset, type Episode } from './runner-wall.ts'
+import { effectiveModel, fingerprint, canRotate, privateHome, privateLogin, modelIdentity, rotate, loginIdentity, loginVersion, repairVersion, newEpisode, publishWall, recordTransition, startupWall, usageWall, providerReset, type Episode } from './runner-wall.ts'
 export { usageWall } from './runner-wall.ts'
 import { agyArgv, readAgyEvents } from './agy.ts'
 import { readRegs, writeReg, type WakeReg } from './codex-wake.ts'
@@ -352,7 +352,7 @@ export function worldConfig(text: string, root: string): { text: string; added: 
 export function setupCodexHome(cfg: Cfg, o: { force?: boolean } = {}): string[] {
   if (!cfg.codexHome || !cfg.childHome) throw new Error('Codex runner requires a dedicated home')
   mkdirSync(cfg.codexHome, { recursive: true, mode: 0o700 })
-  if (!privateHome(cfg)) throw new Error('Codex runner needs a separate home')
+  if (!privateHome(cfg)) throw new Error('Codex runner needs a private home owned by the current user (0700)')
   const owner = exclusive(join(cfg.codexHome, '.runner-owner.lock'))
   if (owner === null) throw new Error('Codex home busy')
   try {
@@ -542,6 +542,8 @@ export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, S
   generation?: number; verified_at?: number; verified_model?: string; verified_account?: string | null
   observed_login?: string | null
   repaired_login?: string
+  assignment_failure?: {since:string; status:string; next:number}
+  repair_version?: string | null
   login_check?: { id: string; since: string; job?: string; failed?: boolean; repaired?: boolean; next?: number }
   published_episode?: string
   episode?: Episode
@@ -2391,9 +2393,11 @@ export class CodexRunner {
     const c = this.cfg
     if (!c.profileTool || !existsSync(c.profileTool) || !privateLogin(c)) return 'unknown'
     const arg = command === 'sync-runner' ? c.agent : loginVersion(c)
+    const s = this.state
+    const health = s.login_check?.failed ? 'invalid' : this.walled() ? 'limited' : s.login_check ? 'checking' : 'ready'
     if (!arg) return 'unknown'
     try {
-      const child = spawnSync('python3', ['-I','-B',c.profileTool,command,c.codexHome!,arg], {
+      const child = spawnSync('python3', ['-I','-B',c.profileTool,command,c.codexHome!,arg,...(command === 'sync-runner' ? [health] : [])], {
         cwd:c.runnerHome, env:{HOME:c.runnerHome,PATH:process.env.PATH}, timeout:2500,
         encoding:'utf8', maxBuffer:4096 })
       if (child.status === 0) return JSON.parse(child.stdout).status
@@ -2425,22 +2429,42 @@ export class CodexRunner {
     void this.flushWallNotices()
   }
 
+  private machineStamp(): string {
+    const c = this.cfg, s = this.state
+    const st = statSync(join(c.runnerHome,'.codex-accounts','.machine.json'),{throwIfNoEntry:false,bigint:true})
+    return [st?.ino, st?.ctimeNs, loginVersion(c), !!s.login_check, s.login_check?.failed, this.walled()].join('/')
+  }
+
   private profileReady(): boolean {
     const c = this.cfg, s = this.state
     if (this.checkingLogin) return false
-    const active = this.checking || this.rotating || s.jobs.some(j => j.state === 'starting' || j.state === 'running')
+    const active = this.checking || this.rotating || this.procs.size || s.jobs.some(j => j.state === 'running')
     let auth = loginIdentity(c)
-    if (c.engine === 'codex' && c.profileTool && existsSync(c.profileTool) && privateLogin(c)) {
-      const generation = statSync(join(c.runnerHome,'.codex-accounts','.machine.json'),{throwIfNoEntry:false,bigint:true})
-      const stamp = [generation?.ino, generation?.ctimeNs, auth].join('/')
-      if (this.profileStamp !== stamp) {
-        if (active && this.profileStamp !== undefined) return false
-        if (!active) {
-          const status = this.profileCommand('sync-runner')
-          if (status === 'busy') return false
-          if (status === 'switched' || status === 'current') this.profileStamp = stamp
-          auth = loginIdentity(c)
+    const generation = c.engine === 'codex' ? statSync(join(c.runnerHome,'.codex-accounts','.machine.json'),{throwIfNoEntry:false,bigint:true}) : undefined
+    if (c.engine === 'codex' && (generation || c.profileTool && existsSync(c.profileTool))) {
+      const stamp = this.machineStamp()
+      if (this.profileStamp !== stamp || s.assignment_failure) {
+        if (active || (s.assignment_failure && s.assignment_failure.next > this.now())) return false
+        const status = this.profileCommand('sync-runner')
+        if (status !== 'switched' && status !== 'current') {
+          if (!s.assignment_failure && status !== 'busy') {
+            const to = c.owner ?? c.rowSetting?.('ONSEN_OWNER')?.trim()
+            if (to || c.reportConversation) (s.wall_notices ??= []).push({
+              ...(to ? {to} : {conversation_id:c.reportConversation!}), sender:'system:alert',
+              body:c.agent+' 無法套用整機登入指派，已暫停新工作。請檢查來源與鎖。', sent_at:this.iso(),
+              idem_key:'runner:assignment:'+c.agent+':'+fingerprint(stamp) })
+          }
+          if (status !== 'busy') {
+            s.assignment_failure = {since:s.assignment_failure?.since ?? this.iso(),status,next:this.now()+Math.min(c.retryMs,60_000)}
+            this.changed()
+            void this.flushWallNotices()
+          }
+          return false
         }
+        delete s.assignment_failure
+        this.profileStamp = stamp
+        auth = loginIdentity(c)
+        if (status === 'switched' && !this.walled()) s.login_check = {id:crypto.randomUUID(),since:this.iso()}
       }
     }
     if (auth && auth !== s.observed_login) {
@@ -2457,7 +2481,8 @@ export class CodexRunner {
     const check = s.login_check
     if (!check) return true
     if (active || (check.next && check.next > this.now())) return false
-    if (check.failed && !check.repaired && c.engine === 'codex') {
+    if (check.failed && c.engine === 'codex' && (!check.repaired || repairVersion(c) !== s.repair_version)) {
+      s.repair_version = repairVersion(c)
       check.repaired = true
       s.repaired_login = auth ?? undefined
       if (!this.save()) return false
@@ -2481,6 +2506,9 @@ export class CodexRunner {
         if (result === 'ok') {
           delete s.login_check
           if (this.walled() && s.episode) s.episode.expedite = true
+        } else if (result === 'walled') {
+          delete s.login_check
+          this.enterLimit(j,this.now()+3600_000,false,false)
         } else if (result === 'invalid_login') this.invalidLogin(j?.id)
       }
       this.changed()
@@ -3139,7 +3167,8 @@ export class CodexRunner {
         this.changed(j)
         if (this.stopped) return abort()
         // The journal fsync may have used up a short lease.
-        if (!valid() || !ownsProcess(j) || this.walled() || this.state.login_check || this.state.observed_login !== j.run_auth) {
+        if (!valid() || !ownsProcess(j) || (this.profileStamp !== undefined && this.profileStamp !== this.machineStamp()) ||
+            this.walled() || this.state.login_check || this.state.observed_login !== j.run_auth) {
           this.procs.delete(j.id)
           j.pid = null
           this.deferLaunch(j)
@@ -3953,6 +3982,8 @@ export class CodexRunner {
         // Keep review jobs in the pending count while another CLI runs.
         blockers: run ? [] : [...held.map(j => ({ id:'review-' + j.id, reason:'input_required', since:j.updated_at ?? j.received_at,
           until:null,menu_kind:null,assignee:this.cfg.owner ?? null,action_id:null,summary:j.id + ' ' + (j.why ?? '等待主人核對') })),
+          ...(s.assignment_failure ? [{id:'assignment',reason:'input_required',since:s.assignment_failure.since,until:null,menu_kind:null,
+            assignee:this.cfg.owner ?? null,action_id:null,summary:'整機登入待辦未完成，請檢查登入來源'}] : []),
           ...(s.notice_failure ? [{id:'notice',reason:'input_required',since:s.notice_failure.at,until:null,menu_kind:null,
             assignee:this.cfg.owner ?? null,action_id:null,summary:'通知未送達，將重試，請檢查收件設定（HTTP ' + s.notice_failure.status + '）'}] : []),
           ...(s.login_check ? [{ id:'login', reason:s.login_check.failed ? 'input_required' : 'dependency', since:s.login_check.since, until:null,menu_kind:null,assignee:null,
@@ -3989,7 +4020,7 @@ async function main(): Promise<void> {
     const issues = new Set<string>()
     try {
       const home = cfg.codexHome ?? cfg.stateDir
-      for (const file of [join(cfg.stateDir,'.runner.lock'),join(home,'.jobs.lock'),join(home,'.runner-owner.lock')])
+      for (const file of [join(cfg.stateDir,'.runner.lock'),join(home,'.jobs.lock'),join(home,'.runner-owner.lock'),join(home,'.auto.lock')])
         if (exclusive(file) === null) issues.add('runner or CLI active')
       const s: State = JSON.parse(readFileSync(join(cfg.stateDir,'state.json'),'utf8'))
       for (const j of s.jobs) {
@@ -4000,6 +4031,17 @@ async function main(): Promise<void> {
       if (s.wall_notices?.length || s.item_reports?.length || s.episode?.deferred_clear) issues.add('pending acknowledgements')
       if (Object.keys(s.forwards ?? {}).length) issues.add('forwarding')
       if (s.login_check) issues.add('pending login check')
+      if (s.assignment_failure) issues.add('pending machine assignment')
+      const store = join(cfg.runnerHome,'.codex-accounts')
+      const machine = join(store,'.machine.json')
+      if (cfg.codexHome && existsSync(machine)) {
+        const choice = JSON.parse(readFileSync(machine,'utf8'))
+        const row = JSON.parse(readFileSync(join(store,'.runners', cfg.agent+'.json'),'utf8'))
+        const instance = statSync(home,{bigint:true})
+        if (!choice.id || choice.id !== row.seen || row.version !== loginVersion(cfg) ||
+            row.instance !== instance.dev+':'+instance.ino || !row.email || loginIdentity(cfg) !== fingerprint(row.email) ||
+            (choice.email !== row.email && row.reason !== 'auto')) issues.add('pending machine assignment')
+      }
       if (s.walled_until || s.episode?.pending) issues.add('active wall')
       if (cfg.codexHome && !privateLogin(cfg)) issues.add('private home')
       if (s.episode) {

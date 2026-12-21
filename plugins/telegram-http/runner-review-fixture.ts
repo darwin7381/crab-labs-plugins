@@ -109,7 +109,7 @@ function fixture(engine='codex', events=new Map<string,any[]>()) {
     CODEX_BIN: bin, AGY_BIN: bin, CODEX_RUNNER_TMUX_ROOT:join(home,'tmp'), CODEX_RUNNER_SWAP_TOOL:'',
     CODEX_RUNNER_AGENT:'review', ONSEN_OWNER:'review-owner', ONSEN_BASE:'http://fixture.invalid'})
   if (cfg.codexHome) {
-    mkdirSync(cfg.childHome,{recursive:true})
+    mkdirSync(cfg.childHome,{recursive:true,mode:0o700})
     login = join(cfg.codexHome,'auth.json')
     writeFileSync(login,mockLogin('first@example.test'),{mode:0o600})
     writeFileSync(join(cfg.codexHome,'auth.lock'),'',{mode:0o600})

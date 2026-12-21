@@ -6,10 +6,12 @@ import { exclusive } from './locks.ts'
 
 // Return only the profile identity. Never include input bytes or parser errors
 // in an exception, the journal, argv or a notification.
-export function account(raw: Buffer): string | null {
+export function account(raw: Buffer, source = false): string | null {
   try {
-    const t = JSON.parse(raw.toString()).tokens
-    if (![t.id_token,t.access_token,t.refresh_token].every(x => typeof x === 'string' && x.trim())) return null
+    const data = JSON.parse(raw.toString()), t = data.tokens
+    if (![t.id_token,t.access_token].every(x => typeof x === 'string' && x.trim())) return null
+    if (!(typeof t.refresh_token === 'string' && t.refresh_token.trim()) &&
+        (source || t.refresh_token !== '' || data.runner_access_only !== true)) return null
     const email = JSON.parse(Buffer.from(t.id_token.split('.')[1], 'base64url').toString()).email
     return typeof email === 'string' && /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(email) ? email.toLowerCase() : null
   } catch { return null }
@@ -23,8 +25,30 @@ export function privateFile(path: string): boolean {
 export function installProfile(cfg: Cfg, force: boolean): string[] {
   const home = cfg.codexHome!
   const dest = join(home,'auth.json'), lock = join(home,'auth.lock')
+  const existing = lstatSync(dest,{throwIfNoEntry:false})
+  const guardFile = lstatSync(lock,{throwIfNoEntry:false})
   const keep = !force && privateFile(dest) && account(readFileSync(dest))
-  if (keep && privateFile(lock)) return ['kept private login', 'kept private lock']
+  if (keep && privateFile(lock)) {
+    // Migrate a pre-round-4 private copy without changing the selected account.
+    const held = exclusive(lock)
+    if (held === null) throw Error('destination login busy')
+    const tmp = join(home,'.install-' + crypto.randomUUID())
+    try {
+      const data = JSON.parse(readFileSync(dest,'utf8'))
+      if (data.tokens.refresh_token) {
+        data.tokens.refresh_token = ''
+        data.runner_access_only = true
+        const fd = openSync(tmp,'wx',0o600)
+        try { writeFileSync(fd,JSON.stringify(data)); fsyncSync(fd) } finally { closeSync(fd) }
+        renameSync(tmp,dest)
+      }
+    } finally { closeSync(held); rmSync(tmp,{force:true}) }
+    return ['kept private login', 'kept private lock']
+  }
+  if (!force && ((existing && !existing.isSymbolicLink()) ||
+      (guardFile && !guardFile.isSymbolicLink() && !privateFile(lock)))) {
+    throw Error('unsafe existing runner auth.json or auth.lock, inspect ownership, contents and mode 0600')
+  }
   const tmp = join(home,'.install-' + crypto.randomUUID())
   const source = join(cfg.authFrom,'auth.json'), guard = join(cfg.authFrom,'auth.lock')
   if (lstatSync(cfg.authFrom).isSymbolicLink() || !privateFile(guard)) throw Error('missing or unsafe source lock')
@@ -35,10 +59,16 @@ export function installProfile(cfg: Cfg, force: boolean): string[] {
     const fd = openSync(source, constants.O_RDONLY | constants.O_NOFOLLOW)
     try {
       const before = fstatSync(fd, {bigint:true})
-      const raw = readFileSync(fd)
-      const email = account(raw)
+      const sourceBytes = readFileSync(fd)
+      const email = account(sourceBytes,true)
       if (!email || (dirname(cfg.authFrom) === join(cfg.runnerHome,'.codex-accounts') &&
           cfg.authFrom !== join(cfg.runnerHome,'.codex-accounts',email))) throw Error('incomplete or inconsistent source login')
+      // Keep renewal at the source. A runner never consumes its sibling's
+      // single-use refresh grant, even if the provider rotates on every use.
+      const data = JSON.parse(sourceBytes.toString())
+      data.tokens.refresh_token = ''
+      data.runner_access_only = true
+      const raw = Buffer.from(JSON.stringify(data))
       if (!privateFile(lock)) {
         writeFileSync(tmp, '', {flag:'wx',mode:0o600})
         renameSync(tmp, lock)
