@@ -68,8 +68,17 @@ export function messageArg(id: string): string {
   return call && Number.isSafeInteger(Number(call[1])) ? call[1]! : JSON.stringify(id)
 }
 const fullMarker = (id: string) => `…（全文：message(${messageArg(id)})）`
-export function peerPreview(text: string, max: number, id: unknown, line: string): string {
-  const n = String(id ?? '').replace(/^mail-/, '')
+// State, the ledger index, raw JSONL and message() use the same numeric key.
+// A prefix also constrains which line may supply the body.
+export function peerReference(id: unknown): {number:string; line?:'call'|'mail'} | null {
+  if (typeof id !== 'string' && !Number.isSafeInteger(id)) return null
+  const m = /^(?:(mesh[ -]|mail-|#|btcc_msg_id[\s:=]+))?([1-9]\d{0,17})$/i.exec(String(id).trim())
+  return m ? { number:m[2]!, line:!m[1] ? undefined : /^(?:mail-|#)$/i.test(m[1]) ? 'mail' : 'call' } : null
+}
+export const peerPreviewCaps = { lane:200, main:300 } as const
+export function peerPreview(text: string, writer: keyof typeof peerPreviewCaps, id: unknown, line: string): string {
+  const max = peerPreviewCaps[writer]
+  const n = peerReference(id)?.number ?? ''
   const ref = /^[1-9]\d{0,17}$/.test(n) && (line === 'call' || line === 'mail') ? (line === 'mail' ? 'mail-' + n : n) : null
   return text.slice(0, max) + (text.length > max && ref ? fullMarker(ref) : '')
 }
@@ -117,10 +126,12 @@ const laneName = (l: string) => (l === 'router' ? '分流器' : l)
  *  (002e run: the 12:50 failure was reported as "04:55"). Zone: LANES_TZ (IANA name), label LANES_TZ_LABEL. */
 const TZ = process.env.LANES_TZ || 'Asia/Taipei'
 export const TZ_LABEL = process.env.LANES_TZ_LABEL || 'UTC+8'
+let localFormat: Intl.DateTimeFormat | undefined
 function localParts(ms: number): Record<string, string> {
   const o: Record<string, string> = {}
-  for (const x of new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(new Date(ms))) o[x.type] = x.value
+  localFormat ??= new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  for (const x of localFormat.formatToParts(new Date(ms))) o[x.type] = x.value
   return o
 }
 /** "MM-DD HH:MM" in the local zone. */

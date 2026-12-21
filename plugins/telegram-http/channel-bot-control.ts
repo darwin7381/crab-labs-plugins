@@ -330,7 +330,7 @@ const SWITCH_TOTAL_CAP_MS = 12 * 60_000
 let mainModel: MainModelControl | undefined
 export function configureMainModel(main: () => ModelMainLookup, binding: MainPaneBinding, manifest: string,
   report: (e: unknown) => void, restart = restartClaudeTUI,
-  timing: { idleMs?: number; pollMs?: number; retryDelayMs?: number; children?: (main: ModelMain) => string[] } = {}): MainModelControl {
+  timing: { idleMs?: number; pollMs?: number; retryDelayMs?: number; clearApplied?: (typed: ModelMain) => boolean; children?: (main: ModelMain) => string[] } = {}): MainModelControl {
   // CHANNEL_BOT_CONTROL_WAIT_MS: a shorter bound for one request (daemon tests); production uses SWITCH_IDLE_WAIT_MS.
   const controlWait = Number(process.env.CHANNEL_BOT_CONTROL_WAIT_MS ?? '')
   const initial = main()
@@ -1373,7 +1373,7 @@ async function runMainControlNow(control: MainModelControl, command: string, tmu
     let cancelClear: (() => void) | undefined
     const result = await control.command(command, sendNotice, (main, willType) => {
       if (hooks?.member && !hooks.member.current(main.pid, main.sessionId)) throw new Error('主線或回合已變動')
-      if (command === '/clear' && willType) cancelClear = hooks?.beforeClear?.(main.pid, main.sessionId)
+      if (command === '/clear' && (willType || !hooks?.member)) cancelClear = hooks?.beforeClear?.(main.pid, main.sessionId)
       if (command === '/clear' && hooks?.command) markDeliberateRestart(hooks.command, true)
       // A retried /effort types again: keep the snapshot from before the first attempt.
       if (command.startsWith('/effort ') && isModelScopeSession() && !effort) effort = readGlobalEffortSnapshot()

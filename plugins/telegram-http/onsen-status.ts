@@ -656,6 +656,7 @@ export class LanesTap {
       }
     } else if (row.rec === 'main') {
       this.leadOpen = true
+      if (line.source === 'clear' && line.session_id) this.endedAt = this.now()
       if (typeof line.tool_open === 'string') this.tool = { name: line.tool_open, started_at: row.ts }
       else if ('tool_open' in line) this.tool = null
       if (row.state === 'in_turn' && row.prompt_id && row.prompt_id !== this.turn?.prompt) {
@@ -1215,6 +1216,14 @@ export class Streams {
 
 type Via = { via: 'files' | 'cli'; why: string; check: { at: string; agree: boolean; why: string | null } | null }
 export class Registry implements StatusSource {
+  // A verified /clear rewrites an existing TUI's file. It can omit procStart, just as
+  // it does for control lookup. Accept that version immediately for the status pin.
+  private cleared?: RegEntry
+  confirmedClear(peers: ReadonlySet<number>): void {
+    const main = this.modelMain(null, peers)
+    if (main) this.cleared = this.cache.get(join(this.o.dir, main.pid + '.json'))?.e ?? undefined
+    this.o.changed?.()
+  }
   private cache = new Map<string, { m: number; size: number; e: RegEntry | null; bad: boolean; unknownControl: boolean }>()
   private v: Via = { via: 'files', why: '', check: null }
   private cliRead: RegEntry[] = []
@@ -1306,7 +1315,7 @@ export class Registry implements StatusSource {
       // REG_YOUNG_MS is not judged yet, it is read again on the next pass
       // A complete interactive identity can bind controls immediately. Claude 2.1.332
       // on macOS can omit procStart on every status update, including when it opens its picker.
-      if (!forControl && c.bad && Date.now() - st.mtimeMs < REG_YOUNG_MS) { this.cache.delete(f); continue }
+      if (!forControl && c.bad && !(c.e === this.cleared && !c.unknownControl) && Date.now() - st.mtimeMs < REG_YOUNG_MS) { this.cache.delete(f); continue }
       if (forControl && c.unknownControl && this.alive(Number(n.slice(0, -5)))) unsettled.add(Number(n.slice(0, -5)))
       if (c.e) entries.push(c.e)
       if (c.bad) { bad.push(n); if (!forControl && Date.now() - st.mtimeMs < REG_SETTLE_MS) unsettled.add(Number(n.slice(0, -5))) }

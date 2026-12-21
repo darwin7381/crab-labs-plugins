@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // Universe 002k (G16): a main parked on Claude Code's limit menu reads nothing. (a) the wall-down step looks at the pane and drives the option that continues or
 // waits, never one that spends money; otherwise the menu goes to Joey again; (b) a delivery that stays queued with the main alive and silent gets one push and a
 // lane.main_deaf record; (c) the picker log carries the option labels. Pane, drive and Logos are stand-ins; the "model" is a shell script. No network, no model.
@@ -207,7 +208,7 @@ esac`)
       const id = bound ? work[0] : reminders[0].id
       if (bound) expect(L.__journal().get('msg', id)).toMatchObject({ state: 'queued', reason: 'stop_failure:rate_limit' })
       const ids = main.items(() => true).map(r => r.id)
-      const journal = L.__journal().path, offset = readFileSync(journal, 'utf8').length
+      const journal = L.__journal().path, offset = [...stateChanges(journal)].length
       writeFileSync(screen, LIMIT_PANE(SAFE, 1)); writeFileSync(keys, '')
       wall.walled = false
       wall.clearedMs = Date.now()
@@ -217,7 +218,7 @@ esac`)
       expect(readFileSync(screen, 'utf8')).toBe(NORMAL)
       expect(main.checkTranscript()).toBe(false)
       expect(gen).toMatchObject({ state: 'walled', wall_since: episode, wall_refused_at: refusedAt, uw_clear_used: wall.clearedMs })
-      const lines = readFileSync(journal, 'utf8').slice(offset).trim().split('\n').map(l => JSON.parse(l))
+      const lines = [...stateChanges(journal)].slice(offset)
       expect(lines.filter(l => l.wall_refused_at || l.ended_by === 'interrupted' || l.cut_by)).toEqual([])
       expect(lines.filter(l => l.rec === 'msg' && l.state === 'offered').map(l => l.id)).toEqual([id])
       expect(main.items(() => true).map(r => r.id)).toEqual(ids)

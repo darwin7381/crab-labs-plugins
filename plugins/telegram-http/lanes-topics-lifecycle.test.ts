@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // lanes-topics item 4: a work topic's life. open_worker returns the topic's link and the plain-text name actually stored (the server drops emoji from a
 // name, measured 11-23, so they are dropped first and the stored name is the shown one). When the worker lane is closed (the main's lane_close, Joey's
 // /lanes close, or, when a run was going, at that run's end) its topic gets the ✅ icon and one closing line; it is never deleted. A message typed later
@@ -162,7 +163,7 @@ test('daemon: createForumTopic with the plain name; the close looks the ✅ up, 
     expect(api.calls.some(c => c.method === 'deleteForumTopic' || c.method === 'closeForumTopic')).toBe(false)
     // later, in the finished topic: the main's item (no lane), its meta naming the topic
     api.push(dm(1828, 91, '再補一句', { topic, topicName: '工單 WO-77' }))
-    const items = () => { try { return readFileSync(join(d.stateDir, 'lanes', 'state.jsonl'), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)).filter(x => x.rec === 'msg' && x.notif?.params?.meta?.message_id === '91') } catch { return [] } }
+    const items = () => { try { return [...stateChanges(join(d.stateDir, 'lanes', 'state.db'))].filter(x => x.rec === 'msg' && x.notif?.params?.meta?.message_id === '91') } catch { return [] } }
     expect(await untilA(() => items().length > 0)).toBe(true)
     expect(items()[0].notif.params.meta).toMatchObject({ topic: '7001', topic_name: '工單 WO-77' })
     expect(items()[0].notif.params.meta.topic_state).toBe('closed')                         // the line behind the topic has ended: the main answers there

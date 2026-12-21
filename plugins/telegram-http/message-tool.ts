@@ -1,10 +1,13 @@
-import { closeSync, fstatSync, mkdirSync, openSync, readFileSync } from 'node:fs'
+import type { Database } from 'bun:sqlite'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
 import type { InboxItem } from './onsen-items.ts'
-import { laneHistory } from './lanes-history.ts'
+import { peerPreviewCaps, peerReference } from './lanes-digest.ts'
+import { readLedger } from './lanes-history.ts'
 import { SentRoutes } from './onsen-routes.ts'
-import { linesBack } from './transcript-lines.ts'
+import { history } from './lanes-retention.ts'
+import { optionalReaderStatePath, openState } from './lanes-store.ts'
 import { mailTiming, type BodyDeadline, type MailClock } from './mail-deadline.ts'
 
 export const MESSAGE_TOOL = {
@@ -24,12 +27,8 @@ const PAGE = 60_000
 const digits = (v: unknown): string | null => (typeof v === 'string' || Number.isSafeInteger(v)) && /^[1-9]\d{0,17}$/.test(String(v)) ? String(v) : null
 
 function reference(id: unknown): Ref | null {
-  if (typeof id !== 'string') { const number = digits(id); return number ? { number } : null }
-  const s = id.trim()
-  if (/^ho-[\w-]{1,100}$/.test(s)) return { number: s, line: 'handoff' }
-  const m = /^(?:(mesh[ -]|mail-|#|btcc_msg_id[\s:=]+))?([1-9]\d{0,17})$/i.exec(s)
-  if (!m) return null
-  return { number: m[2]!, line: !m[1] ? undefined : /^(?:mail-|#)$/i.test(m[1]) ? 'mail' : 'call' }
+  if (typeof id === 'string' && /^ho-[\w-]{1,100}$/.test(id.trim())) return { number:id.trim(), line:'handoff' }
+  return peerReference(id)
 }
 
 function show(m: Message, part: number, arg: unknown): string {
@@ -45,18 +44,6 @@ function show(m: Message, part: number, arg: unknown): string {
 
 function readJson(path: string): any {
   try { return JSON.parse(readFileSync(path, 'utf8')) } catch { return null }
-}
-
-// Only called on demand. Read backwards so a recent hit needn't load a member's whole history.
-function* matchingRows(path: string, id: string) {
-  let fd: number
-  try { fd = openSync(path, 'r') } catch { return }
-  try {
-    for (const { text } of linesBack(fd, fstatSync(fd).size, 0, Infinity)) {
-      if (!text.includes(id)) continue
-      try { const row = JSON.parse(text); if (row && typeof row === 'object') yield row } catch {}
-    }
-  } catch {} finally { closeSync(fd) }
 }
 
 function fullResponse(row: any, ref: Ref): Message | null {
@@ -85,7 +72,9 @@ export class MessageTool {
   // The old outbound ledger preserves 200/300 characters and the inbox drops acknowledged items.
   // Keep an addressed copy at the point where the daemon still has the original body.
   remember(line: 'call' | 'mail', id: unknown, from: unknown, to: unknown, text: unknown, at?: string, clock?: MailClock): void {
-    const number = digits(id)
+    const ref = peerReference(id)
+    if (!ref || ref.line && ref.line !== line) return
+    const number = ref.number
     if (!number || typeof from !== 'string' || !from || typeof to !== 'string' || !to || typeof text !== 'string' ||
         (from !== this.agent && to !== this.agent)) return
     try {
@@ -133,14 +122,32 @@ export class MessageTool {
     }
   }
 
-  private *ledgerRows(id: string, handoff = false) {
-    try { yield* laneHistory(this.lanesDir).sync('ledger').messages(id, handoff) } catch {}
+  // One query-only snapshot per lookup, closed before any remote fallback.
+  private openReader() {
+    const path = optionalReaderStatePath(this.stateDir)
+    if (!path || !existsSync(path)) return
+    let db: Database | undefined
+    try {
+      db = openState(path,true)
+      db.exec('BEGIN')
+      return db
+    } catch { db?.close() }
+  }
+
+  private *stateRows(db: Database | undefined, number: string) {
+    if (!db) return
+    try { for (const row of history(db,{message:number, reverse:true})) yield row.change }
+    catch { /* A degraded router must still allow ledger and remote full-text lookup. */ }
+  }
+
+  private *ledgerRows(id: string, source: string | Database | undefined, handoff = false) {
+    try { yield* readLedger(this.lanesDir,source,id,handoff) } catch {}
   }
 
   private handoff(id: string): Message | null {
     const bodies: string[] = []
     let first: any
-    for (const row of this.ledgerRows(id, true)) {
+    for (const row of this.ledgerRows(id, optionalReaderStatePath(this.stateDir), true)) {
       if (row.kind !== 'escalation' || row.refs?.handoff !== id || typeof row.text !== 'string') continue
       const prefix = '〔' + id + '〕'
       bodies.push(row.text.startsWith(prefix) ? row.text.slice(prefix.length) : row.text)
@@ -149,15 +156,20 @@ export class MessageTool {
     return first ? { number: id, line: 'handoff', from: String(first.lane), to: this.agent, at: String(first.ts ?? ''), text: bodies.reverse().join('\n\n') } : null
   }
 
-  private local(ref: Ref): Message[] {
-    if (ref.line === 'handoff') { const m = this.handoff(ref.number); return m ? [m] : [] }
-    const hits = new Map<Line, Message>()
-    const add = (row: any) => {
+  private local(ref: Ref) {
+    // A preview identifies its line but cannot supply the full text.
+    const hits = new Map<Line, Message | undefined>()
+    if (ref.line === 'handoff') {
+      const m = this.handoff(ref.number)
+      if (m) hits.set(m.line, m)
+      return hits
+    }
+    const add = (row: any, preview = false) => {
       const m = fullResponse(row, ref)
-      if (m && (m.from === this.agent || m.to === this.agent) && !hits.has(m.line)) hits.set(m.line, m)
+      if (m && (m.from === this.agent || m.to === this.agent) && !hits.get(m.line)) hits.set(m.line, preview ? undefined : m)
     }
     for (const line of ref.line ? [ref.line] : ['call', 'mail'] as const) add(readJson(this.file(line, ref.number)))
-    if (ref.line && hits.size) return [...hits.values()]
+    if (ref.line && hits.size || hits.size === 2) return hits
     const pending = readJson(join(this.inboxDir, 'onsen-inbox.json'))?.pending
     for (const it of Array.isArray(pending) ? pending : []) {
       if (it?.unverified || !['peer_call', 'peer_mail'].includes(it?.kind)) continue
@@ -166,29 +178,33 @@ export class MessageTool {
         line: it.kind, from: it.sender, to: this.agent, at: p?.sent_at ?? it.at, sender_tz: p?.sender_tz, text: it.kind === 'peer_mail' && typeof p?.body === 'string' ? p.body : p?.text })
     }
     // Pre-upgrade run records carry the event before display formatting. M1 also keeps the peer notification.
-    for (const r of matchingRows(join(this.stateDir, 'lanes', 'state.jsonl'), ref.number)) {
-      if (ref.line && hits.has(ref.line)) break
+    if (ref.line && hits.size || hits.size === 2) return hits
+    using db = this.openReader()
+    for (const r of this.stateRows(db,ref.number)) {
       if (r.rec === 'run' && r.ev) {
         for (const e of [r.ev, ...(Array.isArray(r.extra) ? r.extra : []), ...(Array.isArray(r.steered) ? r.steered : [])]) {
-          if (e?.source !== 'mesh' || e.synthetic || e.local_msg_id || typeof e.text !== 'string' || e.text.length === 4000) continue
-          add({ number: e.btcc_msg_id ?? e.id, line: e.line ?? 'call', from: e.from, to: this.agent, at: e.meta?.ts ?? r.ts, text: e.text })
+          if (e?.source !== 'mesh' || e.synthetic || e.local_msg_id || typeof e.text !== 'string') continue
+          add({ number: e.btcc_msg_id ?? e.id, line: e.line ?? 'call', from: e.from, to: this.agent, at: e.meta?.ts ?? r.ts, text: e.text }, e.text.length === 4000)
         }
       } else if (r.rec === 'msg' && r.kind === 'peer') {
         const p = r.notif?.params, meta = p?.meta
-        if (meta?.via === 'local-inject' && typeof p.content === 'string' && p.content.length < 4000)
-          add({ number: meta.btcc_msg_id, line: meta.line ?? 'call', from: meta.user, to: this.agent, at: meta.ts ?? r.ts, text: p.content })
+        if (meta?.via === 'local-inject' && typeof p.content === 'string')
+          add({ number: meta.btcc_msg_id, line: meta.line ?? 'call', from: meta.user, to: this.agent, at: meta.ts ?? r.ts, text: p.content }, p.content.length >= 4000)
       }
+      if (ref.line && hits.get(ref.line) || hits.size === 2) return hits
     }
     // The exact id of a send lives in refs. An old preview at the writer's cap is never passed off as a complete message.
-    for (const r of this.ledgerRows(ref.number)) {
-      if (ref.line && hits.has(ref.line)) break
+    for (const r of this.ledgerRows(ref.number,db)) {
       if (r.kind !== 'action' || r.refs?.delivered === false || reference(r.refs?.btcc_msg_id)?.number !== ref.number) continue
       const m = /^(send_to_agent\((?:mail|call)\)|mailbox_reply|reply_agent\((?:mail|call)\)) → ([^：（\s]+)(?:（hop \d+）)?：([\s\S]*)$/.exec(r.text)
-      if (m && m[3]!.length < (m[1]!.startsWith('reply_agent') ? 200 : 300)) {
-        add({ number: r.refs.btcc_msg_id, line: r.refs.line, from: this.agent, to: m[2], at: r.ts, text: m[3] })
-      }
+      if (!m) continue
+      // mailbox_reply is written by both main (mail) and workers (priority call).
+      const writer = m[1]!.startsWith('reply_agent') || (m[1] === 'mailbox_reply' && r.lane !== 'main') ? 'lane' : 'main'
+      add({ number: r.refs.btcc_msg_id, line: r.refs.line, from: this.agent, to: m[2], at: r.ts, text: m[3] },
+        m[3]!.length >= peerPreviewCaps[writer])
+      if (ref.line && hits.get(ref.line) || hits.size === 2) break
     }
-    return [...hits.values()]
+    return hits
   }
 
   private async display(m: Message, part: number, id: unknown): Promise<string> {
@@ -202,8 +218,9 @@ export class MessageTool {
     if (!ref) return '請提供完整的訊息編號，例如 mesh 37042、#206874 或交接編號。'
     if (typeof part !== 'number' || !Number.isSafeInteger(part) || part < 1) return 'part 要填從 1 開始的整數。'
     const hits = this.local(ref)
-    if (hits.length === 1) return this.display(hits[0]!, part, args.id)
-    if (hits.length > 1) return `通話和信件都有編號 ${ref.number}，請指定 mesh ${ref.number} 或 mail-${ref.number}。`
+    if (hits.size > 1) return `通話和信件都有編號 ${ref.number}，請指定 mesh ${ref.number} 或 mail-${ref.number}。`
+    const [known, hit] = hits.entries().next().value ?? []
+    if (hit) return this.display(hit, part, args.id)
     const missing = `查無訊息 ${String(args.id)}。`
     if (ref.line === 'handoff') return missing
     let r: Answer
@@ -217,7 +234,7 @@ export class MessageTool {
     }
     if (r.status !== 200) return `Onsen 暫時無法提供訊息全文（HTTP ${r.status}）。`
     const data = r.json?.data ?? r.json
-    const m = fullResponse(data?.message ?? data, ref)
+    const m = fullResponse(data?.message ?? data, { ...ref, line: known ?? ref.line })
     return m ? this.display(m, part, args.id) : missing
   }
 }

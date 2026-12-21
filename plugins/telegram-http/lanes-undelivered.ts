@@ -28,9 +28,10 @@ function rateLimitedRuns(journal: Journal, items: Row[]) {
 
 export function undeliveredItems(journal: Journal, items: Row[], main: Row | null, member: string | null,
   streamOpen: (pid: number) => boolean, nextLaneProbe?: () => number | undefined): UndeliveredItem[] {
-  const common = !main ? 'absent' : member === 'busy' || member === 'stuck' ? 'working' : undefined
-  const limited = common ? undefined : rateLimitedRuns(journal, items)
-  const closed = main && !common && items.some(it => it.via === 'tg') && streamOpen(Number(main.pid)) === false
+  const working = !!main && (member === 'busy' || member === 'stuck')
+  const common = !main ? 'absent' : undefined
+  const limited = common || working ? undefined : rateLimitedRuns(journal, items)
+  const closed = main && !common && !working && items.some(it => it.via === 'tg') && streamOpen(Number(main.pid)) === false
   const probeAt = limited?.size ? nextLaneProbe?.() : undefined
   return items.flatMap<UndeliveredItem>(it => {
     const run = limited?.get(it.event)
@@ -38,6 +39,7 @@ export function undeliveredItems(journal: Journal, items: Row[], main: Row | nul
     let reason: Reason
     if (common) reason = common
     else if (it.target && it.target !== main?.session_id) reason = 'target'
+    else if (working) reason = 'working'
     else if (run && (run.state === 'exited' || it.handoff || it.kind === 'handoff')) reason = channelClosed ? 'handed-closed' : 'handed'
     else if (run?.state === 'queued') reason = 'lane-retry'
     else if (run?.state === 'leased' || run?.state === 'running') reason = 'lane-running'

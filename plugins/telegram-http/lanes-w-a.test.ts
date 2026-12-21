@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // 002w (A): ONE end of a lane run (runEnded). Whatever ended the run (normal, died, timeout, a cap, the budget, closed, a wall, a daemon restart, a refusal
 // before it started, its lane gone), one function decides what follows over the run's event set (its event, what rides in it, Joey's messages steered into
 // it, kept over re-runs): the re-run, the lanes' wall, a task lane's own duty (fan-out part, synthesis, curator) and the exit rule. Each test names the path
@@ -67,7 +68,7 @@ async function until(f: () => boolean, ms = 8000) { const t0 = Date.now(); while
 const tg = (id: string, text: string, mid: string) => ({ id, source: 'telegram', from: 'joey', text, meta: { message_id: mid, chat_id: '1' }, notif: { method: '', params: {} }, message_thread_id: TOPIC } as any)
 const f = (n: string) => join(dir, n)
 const exits = (ev?: string) => rows('lanes.jsonl').filter(r => r.kind === 'exit' && (!ev || r.event === ev))
-const runLines = (ev: string) => rows('lanes/state.jsonl').filter(l => l.rec === 'run' && l.event === ev)
+const runLines = (ev: string) => [...stateChanges(join(dir,'lanes/state.db'))].filter(l => l.rec === 'run' && l.event === ev)
 const handoffs = (ev: string) => L.__main().items((r: any) => (r.kind === 'handoff' || r.kind === 'carry') && r.event === ev)
 const joeyOb = (ev: string) => (L.__events().get(ev)?.obligations ?? []).find((o: any) => o.kind === 'joey')
 function set(mode: string, end = 'ok') { writeFileSync(f('mode'), mode); writeFileSync(f('end'), end); try { rmSync(f('release')) } catch {} }
@@ -117,7 +118,7 @@ test('002w A, gap 5, path wall: a walled run is queued again only while its even
   expect(L.wallActive()).toBe(true)                                                                       // the wall still goes up
   await sleep(100)
   expect(runLines('tg-wa-3').filter(l => l.state === 'queued').length).toBe(1)                             // not queued again: it owes nothing
-  expect(rows('lanes/state.jsonl').some(l => l.rec === 'wake' && l.id === 'tg-wa-3' && l.state === 'no_wake' && String(l.reason).includes('owes nothing more'))).toBe(true)
+  expect([...stateChanges(join(dir,'lanes/state.db'))].some(l => l.rec === 'wake' && l.id === 'tg-wa-3' && l.state === 'no_wake' && String(l.reason).includes('owes nothing more'))).toBe(true)
   await L.__wallDown()
   await idle()
 })
@@ -173,7 +174,7 @@ test('002w A, gap 2, path restore: a run the daemon restart cut is run again whi
   B.__setClaudeBin(OK)
   B.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: d2, transcriptDir: d2, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => [] } as any)
   process.env.LANES_DIR = dir
-  const runs = () => rows('lanes/state.jsonl', d2).filter(l => l.rec === 'run' && l.event === 'tg-wr-1')
+  const runs = () => [...stateChanges(join(d2,'lanes/state.db'))].filter(l => l.rec === 'run' && l.event === 'tg-wr-1')
   expect(runs().find(l => l.state === 'exited')).toMatchObject({ reason: 'died', signal: 'daemon-restart' })
   const again = runs().filter(l => l.state === 'queued' && l.attempt === 2)                               // 2a936a7: tg-wr-1 owes nothing: no_wake, and tg-wr-2 stayed open for ever
   expect(again.length).toBe(1); expect(again[0].steered.map((e: any) => e.id)).toEqual(['tg-wr-2'])

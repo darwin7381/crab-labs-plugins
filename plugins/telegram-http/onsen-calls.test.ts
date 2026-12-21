@@ -348,9 +348,13 @@ describe('a receipt goes to Onsen only (Chiron 05:55Z): what Onsen said to the l
   test.each([408, 429, 503])('a delayed Call still waits on HTTP %i and opens when the GET recovers', async status => {
     let recovered = false
     const o = onsen({ one: () => recovered ? { status: 200, json: { state: 'running' } } : { status } }), c = client(o.f)
+    let retries = 0
+    c.cfg.onRetry = () => { retries++ }
     expect(await c.checkWaitingCall('350', 'restart')).toBe('wait')
+    expect(retries).toBe(1)
     recovered = true
     expect(await c.checkWaitingCall('350', 'restart')).toBe('open')
+    expect(retries).toBe(1)
   })
   test('a run\'s Call: found, none, a refused lookup, and Onsen not answering (tried again within the wait)', async () => {
     let list = (q: URLSearchParams) => ({ status: 200, json: { items: q.get('ref_value') === '7221' ? [{ id: 374, state: 'running', result: null }] : [], next_cursor: null } }) as any

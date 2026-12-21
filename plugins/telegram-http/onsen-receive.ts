@@ -34,6 +34,7 @@ export function receiptMismatch(calls: HeldCall[], run: string, call: string): E
 }
 export type ClaimStore = {
   restoreMessageIds(journal: Journal): void
+  recoverQueuedCut(ref: ItemRef): boolean
   blocked(): boolean
   needsConfirmation(id: string): boolean
   confirmLease(id: string): Promise<boolean>
@@ -53,7 +54,7 @@ export type ClaimStore = {
   wasOwed(id: string): boolean
   hasScheduleReceipt(id: string): boolean
   missingReceipt(id: string): boolean
-  taken(row: InboxItem, ref: ItemRef, forMain?: boolean): void
+  taken(row: InboxItem, ref: ItemRef, forMain?: boolean, retake?: boolean): void
   contextPrefix(refs?: ItemRef[]): string
   bind(id: string, session: string, turn: string, registrySession?: string, text?: string, routeNote?: string): void
   report(id: string, outcome: Outcome, fields?: ReportFields): boolean
@@ -105,7 +106,7 @@ export class ItemReceiver {
     return result
   }
 
-  async receive(refs: ItemRef[], hook = false, binding: boolean | 'main-retry' = false, onGone?: (ids: Set<string>) => void,
+  async receive(refs: ItemRef[], hook = false, binding: boolean | 'main-retry' | 'retake' = false, onGone?: (ids: Set<string>) => void,
     lateOutcome?: (id: string) => { outcome: 'superseded' | 'reassigned'; note?: string } | undefined, forMain = false): Promise<ReceiveResult> {
     const result = empty()
     if (!this.mode.canReceive || this.claims.blocked()) return result
@@ -114,7 +115,7 @@ export class ItemReceiver {
     const ids = [...byId.keys()]
     for (const id of ids) if (this.claims.needsConfirmation(id) && !await this.claims.confirmLease(id)) byId.delete(id)
     if ((hook && performance.now() >= deadline) || ids.some(id => this.requesting.has(id))) return result
-    if (binding) for (const [id, ref] of byId) {
+    if (binding && binding !== 'retake') for (const [id, ref] of byId) {
       if (this.claims.owns(id, ref.onsen_version) && (binding === true || this.claims.waitingForMainCall(id))) result.given.add(id)
     }
     const leads = new Set(refs.filter(r => r.kind === 'message' && r.reason !== 'cut_person' && r.reason !== 'parked'
@@ -123,7 +124,7 @@ export class ItemReceiver {
       const ref = byId.get(id)!, refusal = this.refused.get(id)
       if (refusal && ref.onsen_version <= refusal.version && !(refusal.rides && leads.has(ref.from))) return false
       this.refused.delete(id)
-      if (this.claims.owns(id)) return false
+      if (binding !== 'retake' && this.claims.owns(id)) return false
       if (ref.kind === 'keepwarm' && this.currentKeepwarm && !this.currentKeepwarm(ref.not_before)) {
         result.gone.add(id)
         return false
@@ -161,7 +162,7 @@ export class ItemReceiver {
       for (const row of data.items as InboxItem[]) {
         const ref = byId.get(row.id)
         if (!ref || !row.claim) continue
-        this.claims.taken(row, ref, forMain)
+        this.claims.taken(row, ref, forMain, binding === 'retake')
         result.given.add(row.id)
       }
       const refused = need.filter(id => !result.given.has(id))

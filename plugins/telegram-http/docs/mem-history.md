@@ -1,3 +1,5 @@
+> 本文記錄舊版量測結果。現行狀態格式與升降版限制請見 [state-store.md](state-store.md)。
+
 # Mac mini 記憶體事件與 telegram-http 1.59.53
 
 1.59.54 的 [回退步驟](#rollback) 與 [開啟 Onsen 的重測](#onsen-replay) 在文末。前面的數據保留 1.59.53 當時的量測條件。

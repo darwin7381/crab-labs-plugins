@@ -1,3 +1,5 @@
+import { mainToolUse } from './test-fixtures/main-tool.ts'
+import { stateChanges } from './lanes-retention.ts'
 // WO-157c: an Esc-held item rides a different turn, and a person's item never leads a wake.
 import { appendRow, interruptRow } from './test-fixtures/turn-interrupt.ts'
 import { test, expect, setSystemTime } from 'bun:test'
@@ -21,7 +23,8 @@ async function bench(pid = PID, overrides: Partial<MainEnv> = {}) {
   const M = createMain(E)
   M.initMain()
   await M.mainEvent({ event: 'SessionStart', pid, session_id: SID, transcript_path: transcript, source: 'startup' })
-  const hook = (event: string, o: Record<string, unknown> = {}) => M.mainEvent({ event, pid, session_id: SID, ...o } as any)
+  const hook = (event: string, o: Record<string, unknown> = {}) => M.mainEvent({ event, pid, session_id: SID,
+    ...(event === 'PostToolUse' && !o.sub && mainToolUse(transcript)), ...o } as any)
   const send = async (kind: 'joey' | 'peer', text: string): Promise<string> => {
     const mid = String(++nm)
     const meta = kind === 'joey' ? { chat_id: '1', message_id: mid, user: 'joey' } : { chat_id: 'eve', user: 'eve', btcc_msg_id: mid }
@@ -68,6 +71,9 @@ test('Esc, then a new message: offered within the same pump, the cut item riding
   const p = `p-${++np}`
   const r = await b.hook('UserPromptSubmit', { prompt_id: p, dids: b.dids(n) })
   expect(r.additionalContext).toContain(INTERRUPTED_LINE)
+  expect(b.logs.filter(line => line.startsWith('lanes: pull '))).toEqual([
+    'lanes: pull event=UserPromptSubmit tool_use_id=- agent_id=false agent_type=false check=not_required',
+  ])
   expect(r.additionalContext).toContain('數 60 秒的 sha256')
   expect([b.row(a).state, b.row(c).state]).toEqual(['bound', 'bound'])
   expect([b.row(a).prompt_id, b.row(c).prompt_id]).toEqual([p, p])
@@ -191,7 +197,7 @@ test('outbound PreToolUse can read the live PID and prompt for C16 across a sess
   await b.hook('UserPromptSubmit', { prompt_id: prompt, dids: [id] })
   await b.hook('PostToolUse', { prompt_id: prompt, tool_name: 'Bash', tool_response: '{"error":"forbidden"}' })
   const event = { prompt_id: prompt, session_id: 'different-session', tool_name: 'mcp__inbox__send_to_agent' }
-  const before = readFileSync(b.E.journal.path, 'utf8')
+  const before = JSON.stringify([...stateChanges(b.E.journal.path)])
   for (const tool_name of [event.tool_name, 'mcp__telegram__reply']) {
     const reply = await b.hook('PreToolUse', { ...event, tool_name })
     expect(reply.turn).toMatchObject({ prompt_id: prompt, items: [{ id }], calls: [{ name: 'Bash', result: '{"error":"forbidden"}' }] })
@@ -199,7 +205,7 @@ test('outbound PreToolUse can read the live PID and prompt for C16 across a sess
   for (const other of [{ pid: PID + 1 }, { prompt_id: 'old' }, { sub: true }, { tool_name: 'Bash' }]) {
     expect(await b.hook('PreToolUse', { ...event, ...other })).toEqual({})
   }
-  expect(readFileSync(b.E.journal.path, 'utf8')).toBe(before)
+  expect(JSON.stringify([...stateChanges(b.E.journal.path)])).toBe(before)
   b.esc(prompt)
   expect(await b.hook('PreToolUse', event)).toEqual({})
   expect(b.M.currentGen()).toMatchObject({ state: 'idle', interrupted_prompt: prompt })
@@ -207,8 +213,7 @@ test('outbound PreToolUse can read the live PID and prompt for C16 across a sess
 
 test('300 transcript appends write main rows only at turn boundaries', async () => {
   const b = await bench(), p = 'busy'
-  const mainRows = () => readFileSync(b.E.journal.path, 'utf8').trim().split('\n')
-    .map(line => JSON.parse(line)).filter(row => row.rec === 'main')
+  const mainRows = () => [...stateChanges(b.E.journal.path)].filter(row => row.rec === 'main')
   const before = mainRows().length
   await b.hook('UserPromptSubmit', { prompt_id: p })
   for (let n = 0; n < 300; n++) {
@@ -270,7 +275,7 @@ test('sandwich-master gen 22678 at 12:50:01, :16, :32Z keeps ho-08734f in the sa
       expect(b.row(work)).toMatchObject({ state: 'bound', prompt_id: p })
     }
     expect(replies.filter(text => text.includes('ho-08734f'))).toHaveLength(1)
-    const journal = readFileSync(b.E.journal.path, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    const journal = [...stateChanges(b.E.journal.path)]
     expect(journal.filter(l => l.id === work && l.reason === 'pulled into the running turn ' + p)).toHaveLength(1)
     expect(journal.filter(l => l.id === work && l.reason === 'interrupted')).toBeEmpty()
     expect(b.offers).toBeEmpty()
@@ -403,4 +408,21 @@ test('when the marker and its assistant child arrive in one poll the prompt is s
   appendRow(b.transcript, { type: 'assistant', sessionId: SID, parentUuid: 'marker' })
   expect(b.M.checkTranscript()).toBe(false)
   expect(b.M.currentGen()).toMatchObject({ state: 'in_turn', prompt_id: p })
+})
+
+test('review6 7 a rejected interrupt wake receipt stops subsequent ticks', async () => {
+  const b = await bench(), j = b.E.journal, alerts:Error[] = []
+  j.onStateError(e=>alerts.push(e))
+  try {
+    await b.send('peer','question')
+    await b.takeAndEsc()
+    j['store']!.db.exec(`CREATE TRIGGER reject_interrupt BEFORE INSERT ON transitions
+      WHEN json_extract(NEW.fields,'$.interrupt_wake')=1 BEGIN SELECT RAISE(ABORT,'reject interrupt'); END`)
+    const now = Date.now()+MAIN_STUCK_MS+1000
+    for (let i=0;i<3;i++) await b.M.tick(now+i*5000)
+    expect(b.offers.filter(n=>n.params.meta.did==='interrupt-wake')).toHaveLength(1)
+    expect(alerts).toHaveLength(1)
+    expect(alerts[0]?.message).toContain('reject interrupt')
+    expect(j.failed).toBe(true)
+  } finally { await b.M.stop(); j.close() }
 })

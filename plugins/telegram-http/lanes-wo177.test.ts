@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // WO-177 (Chiron's ticket; Joey TG chiron:2485 「你是不是把它搞得到處都是補丁很複雜？」, 2515, 2547): 「can the main take an item now」 has one answer, the
 // status record (server.ts currentStatus(), handed in as mainStatus). The router runs in this process (lanes.ts, role tg, LANES_WAKE_DECIDE on for this
 // agent); the record is composed here as server.ts does: publishView(the judge's verdict, the regions, statusOf's view).
@@ -66,7 +67,7 @@ function joey(text: string): any {
   return { id: `tg-1-${17700 + n}`, source: 'telegram', from: 'joey', text, meta, verified: true, notif: { method: 'notifications/claude/channel', params: { content: text, meta } } }
 }
 const itemOf = (ev: string) => L.__main().items((r: any) => r.event === ev)[0]
-const lines = (id: string) => jsonl('lanes/state.jsonl').filter(l => l.id === id)
+const lines = (id: string) => [...stateChanges(join(dir,'lanes/state.db'))].filter(l => l.id === id)
 const offeredLines = (id: string) => lines(id).filter(l => l.rec === 'msg' && l.state === 'offered')
 /** the record has changed (server.ts calls this at each record it hands out whose member state or interruption differs) */
 const changed = () => L.mainStatusChanged()

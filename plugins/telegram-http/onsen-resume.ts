@@ -44,12 +44,12 @@ export class ResumeItems {
   private entries(): Resume[] { return this.current()?.resume_items ?? [] }
 
   /** Before settled 59, the acknowledgement dropped the text. Its original POST is in the same journal. */
-  restoreLines(journal: Journal, receipts: Iterable<Row>): void {
+  restoreLines(journal: Journal): void {
     const entries = this.entries(), missing = entries.filter(e => e.id && !e.create && !e.text && !e.withdrawn && !e.superseded)
     if (!missing.length) return
     const wanted = new Set(missing.map(e => e.id!))
     const texts = new Map<string, string>()
-    for (const r of receipts) {
+    for (const item of wanted) for (const r of journal.deliveries(item)) {
       const id = r.onsen_items?.[0]?.onsen_item_id, text = r.notif?.params?.content
       if (wanted.has(id) && text) texts.set(id, text)
     }

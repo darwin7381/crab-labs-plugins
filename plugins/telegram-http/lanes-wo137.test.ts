@@ -1,3 +1,4 @@
+import { mainHookFields } from './test-fixtures/main-tool.ts'
 // WO-137 甲 (telegram-http 1.41.1, Chiron's ticket): 「等得起」 means batched, not held until the deadline. 11-24 14:09Z → 18:21Z: of 9 cards that could wait,
 // 4 were never told their main (atlas #11276 / #11278, cards 14:49:28Z / 14:49:30Z, deadline 11-25 12:00Z: the due wake would have come at 11:45Z, 21 h later;
 // lynceus #11248; epeius #11307). A card the main has not been told about yet waits at most LANES_DEFER_MAX_WAIT_S (2700 s) from the agent's earliest such
@@ -131,7 +132,7 @@ type Main = { pid: number; sid: string; hook: (event: string, o?: object) => Pro
 async function mainUp(): Promise<Main> {
   const p = Bun.spawn(['sleep', '600']); procs.push(p)
   const sid = randomUUID(); writeFileSync(join(dir, 'main-expected'), sid); open.add(`mcp-${p.pid}`); L.__noteMcpPid(`mcp-${p.pid}`, p.pid)
-  const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: p.pid, session_id: sid, ...o } as any)
+  const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: p.pid, session_id: sid, ...mainHookFields(event, join(dir, sid + '.jsonl')), ...o } as any)
   await hook('SessionStart', { source: 'startup' })
   return { pid: p.pid, sid, hook, kill: async () => { await hook('SessionEnd'); p.kill('SIGKILL') } }
 }
@@ -440,3 +441,37 @@ test('1.59.37 #9: the batch wake is bound and the turn ends at the account wall 
   expect(ob()).toMatchObject({ state: 'met' })
   settle(id); await m1.kill()
 }, 40000)
+
+test('a large settled mailbox does not replay its batches and digest bodies on each binding', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'card-history-'))
+  const R = await import('./lanes.ts?card-history') as typeof import('./lanes.ts')
+  const saved = process.env.LANES_DIR
+  process.env.LANES_DIR = root
+  try {
+    mkdirSync(join(root, 'lanes'))
+    const ts = iso(Date.now()), sid = randomUUID()
+    let history = ''
+    for (let i = 0; i < 5100; i++) {
+      history += JSON.stringify({ ts, rec: 'msg', id: 'd' + i, state: 'done', kind: 'digest', cards: [i] }) + '\n'
+      history += JSON.stringify({ ts, rec: 'event', id: 'e' + i, state: 'closed', batch: { cards: [i] } }) + '\n'
+    }
+    writeFileSync(join(root, 'lanes', 'state.jsonl'), history)
+    writeFileSync(join(root, 'main-expected'), sid)
+    R.lanesInit({ role: 'tg', agent: 'test', workspaceDir: root, transcriptDir: root, log() {} } as any)
+    R.__setMailWaiting(async () => ({ ok: true, items: [] }))
+    const hook = (event: string, fields: object) => R.__mainEvent({ event, pid: process.pid, session_id: sid, ...fields })
+    await hook('SessionStart', { source: 'startup' })
+    const j = R.__journal(), c = j['store']!, scan = c.scan.bind(c)
+    let decoded = 0
+    c.scan = function* (...args) { for (const r of scan(...args)) { decoded++; yield r } }
+    for (const id of ['first', 'second']) {
+      R.batchTick()
+      j.write('msg', id, 'queued', { kind: 'digest', cards: [9999] })
+      await hook('UserPromptSubmit', { prompt_id: 'p', dids: [id] })
+      expect(j.get('msg', id)?.state).toBe('bound')
+    }
+    expect(decoded).toBe(0)
+  } finally {
+    process.env.LANES_DIR = saved
+  }
+}, 15000)

@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // WO-147 1.49.1 (Chiron 09:56Z): the hand-over decisions as wake rows. #28 handoff_main, #29 a decision card (now / can wait), #30 the deferred cards'
 // batch, #31 a lane run's end. Each writes ONE event-keyed wake / no_wake line in the state journal; the wake tap makes one row of each (handItem), and
 // never one of an M1 item's own wake lines. The router in this process (lanes.ts, role tg), a lane script the test releases, a stand-in mailbox (as BTCC
@@ -58,7 +59,7 @@ const rows: W.WakeItem[] = []
 L.observeWakes((line, ctx) => { rows.push(W.handItem(line, ctx, O)) })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 async function until(f: () => boolean, ms = 8000) { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (f()) return true; await sleep(20) } return f() }
-const journal = (): any[] => readFileSync(join(dir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+const journal = (): any[] => [...stateChanges(join(dir, 'lanes', 'state.db'))]
 /** the state journal's event-keyed wake lines (an id with no M1 item record): the lines the tap must send, one row each */
 const eventWakes = (): any[] => { const j = journal(), items = new Set(j.filter(l => l.rec === 'msg').map(l => l.id)); return j.filter(l => l.rec === 'wake' && !items.has(l.id)) }
 const itemWakes = (): any[] => { const j = journal(), items = new Set(j.filter(l => l.rec === 'msg').map(l => l.id)); return j.filter(l => l.rec === 'wake' && items.has(l.id)) }

@@ -51,6 +51,19 @@ test('a background-task notification identifies its origin without forwarding it
   expect(posted[0].channel_dids).toEqual(['real'])
 })
 
+test('PostToolUse sends the tool id and field presence even on the short subagent path', async () => {
+  const w = world()
+  fresh()
+  const call = { hook_event_name: 'PostToolUse', tool_use_id: 'toolu_0123456789', tool_name: 'Read', tool_response: 'private' }
+  await hook(w, call)
+  await hook(w, { ...call, agent_type: 'general-purpose' })
+  await hook(w, { ...call, agent_id: 'child', agent_type: 'general-purpose' })
+  expect(posted[0]).toMatchObject({ tool_use_id: call.tool_use_id, has_agent_id: false, has_agent_type: false })
+  expect(posted[1]).toMatchObject({ tool_use_id: call.tool_use_id, has_agent_id: false, has_agent_type: true })
+  expect(posted[2]).toMatchObject({ tool_use_id: call.tool_use_id, has_agent_id: true, has_agent_type: true, sub: true })
+  for (const key of ['agent_id', 'agent_type', 'tool_input', 'tool_response', 'transcript_path']) expect(posted[2]).not.toHaveProperty(key)
+})
+
 test('PostToolUse: every tool\'s input (strings cut to 3000) and result (text, cut to 20000) and its error flag go to the daemon', async () => {
   const w = world()
   fresh()

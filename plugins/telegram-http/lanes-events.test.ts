@@ -33,3 +33,16 @@ test('replay keeps handed local reminders and corrections without a due time eli
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('review6 4 optional event observer errors are logged after the write', () => {
+  const root = mkdtempSync(join(tmpdir(),'event-observer-')), j = new Journal(join(root,'state.db'))
+  const log = console.error, errors:string[] = []
+  try {
+    console.error = (...args)=>{errors.push(args.join(' '))}
+    const events = createEvents(j,()=>{throw Error('observer refused')})
+    events.open('e',{class:'peer',owner:'main',obligations:[]})
+    expect(errors.join(' ')).toContain('observer refused')
+    expect(j.failed).toBe(false)
+    expect(j.get('event','e')?.version).toBe(1)
+  } finally { console.error=log; j.close(); rmSync(root,{recursive:true,force:true}) }
+})

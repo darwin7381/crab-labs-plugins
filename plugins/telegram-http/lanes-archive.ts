@@ -1,11 +1,11 @@
-// Archived bodies remain in JSONL. The disposable offset index also holds the
+// Archived bodies remain in JSONL. The state database also holds the
 // fields used by lists, topic ownership and anchor collision checks.
 import { Database } from 'bun:sqlite'
 import { closeSync, copyFileSync, existsSync, fstatSync, fsyncSync, openSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { journalLines } from './journal-files.ts'
-import { openLaneIndex } from './lanes-index.ts'
+import { openState, stateHandle, statePath } from './lanes-store.ts'
 import type { Sent } from './lanes-threads.ts'
 import type { Lane, Thread } from './lanes.ts'
 
@@ -48,13 +48,12 @@ function readRecord(fd: number, ref: Offset): ArchiveRecord {
 
 // Children can still be visible for 30 minutes when an operator selects a very
 // short retention interval. The inbox daemon only opens the index for reading.
-export function* recentArchivedLanes(dir: string, since: string): Generator<Lane> {
-  const index = join(dir, 'lanes-archive-index.sqlite')
+export function* recentArchivedLanes(dir: string, since: string, index = statePath(dir)): Generator<Lane> {
   if (!existsSync(index)) return
   let db: Database | undefined
   try {
-    db = new Database(index, { readonly: true })
-    db.exec('PRAGMA busy_timeout=5000')
+    db = openState(index,true)
+    if (!existsSync(join(dir,'lanes-archive.jsonl'))) return
     const fd = openSync(join(dir, 'lanes-archive.jsonl'), 'r')
     try {
       const st = fstatSync(fd)
@@ -74,14 +73,14 @@ export function* recentArchivedLanes(dir: string, since: string): Generator<Lane
 
 export class LaneArchive {
   private db: Database
+  private release:()=>void
   readonly path: string
-  constructor(dir: string, private warn: (message: string) => void = console.warn) {
+  constructor(dir: string, private warn: (message: string) => void = console.warn, path = statePath(dir)) {
     this.path = join(dir, 'lanes-archive.jsonl')
-    const index = join(dir, 'lanes-archive-index.sqlite')
-    this.db = openLaneIndex(index, db => {
-      this.db = db
-      this.initialize()
-    })
+    const handle = stateHandle(path)
+    this.db = handle.db
+    this.release = handle.close
+    try { this.initialize() } catch (e) { this.close(); throw e }
   }
   private initialize() {
     this.db.exec(`
@@ -93,19 +92,9 @@ export class LaneArchive {
       CREATE TABLE IF NOT EXISTS thread(id TEXT PRIMARY KEY, lane TEXT, peer TEXT, state TEXT, stopped TEXT, stopped_at TEXT,
         indexed_key TEXT, start INTEGER, bytes INTEGER, last TEXT, key_kind TEXT, alias_of TEXT);
       CREATE INDEX IF NOT EXISTS thread_key ON thread(indexed_key);
-      CREATE INDEX IF NOT EXISTS thread_peer ON thread(peer);
+      CREATE INDEX IF NOT EXISTS thread_peer_id ON thread(peer,id);
+      DROP INDEX IF EXISTS thread_peer;
     `)
-    // Rebuild projections from the append-only source after an index upgrade.
-    const oldThread = !this.db.query("SELECT 1 FROM pragma_table_info('thread') WHERE name='last'").get()
-    const oldLane = !this.db.query("SELECT 1 FROM pragma_table_info('lane') WHERE name='created'").get()
-    if (oldThread || oldLane) this.db.transaction(() => {
-      if (oldThread) {
-        this.db.exec('ALTER TABLE thread ADD COLUMN last TEXT; ALTER TABLE thread ADD COLUMN key_kind TEXT; ALTER TABLE thread ADD COLUMN alias_of TEXT; DELETE FROM cursor')
-      }
-      if (oldLane) {
-        this.db.exec('ALTER TABLE lane ADD COLUMN created TEXT; DELETE FROM cursor')
-      }
-    }).immediate()
     this.sync()
   }
   private sync(rebuild = false) {
@@ -130,7 +119,7 @@ export class LaneArchive {
       }).immediate()
     } finally { closeSync(fd) }
   }
-  close() { this.db.close() }
+  close() { this.release() }
   private cursor(ino: string, bytes: number) {
     this.db.exec('DELETE FROM cursor')
     this.db.query('INSERT INTO cursor VALUES(?,?)').run(ino, bytes)
@@ -240,16 +229,29 @@ export class LaneArchive {
       "SELECT id FROM thread WHERE indexed_key=? ORDER BY state IS 'closed', start DESC LIMIT 1").get(key)?.id
   }
   thread(id: string) { return this.db.query<ThreadSummary, [string]>(`SELECT ${threadColumns} FROM thread WHERE id=?`).get(id) }
-  *threads(peer?: string) {
-    const select = `SELECT ${threadColumns} FROM thread`
-    const stmt = this.db.prepare<ThreadSummary, string[]>(select + (peer === undefined ? '' : ' WHERE peer=?'))
-    try { yield* stmt.iterate(...(peer === undefined ? [] : [peer])) } finally { stmt.finalize() }
+  threads(peer?: string) {
+    return this.pages<ThreadSummary>('thread', threadColumns, peer)
   }
   summary(id: string) { return this.db.query<LaneSummary, [string]>(`SELECT ${columns} FROM lane WHERE id=?`).get(id) }
-  *summaries() {
-    // A backpressured status export can pause while another listing starts.
-    const stmt = this.db.prepare<LaneSummary, []>(`SELECT ${columns} FROM lane ORDER BY rowid`)
-    try { yield* stmt.iterate() } finally { stmt.finalize() }
+  summaries() { return this.pages<LaneSummary>('lane', columns) }
+  // A slow HTTP response may pause at every yield. Finish each read first
+  // and bound the walk so newly appended rows cannot prolong the export.
+  private *pages<T extends {id:string}>(table: 'lane' | 'thread', fields: string, peer?: string): Generator<T> {
+    // Compaction can renumber every rowid between two pages. Use the same
+    // PRIMARY KEY order for the upper bound, continuation and page itself.
+    const end = this.db.query<{last:string|null},[]>(`SELECT max(id) AS last FROM ${table}`).get()?.last
+    if (end == null) return
+    const filter = peer === undefined ? '' : ' AND peer=?'
+    let after: string | undefined
+    while (true) {
+      const stmt = this.db.query<T, string[]>(
+        `SELECT ${fields} FROM ${table} WHERE id${after === undefined ? '>=' : '>'}? AND id<=?${filter} ORDER BY id LIMIT 128`)
+      const page = peer === undefined ? stmt.all(after ?? '',end) : stmt.all(after ?? '',end,peer)
+      yield* page
+      if (page.length < 128) return
+      after = page.at(-1)!.id
+      if (after === end) return
+    }
   }
   topic(topic: number) { return this.db.query<LaneSummary, [number]>(`SELECT ${columns} FROM lane WHERE topic=? AND kind='worker' ORDER BY n DESC`).all(topic) }
 }

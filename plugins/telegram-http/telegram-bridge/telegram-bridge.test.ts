@@ -116,8 +116,11 @@ describe('which agents', () => {
     const c = carried(s, d)
     expect([...c.keys()]).toEqual(['alpha', 'codex'])                 // beta mapped but not listed: not carried
     expect(c.get('codex')!.source).toBe('ONSEN_BRIDGE_STATE_DIRS')
+    expect(c.get('codex')!.daemon).toBeNull()
+    expect(c.get('alpha')!.daemon).toBe('claude')
+    expect(carried({ ...s, dirs: new Map([['alpha', sd('alpha')]]) }, d).get('alpha')!.daemon).toBe('claude')
     expect([...carried({ ...s, list: '*' }, d).keys()]).toEqual(['alpha', 'beta', 'codex', 'roamer-x'])
-    expect(carried({ ...s, list: '*' }, d).get('beta')!.stateDir).toBe('/elsewhere')   // the map wins over discovery
+    expect(carried({ ...s, list: '*' }, d).get('beta')).toMatchObject({ stateDir: '/elsewhere', daemon: null })
   })
   test('systemd units and drop-ins; two units for one member: neither', () => {
     const h = join(root, 'linuxhome'), u = join(h, '.config', 'systemd', 'user')
@@ -255,7 +258,7 @@ describe('the bridge, end to end against the fakes', () => {
   test('/start answered here; /status written as a command; a stranger gets a pairing code and nothing is written', async () => {
     const before = onsen.messages.length
     tg.text(TOK.alpha, JOEY, '/start')
-    await until(() => tg.sentTo(TOK.alpha, String(JOEY)).some(s => s.text === '（系統）這個 bot 連到 Onsen 成員 Alpha 號。直接傳訊息，會送進它在 Onsen 的對話。'), 3000, '/start answer')
+    await until(() => tg.sentTo(TOK.alpha, String(JOEY)).some(s => s.text === '（系統）這個 bot 會把你的訊息交給 Onsen 成員 Alpha 號。'), 3000, '/start answer')
     const sid = tg.text(TOK.alpha, JOEY, '/status')
     await until(() => onsen.messages.some(m => m.client_msg_id === String(sid)), 3000, '/status written')
     expect(onsen.messages.find(m => m.client_msg_id === String(sid)).kind).toBe('command')

@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -75,7 +76,7 @@ function task(id: string, status: string, metadata?: object, subject = '工作' 
 function rows(file: string): any[] {
   return existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map(s => JSON.parse(s)) : []
 }
-const journal = () => rows(join(daemon.stateDir, 'lanes', 'state.jsonl'))
+const journal = () => [...stateChanges(join(daemon.stateDir, 'lanes', 'state.db'))]
 const mainState = () => journal().filter(r => r.rec === 'main').at(-1)
 const audit = () => rows(join(daemon.stateDir, 'open-work-stops.jsonl'))
 const warnings = () => daemon.log().split('\n').filter(l => l.includes('[warn]') && l.includes('open-work-stop'))

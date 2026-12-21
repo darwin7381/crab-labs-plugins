@@ -16,8 +16,9 @@
  * still open. The router (lanes.ts) picks the tier and format from class × obligation × outcome. One sweep acts on obligations past their due time.
  * closed = nothing is owed (open, requested, or a Joey line / peer answer handed to the main). One writer: the tg daemon. Every transition is a journal line (rec event).
  */
+import type { ItemWrite, ItemWriter } from './onsen-item-writes.ts'
 import type { Handoff } from './lanes-attention.ts'
-import type { Selection } from './lanes-completed.ts'
+import type { Selection } from './lanes-queries.ts'
 import type { Journal, Row } from './lanes-state.ts'
 
 export type EvClass = 'scheduled' | 'followup' | 'peer' | 'joey' | 'alert' | 'critical'
@@ -72,29 +73,55 @@ export const owing = (o: Ob): boolean => o.state === 'open' || o.state === 'requ
 export const owed = (o: Ob): boolean => owing(o) || (o.state === 'handed' && (o.kind === 'joey' || o.kind === 'peer' || o.kind === 'receipt'))
 
 export type EventsApi = ReturnType<typeof createEvents>
+type PromiseObserver = (id:string, obs:Ob[], refs:import('./onsen-items.ts').ItemRef[] | undefined, previous?:Ob[])=>void
+type PromisePlan = {
+  prepare:(...args:Parameters<PromiseObserver>)=>ItemWrite[]
+  writer:()=>ItemWriter | undefined
+}
 /** `changed`: called after every write of an event record (lanes-golive: the open-handoffs file follows the main's obligations). Never throws into a write. */
-export function createEvents(J: Journal, changed?: () => void, promises?: (id: string, obs: Ob[], refs: import('./onsen-items.ts').ItemRef[] | undefined, previous?: Ob[]) => void) {
+export function createEvents(J: Journal, changed?: () => void, promises?: PromiseObserver | PromisePlan) {
   let k = 0
   const obId = (kind: string): string => `${kind}-${Date.now().toString(36)}-${(++k).toString(36)}`
   const get = (id: string): Row | undefined => J.get('event', id)
   const obsOf = (e: Row | undefined): Ob[] => (e?.obligations ?? []).map((o: Ob) => ({ ...o }))
   /** a receipt obligation is one per scheduler run, whichever event carries it (met, or being delivered) */
-  const receiptMet = (run: string): Row | undefined => J.rows('event', e => (e.obligations ?? []).some((o: Ob) => o.kind === 'receipt' && o.run_id === run && (o.state === 'met' || o.state === 'requested')), 'receipts')[0]
+  const receiptMet = (run: string): Row | undefined => J.rows('event', e => (e.obligations ?? []).some((o: Ob) => o.kind === 'receipt' && o.run_id === run && (o.state === 'met' || o.state === 'requested')), { reference: 'receipt:' + run })[0]
 
   /** 002q (B08): the last Joey line met about a matter, in any event (a fold over the event records: no table of its own) */
   function lastOnMatter(subject: string): { e: Row; o: Ob } | undefined {
     let best: { e: Row; o: Ob } | undefined
-    for (const e of J.scan('event')) if (e.class !== 'joey') for (const o of (e.obligations ?? []) as Ob[])
+    for (const e of J.scan('event', { matter: subject })) if (e.class !== 'joey') for (const o of (e.obligations ?? []) as Ob[])
       if (o.kind === 'joey' && o.state === 'met' && o.subject === subject && (!best || String(o.met_at ?? '') >= String(best.o.met_at ?? ''))) best = { e, o }
     return best
+  }
+  // Only the production Item plan is serializable. Keep retries for
+  // synchronous observers local to this instance.
+  const callbacks = new Map<string,()=>void>()
+  function flush(id:string) {
+    const writer = typeof promises === 'object' && promises.writer()
+    if (writer) J.flushItems(writer,id)
+    const callback = callbacks.get(id)
+    if (callback) { callback(); callbacks.delete(id) }
   }
   /** closed = nothing is owed (owed: open, requested, or a Joey line / peer answer handed to the main). An event that owes nothing, information, is
    *  closed at once. 002q: a Joey line handed to the main keeps its event open until the main's line meets it (002p closed it when the hand-over's
    *  M1 item was done, with the line still owed). */
   function write(e: Row | { id: string }, obs: Ob[], f: Record<string, unknown> = {}): Row {
-    promises?.(e.id, obs, (f.onsen_items ?? (e as Row).onsen_items) as import('./onsen-items.ts').ItemRef[] | undefined, (e as Row).obligations)
-    const row = J.write('event', e.id, obs.some(owed) ? 'open' : 'closed', { obligations: obs, ...f })!
-    try { changed?.() } catch {}
+    // J.write updates active rows in place, so retain the old array for the diff.
+    const previous = (e as Row).obligations
+    const refs = 'onsen_items' in f ? f.onsen_items : (e as Row).onsen_items
+    // Only compute durable self metadata on the new obligations before COMMIT.
+    if (callbacks.has(e.id)) flush(e.id)
+    const pending = typeof promises === 'object' && promises.writer()
+      ? promises.prepare(e.id,obs,refs,previous) : undefined
+    const row = J.write('event', e.id, obs.some(owed) ? 'open' : 'closed', { obligations: obs, ...f },pending)!
+    J.afterCommit(()=>{
+      if (typeof promises === 'function') callbacks.set(e.id,()=>promises(e.id,obs,refs,previous))
+      try { flush(e.id) }
+      finally {
+        try { changed?.() } catch (e) { console.error('lanes: event observer failed',e) }
+      }
+    })
     return row
   }
   /** the router: one record per inbound event (an existing record is returned as it is: a retry is the same event) */
@@ -102,9 +129,12 @@ export function createEvents(J: Journal, changed?: () => void, promises?: (id: s
    *  `router` (information nobody handles: no obligations, closed at once). `fields` are what the main must know about it (must_know, flags, ...). */
   function open(id: string, f: { class: EvClass; owner: string; obligations: Array<Omit<Ob, 'id' | 'state'> & { state?: Ob['state'] }>; thread?: string | null; lane?: string | null; from?: string; text?: string; fields?: Record<string, unknown> }): Row {
     const was = get(id)
-    if (was) return was
+    if (was) { flush(id); return was }
     const obs: Ob[] = f.obligations.map(o => ({ state: 'open', ...o, id: obId(o.kind) }) as Ob)
-    for (const o of obs) if (o.kind === 'receipt' && o.run_id && receiptMet(o.run_id)) { o.state = 'met'; o.by = `already completed by ${receiptMet(o.run_id)!.id}` }
+    for (const o of obs) if (o.kind === 'receipt' && o.run_id) {
+      const prior = receiptMet(o.run_id)
+      if (prior) { o.state = 'met'; o.by = `already completed by ${prior.id}` }
+    }
     return write({ id }, obs, { ...(f.fields ?? {}), class: f.class, owner: f.owner, outcome: 'normal', thread: f.thread ?? null, lane: f.lane ?? null, from: f.from ?? null, text: (f.text ?? '').slice(0, 300) })
   }
   /** what an event still owes from its lane (the stop hook's question, and the exit rule's) */

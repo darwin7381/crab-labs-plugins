@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // Universe 002k (H11): the thread budget is checked after every assistant turn of a run (not only before it starts), and each lane kind has a --max-turns and
 // a --max-budget-usd backstop. The lane process is a script that prints stream-json. No network, no model.
 import { test, expect, afterAll } from 'bun:test'
@@ -158,7 +159,7 @@ test('002l D1/D7: freshTokens counts uncached input, cache writes and output, ne
 })
 
 test('H05: the run record carries what the budget accounting holds: running has the thread budget before the run, exited the run\'s tokens and the budget after it', () => {
-  const runs = (event: string) => rows('lanes/state.jsonl').filter(l => l.rec === 'run' && l.event === event)
+  const runs = (event: string) => [...stateChanges(join(dir,'lanes/state.db'))].filter(l => l.rec === 'run' && l.event === event)
   const thread = (e: string) => st.lanes[runs(e).find(l => l.lane)!.lane].thread
   // mesh-h1: a fresh thread, stopped in the run at the budget
   const r1 = runs('mesh-h1'), run1 = r1.find(l => l.state === 'running')!, end1 = r1.find(l => l.state === 'exited')!

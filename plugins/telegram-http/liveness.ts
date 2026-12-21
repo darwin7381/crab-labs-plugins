@@ -17,7 +17,8 @@
  */
 import { readdirSync, statSync, openSync, readSync, closeSync } from 'node:fs'
 import { join } from 'node:path'
-import { linesBack } from './transcript-lines.ts'
+import { appendedLines, linesBack } from './transcript-lines.ts'
+import { selectRecord } from './watch-json.ts'
 
 export const TRANSCRIPT_TAIL_BYTES = 64 * 1024
 
@@ -98,37 +99,61 @@ export function isGenuineAssistant(r: GenuineCandidate | null | undefined): bool
  *  start of any response still streaming then), or the file's start. */
 export const GENUINE_AFTER_MARGIN_MS = 15 * 60_000
 const GENUINE_AFTER_WINDOWS = [TRANSCRIPT_TAIL_BYTES, 1024 * 1024, 8 * 1024 * 1024, 64 * 1024 * 1024]
+const evidenceFields = { type: true, timestamp: true, isApiErrorMessage: true, requestId: true, message: { id: true, model: true } } as const
+
+// Preserve the old window boundaries, including the partial first and possibly unterminated last row.
+// Only the first timestamp decides coverage. After that only assistant records can affect the answer.
+function* evidenceRows(fd: number, start: number, size: number) {
+  const cursor = { start, scanned: start }
+  let first = true
+  for (const line of appendedLines(fd, size, cursor, size - start)) {
+    if (start && line.start === start) continue
+    const { text } = line
+    if (!first && text && !text.includes('"assistant"') && !text.includes('\\u')) continue
+    let row
+    try {
+      row = text ? JSON.parse(text) : selectRecord(fd, line.start, line.next - line.start - 1, evidenceFields)
+    } catch { continue }
+    const t = Date.parse(row?.timestamp ?? '')
+    if (!Number.isFinite(t)) continue
+    yield { row, t }
+    first = false
+  }
+  if (cursor.start < size && (!start || cursor.start !== start)) {
+    const row = selectRecord(fd, cursor.start, size - cursor.start, evidenceFields)
+    const t = Date.parse(row?.timestamp ?? '')
+    if (row && Number.isFinite(t)) yield { row, t }
+  }
+}
+
 export function genuineAssistantAfterFile(path: string, sinceMs: number): number | null {
   if (!path || !Number.isFinite(sinceMs)) return null
+  let fd: number | undefined
   try {
     const size = statSync(path).size
+    if (!size) return 0
+    fd = openSync(path, 'r')
     for (const want of GENUINE_AFTER_WINDOWS) {
-      const start = Math.max(0, size - want), len = size - start
-      if (len <= 0) return 0
-      const buf = Buffer.allocUnsafe(len)
-      const fd = openSync(path, 'r')
-      try { readSync(fd, buf, 0, len, start) } finally { closeSync(fd) }
-      const lines = buf.toString('utf8').split('\n')
-      if (start > 0) lines.shift()                                  // the partial first line
-      type Rec = GenuineCandidate & { requestId?: string; message?: { model?: string; id?: string } }
-      const recs: Array<{ r: Rec; t: number }> = []
-      for (const l of lines) {
-        if (!l) continue
-        let r: Rec
-        try { r = JSON.parse(l) } catch { continue }
-        const t = Date.parse(r?.timestamp ?? '')
-        if (Number.isFinite(t)) recs.push({ r, t })
+      const start = Math.max(0, size - want)
+      let covered = start === 0
+      const begun = new Set<string>()
+      // File order matters, and a block with an earlier timestamp may be appended later.
+      // Keep only the first candidate per response, never the parsed bodies.
+      const candidates = new Map<string, number>()
+      for (const { row, t } of evidenceRows(fd, start, size)) {
+        if (!covered && t > sinceMs - GENUINE_AFTER_MARGIN_MS) break
+        covered = true
+        if (row.type !== 'assistant') continue
+        const key = String(row.message?.id ?? row.requestId ?? '')
+        if (t <= sinceMs) {
+          if (key) { begun.add(key); candidates.delete(key) }
+        } else if (!begun.has(key) && !candidates.has(key) && isGenuineAssistant(row)) candidates.set(key, t)
       }
-      const covered = start === 0 || (recs.length > 0 && recs[0].t <= sinceMs - GENUINE_AFTER_MARGIN_MS)
-      if (!covered) { if (want === GENUINE_AFTER_WINDOWS[GENUINE_AFTER_WINDOWS.length - 1]) return null; continue }
-      const begun = new Set<string>()                               // the responses that had begun by sinceMs
-      const key = (r: Rec): string => String(r?.message?.id ?? r?.requestId ?? '')
-      for (const { r, t } of recs) if (t <= sinceMs && r?.type === 'assistant' && key(r)) begun.add(key(r))
-      for (const { r, t } of recs) if (t > sinceMs && isGenuineAssistant(r) && !(key(r) && begun.has(key(r)))) return t
-      return 0
+      if (covered) return candidates.values().next().value ?? 0
     }
     return null
   } catch { return null }
+  finally { if (fd !== undefined) closeSync(fd) }
 }
 
 /** lanes-topics (item 3): the model of the LAST genuine assistant record of one transcript (the session's model as it really ran), or null. Reads the

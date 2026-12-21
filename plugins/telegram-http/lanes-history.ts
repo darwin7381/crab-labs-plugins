@@ -1,14 +1,16 @@
-// Rebuildable on-disk indexes. JSONL is authoritative. An index transaction
-// advances its byte cursor with its rows, including across an interrupted roll.
-// Only the tg daemon writes journals. Inbox and watch readers can catch up too.
+// Only tg advances offsets for the separate ledger, lifecycle and routing files.
+// The inbox and watch use read-only connections to the same state database.
+import { afterStateCommit, connectionFailed } from './lanes-sqlite.ts'
+import { readerError, stateHandle, statePath } from './lanes-store.ts'
 import { Database } from 'bun:sqlite'
 import { closeSync, fstatSync, openSync, readSync, statSync, type Stats } from 'node:fs'
 import { basename, join } from 'node:path'
-import { parseLedgerLine, type LedgerLookup, type LedgerRec } from './lanes-digest.ts'
+import { parseLedgerLine, peerReference, type LedgerLookup, type LedgerRec } from './lanes-digest.ts'
 import { journalFiles, journalLines, journalNames, type JournalName } from './journal-files.ts'
-import { journalIndexName, openLaneIndex, setAsideIndex } from './lanes-index.ts'
+import { linesBack } from './transcript-lines.ts'
 
-type Source = { id: number; bytes: number; size: number; mtime: number; tail: string; name: string }
+
+type Source = { id: number; ident: string; bytes: number; size: number; mtime: number; tail: string; name: string }
 type FileMark = { key: string; version: string }
 type Location = { src: number; start: number; bytes: number }
 type Hit = Location & { settledSrc?: number; settledStart: number; settledBytes: number }
@@ -21,28 +23,33 @@ function marker(fd: number, end: number): string {
 function stat(path: string): Stats | null {
   try { return statSync(path) } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null; throw e }
 }
+function matchesMessage(r: LedgerRec, id: string, handoff: boolean) {
+  return handoff ? r.kind === 'escalation' && r.refs?.handoff === id
+    : r.kind === 'action' && peerReference(r.refs?.btcc_msg_id)?.number === id
+}
 
 export class LaneHistory {
   private db: Database
+  private release:()=>void
   private live = new Map<JournalName, FileMark>()
-  constructor(readonly dir: string) {
-    this.db = LaneHistory.openIndex(dir)
-  }
-  // The Telegram and inbox daemons can each reach the index first. Add
-  // take's tables atomically alongside the 1.59.54 offsets, leaving both
-  // 1.59.53's full-text database and any legacy peer index untouched.
-  static openIndex(dir: string): Database {
-    return openLaneIndex(join(dir, journalIndexName), db => {
-      db.transaction(() => db.exec(`
+  readonly path: string
+  constructor(readonly dir: string, path: string | Database = statePath(dir), readonly reader = false) {
+    // An import owns its private connection and must checkpoint and strictly
+    // close it itself. Never open the official path or borrow the live cache.
+    const handle = typeof path === 'string' ? stateHandle(path,reader) : {db:path,close:()=>{}}
+    this.path = typeof path === 'string' ? path : path.filename
+    this.db = handle.db
+    this.release = handle.close
+    if (reader) return
+    const db = this.db
+    try {
+      db.transaction(() => {
+        db.exec(`
       CREATE TABLE IF NOT EXISTS src(id INTEGER PRIMARY KEY, journal TEXT, ident TEXT, name TEXT,
         bytes INTEGER DEFAULT 0, size INTEGER DEFAULT 0, mtime REAL DEFAULT 0, tail TEXT DEFAULT '', UNIQUE(journal,ident));
-      CREATE TABLE IF NOT EXISTS peer_cursor(file TEXT, bytes INTEGER, mtime REAL, tail TEXT, invalid INTEGER);
-      CREATE TABLE IF NOT EXISTS peer_change(rec TEXT, id TEXT, field TEXT, pos INTEGER, ts TEXT, value TEXT,
-        PRIMARY KEY(rec,id,field,pos)) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS peer_registration ON peer_change(pos) WHERE field='pid';
-      CREATE INDEX IF NOT EXISTS peer_binding ON peer_change(value,id) WHERE rec='msg' AND field='gen';
       CREATE TABLE IF NOT EXISTS life(src INTEGER REFERENCES src ON DELETE CASCADE, lane TEXT, kind TEXT, ts TEXT, fresh INTEGER);
       CREATE INDEX IF NOT EXISTS life_lane ON life(lane,kind);
+      CREATE INDEX IF NOT EXISTS life_closed ON life(lane) WHERE kind!='exit';
       CREATE TABLE IF NOT EXISTS route(src INTEGER REFERENCES src ON DELETE CASCADE, lane TEXT, rule TEXT, sender TEXT);
       CREATE INDEX IF NOT EXISTS route_lane ON route(lane);
       CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, src INTEGER REFERENCES src ON DELETE CASCADE,
@@ -61,27 +68,53 @@ export class LaneHistory {
           (SELECT MAX(x.id) FROM ledger x WHERE x.settles=l.record AND x.id>l.id AND x.id <
             COALESCE((SELECT MIN(y.id) FROM ledger y WHERE y.record=l.record AND y.id>l.id),9223372036854775807))
         WHERE l.settles IS NULL OR NOT EXISTS(SELECT 1 FROM ledger p WHERE p.record=l.settles AND p.id<l.id);
-      `)).immediate()
-    })
+      `)
+        // A status refresh needs only outstanding commitments. Keep this
+        // projection in the same transaction as the ledger offsets, including
+        // writes by older readers and cascading deletes on segment replacement.
+        if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='open_promise'").get()) db.exec(`
+          CREATE TABLE open_promise(promise TEXT PRIMARY KEY, id INTEGER UNIQUE) WITHOUT ROWID;
+          INSERT INTO open_promise SELECT promise,id FROM ledger WHERE id IN
+            (SELECT max(id) FROM ledger WHERE promise IS NOT NULL GROUP BY promise) AND kind='commitment';
+          CREATE TRIGGER promise_append AFTER INSERT ON ledger WHEN NEW.promise IS NOT NULL BEGIN
+            DELETE FROM open_promise WHERE promise=NEW.promise;
+            INSERT INTO open_promise SELECT NEW.promise,NEW.id WHERE NEW.kind='commitment';
+          END;
+          CREATE TRIGGER promise_remove AFTER DELETE ON ledger WHEN OLD.promise IS NOT NULL BEGIN
+            DELETE FROM open_promise WHERE promise=OLD.promise;
+            INSERT INTO open_promise SELECT promise,id FROM ledger WHERE kind='commitment' AND
+              id=(SELECT max(id) FROM ledger WHERE promise=OLD.promise);
+          END;
+        `)
+      }).immediate()
+    } catch (e) { this.close(); throw e }
   }
-  hasLedger() { return !!this.db.query("SELECT 1 FROM src WHERE journal='ledger' LIMIT 1").get() }
-  close() { this.db.close() }
-
-  // A restored workspace may come with a populated index for entirely
-  // different inodes. Count missing bytes across segments, even on upgrade.
-  needsBootstrap() {
-    let bytes = 0
-    for (const name of journalNames) for (const path of journalFiles(join(this.dir, name + '.jsonl'))) {
-      const st = stat(path)
-      if (!st) continue
-      const saved = this.db.query<Source, [string, string]>('SELECT * FROM src WHERE journal=? AND ident=?')
-        .get(name, st.dev + ':' + st.ino)
-      if (saved && st.size === saved.size && st.mtimeMs === saved.mtime) continue
-      bytes += saved && st.size > saved.size ? st.size - saved.bytes : st.size
-      if (bytes >= 8 * 1024 * 1024) return true
+  // Only the append-only live file can extend the indexed prefix.
+  // A roll, replacement or changed older segment still needs the file fallback.
+  private ledgerIndex(): { tail?: Source } | undefined {
+    if (!this.db.query("SELECT 1 FROM sqlite_master WHERE name='src'").get()) return
+    const saved = this.db.query<Source,[]>("SELECT * FROM src WHERE journal='ledger'").all()
+    const live = join(this.dir,'ledger.jsonl'), files = journalFiles(live)
+    if (files.length !== saved.length) return
+    const byName = new Map(saved.map(row => [row.name,row]))
+    let tail: Source | undefined
+    for (const path of files) {
+      const st = stat(path), row = byName.get(basename(path))
+      if (!st || !row || row.ident !== st.dev + ':' + st.ino) return
+      if (row.size === st.size && row.mtime === st.mtimeMs) continue
+      // stat can see a new mtime before the append changes the size.
+      if (path !== live || st.size < row.size) return
+      tail = row
     }
-    return false
+    return { tail }
   }
+  hasLedger() {
+    const index = this.ledgerIndex()
+    return !!index && !index.tail
+  }
+  beginRead() { this.db.exec('BEGIN') }
+  get invalid() { return connectionFailed(this.db) }
+  close() { this.release() }
 
   private record(name: JournalName, src: number, text: string, start: number, bytes: number) {
     if (name === 'ledger') {
@@ -93,7 +126,7 @@ export class LaneHistory {
         : r.kind === 'commitment' && r.refs?.from === 'main-tool' ? r.refs.id : null
       this.db.query('INSERT INTO ledger(src,start,bytes,ms,lane,event,kind,record,settles,handoff,msg,promise) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(src, start, bytes, Number.isFinite(ms) ? ms : null, r.lane, key(r.event), r.kind, key(r.refs?.record),
-          key(r.refs?.settles), key(r.refs?.handoff), key(r.refs?.btcc_msg_id)?.replace(/^mesh-/, '') ?? null, typeof promise === 'string' ? promise : null)
+          key(r.refs?.settles), key(r.refs?.handoff), peerReference(r.refs?.btcc_msg_id)?.number ?? null, typeof promise === 'string' ? promise : null)
       return
     }
     let r
@@ -106,10 +139,18 @@ export class LaneHistory {
     }
   }
 
-  private index(path: string, journal: JournalName): string {
-    const fd = openSync(path, 'r')
+  private index(path: string, journal: JournalName, expected?: string): string | undefined {
+    let fd: number
+    try { fd = openSync(path,'r') }
+    catch (e:any) {
+      if (expected && e.code === 'ENOENT') return // rotation between rename and create
+      throw e
+    }
     try {
       const st = fstatSync(fd), key = st.dev + ':' + st.ino, name = basename(path)
+      // A concurrent roll may have inserted a segment before this new live
+      // file. Leave both to the next full scan to preserve ledger order.
+      if (expected && key !== expected) return
       let src = this.db.query<Source, [string, string]>('SELECT * FROM src WHERE journal=? AND ident=?').get(journal, key)
       if (src && src.name !== name) this.db.query('UPDATE src SET name=? WHERE id=?').run(name, src.id)
       if (src && src.size === st.size && src.mtime === st.mtimeMs) return key
@@ -127,18 +168,23 @@ export class LaneHistory {
     } finally { closeSync(fd) }
   }
 
-  sync(name: JournalName): this {
+  sync(name: JournalName, staging = false): this {
+    if (this.reader) {
+      if (name === 'ledger' && !this.hasLedger()) throw Error('ledger index is out of date')
+      return this
+    }
     const path = join(this.dir, name + '.jsonl'), st = stat(path)
     const key = st ? st.dev + ':' + st.ino : '-', version = st ? st.size + ':' + st.mtimeMs : String(stat(this.dir)?.mtimeMs)
     const before = this.live.get(name)
     if (before?.key === key && before.version === version) return this
-    this.db.transaction(() => {
+    const update = this.db.transaction(() => {
       if (st && key === before?.key) { this.index(path, name); return }
-      const found = new Set(journalFiles(path).map(file => this.index(file, name)))
+      const found = new Set(journalFiles(path).map(file => this.index(file, name, staging && file === path ? key : undefined)))
       for (const row of this.db.query<{ id: number; ident: string }, [string]>('SELECT id,ident FROM src WHERE journal=?').all(name))
         if (!found.has(row.ident)) this.db.query('DELETE FROM src WHERE id=?').run(row.id)
-    }).immediate()
-    this.live.set(name, { key, version })
+    })
+    update.immediate()
+    afterStateCommit(this.db,()=>{ this.live.set(name, { key, version }) })
     return this
   }
 
@@ -190,15 +236,44 @@ export class LaneHistory {
     return Array.from(this.rows(`SELECT ${location} FROM ledger WHERE event=? AND lane=? AND kind IN ('action','commitment','notify','receipt','fyi') ORDER BY id`,
       [event, lane]), r => ({ text: r.text }))
   }
+  receipt(event: string) {
+    return Array.from(this.rows(`SELECT ${location} FROM ledger WHERE event=? AND kind='receipt' ORDER BY id DESC LIMIT 1`, [event]))[0]
+  }
   messages(id: string, handoff = false) {
-    const where = handoff ? "handoff=? AND kind='escalation'" : "msg=? AND kind='action'"
-    return this.rows(`SELECT ${location} FROM ledger WHERE ${where} ORDER BY id DESC`, [id])
+    if (handoff) return this.rows(`SELECT ${location} FROM ledger WHERE handoff=? AND kind='escalation' ORDER BY id DESC`, [id])
+    // Legacy indexes may still have mail-N. Each equality streams in reverse
+    // rowid order, so SQLite can merge the two keys without sorting actions.
+    const seek = `SELECT id,${location} FROM ledger INDEXED BY ledger_msg WHERE msg=? AND kind='action'`
+    return this.rows(`${seek} UNION ALL ${seek} ORDER BY id DESC`, [id,'mail-'+id])
+  }
+  // The cursor and the SQL hits belong to the same read transaction. Keep
+  // both sets private until all reads succeed, including the oldest hit.
+  indexedMessages(id: string, handoff: boolean) {
+    const index = this.ledgerIndex()
+    if (!index) return
+    const hits: LedgerRec[] = [], src = index.tail
+    if (src) {
+      const fd = openSync(join(this.dir,src.name),'r')
+      try {
+        const st = fstatSync(fd)
+        // An intact cursor with no visible growth is a valid empty tail.
+        if (src.ident !== st.dev + ':' + st.ino || st.size < src.size || marker(fd,src.bytes) !== src.tail) return
+        // bytes ends at the last LF. size may include part of the next row.
+        for (const {text} of linesBack(fd,st.size,src.bytes,Infinity)) {
+          const r = parseLedgerLine(text)
+          if (r && matchesMessage(r,id,handoff)) hits.push(r)
+        }
+      } finally { closeSync(fd) }
+    }
+    for (const row of this.messages(id,handoff)) {
+      if (src && !matchesMessage(row,id,handoff)) return
+      hits.push(row)
+    }
+    return hits
   }
   promises() { return [...this.openPromises()] }
   openPromises() {
-    return this.rows(`SELECT ${location} FROM ledger WHERE id IN
-      (SELECT MAX(id) FROM ledger WHERE promise IS NOT NULL GROUP BY promise)
-      AND kind='commitment' ORDER BY id DESC`, [])
+    return this.rows(`SELECT ${location} FROM ledger WHERE id IN (SELECT id FROM open_promise) ORDER BY id DESC`, [])
   }
   lookup(): LedgerLookup {
     const db = this.db, read = this.rows.bind(this)
@@ -236,34 +311,101 @@ export class LaneHistory {
 }
 
 let current: LaneHistory | undefined
-export function laneHistory(dir: string): LaneHistory {
-  if (current?.dir !== dir) { current?.close(); current = undefined; current = new LaneHistory(dir) }
+export function closeLaneHistory(path: string) {
+  if (current?.path !== path) return
+  current.close()
+  current = undefined
+}
+export function laneHistory(dir: string, path = current?.dir === dir ? current.path : statePath(dir), reader = false): LaneHistory {
+  if (current?.dir !== dir || current.path !== path || current.reader !== reader || current.invalid) {
+    current?.close()
+    current = undefined
+    current = new LaneHistory(dir,path,reader)
+  }
   return current
 }
 
-/** A legacy journal can be hundreds of MiB. Let a short-lived process pay
- * the initial parser/JIT/allocator high-water, then reuse its durable cursors.
- * Steady-state writes and all reads stay in the daemon. */
-export function prepareLaneHistory(dir: string): void {
-  const history = laneHistory(dir)
-  const path = join(dir, journalIndexName)
-  let original: Stats | null = null
-  try {
-    original = stat(path)
-    if (history.needsBootstrap()) {
-      const result = Bun.spawnSync([process.execPath, '--smol', '--no-env-file', import.meta.path, dir], { stdout: 'ignore', stderr: 'pipe' })
-      if (!result.success) console.warn('lane journal bootstrap exited %s, resuming from its committed index cursor', result.exitCode)
-    }
-    for (const name of journalNames) history.sync(name)
-  } catch (e) {
-    history.close()
-    current = undefined
-    setAsideIndex(path, e, original)
-    for (const name of journalNames) laneHistory(dir).sync(name)
-  }
+export function stageLaneHistory(db: Database, dir: string | undefined) {
+  if (!dir) return
+  const history = new LaneHistory(dir,db)
+  for (const name of journalNames) history.sync(name,true)
 }
 
-if (import.meta.main) {
-  const history = new LaneHistory(process.argv[2]!)
-  try { for (const name of journalNames) history.sync(name) } finally { history.close() }
+export function prepareLaneHistory(dir: string, path: string): void {
+  const history = laneHistory(dir,path)
+  for (const name of journalNames) history.sync(name)
+}
+
+// Standalone readers may run with lanes disabled, before the first tg boot.
+// In that case only the independent ledger files exist. Never initialize a
+// database here, as that would shadow a pending state migration.
+export function* readLedger(dir: string, path: string | Database | undefined, id?: string, handoff = false): Generator<LedgerRec> {
+  // Watch only needs five bodies. Stream open commitments, retaining
+  // just their IDs to avoid duplicates on a late index failure. Buffer
+  // targeted matches for a single message or handoff until the read ends.
+  const seen = new Set<string>()
+  let indexed: LedgerRec[] | undefined
+  if (path) try {
+    if (typeof path !== 'string' || stat(path)) {
+      // MessageTool supplies its existing query-only snapshot for this call.
+      const history = new LaneHistory(dir,path,true)
+      try {
+        if (typeof path === 'string') history.beginRead()
+        if (id !== undefined) indexed = history.indexedMessages(id,handoff)
+        else if (history.hasLedger()) {
+          for (const row of history.openPromises()) {
+            seen.add(row.refs.id)
+            yield row
+          }
+          return
+        }
+      } finally { history.close() }
+    }
+  } catch (e) { readerError('lanes: ledger index read failed: '+e) }
+  if (indexed) { yield* indexed; return }
+  // MessageTool can stop at a full typed hit or a call/mail collision.
+  // A handoff needs every part before we can expose even the first one.
+  const parts: LedgerRec[] = []
+  const live = join(dir,'ledger.jsonl')
+  // Only the live name can roll. Check its identity across the listing
+  // and open, before yielding any hits from the newest segment.
+  let ino = stat(live)?.ino, files = journalFiles(live), canRefresh = true
+  while (files.length) {
+    const file = files.pop()!
+    let fd: number | undefined
+    try {
+      fd = openSync(file,'r')
+      const st = fstatSync(fd)
+      if (file === live && st.ino !== ino) throw Error('ledger rotated during lookup')
+      canRefresh = false
+      for (const {text} of linesBack(fd,st.size,0,Infinity)) {
+        const r = parseLedgerLine(text)
+        if (!r) continue
+        if (id !== undefined) {
+          if (!matchesMessage(r,id,handoff)) continue
+          if (handoff) parts.push(r)
+          else yield r
+        } else if (r.lane === 'main') {
+          if (r.kind === 'action' && r.refs?.commitment_done) seen.add(r.refs.commitment_done)
+          if (r.kind === 'commitment' && r.refs?.from === 'main-tool' && !seen.has(r.refs.id)) {
+            seen.add(r.refs.id)
+            yield r
+          }
+        }
+      }
+    } catch (e) {
+      if (canRefresh && file === live) {
+        const current = stat(live)?.ino // also handles the rename/create gap
+        if (current !== ino) {
+          canRefresh = false
+          ino = current
+          files = journalFiles(live)
+          continue
+        }
+      }
+      readerError('lanes: cannot read '+basename(file)+': '+e)
+      if (handoff) throw e // A correction alone cannot stand in for the original.
+    } finally { if (fd !== undefined) closeSync(fd) }
+  }
+  yield* parts
 }

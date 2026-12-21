@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // WO-197 segment 2 (Chiron; CONTRACT §7d 「連接器這一頭」, rulings mesh 12869 / 12878, Onsen 0.35.8): the connector does the rest through Onsen. Real
 // daemons (server.ts, lanes on, control mode on a tmux pane running `cat`) against the Bot API stand-in and the Onsen stand-in (its bridge simulated);
 // the hand-over of a person's item (POST /onsen/person) and of a press (POST /onsen/action) is the test's (the agent-inbox daemon's place).
@@ -11,7 +12,7 @@
 //   owner      a system warning goes `to` the owner (ONSEN_OWNER); with none set and none mapped: one error, /healthz connector.owner null, no Action
 // In every test the Bot API stand-in sees nothing and bot_api_refused stays {}.
 import { test, expect, beforeAll, afterAll } from 'bun:test'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { spawnSync } from 'child_process'
@@ -41,8 +42,8 @@ const made = (who: string, pred: (a: any) => boolean) => [...onsen.actions.value
 const acall = (id: string, op: string) => onsen.acalls.filter(c => c.method === 'POST' && c.path === `/v1/actions/${id}/${op}`)
 /** what the router queued for the main (no main is registered: each waits in the journal with its notification and its event) */
 const journal = (d: TgDaemon): any[] => {
-  const f = join(d.stateDir, 'lanes', 'state.jsonl')
-  return existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean) : []
+  const f = join(d.stateDir, 'lanes', 'state.db')
+  return existsSync(f) ? [...stateChanges(f)].filter(Boolean) : []
 }
 const queuedTag = (d: TgDaemon, id: string) => journal(d).find(l => l.rec === 'msg' && l.notif?.params?.meta?.message_id === id)
 const factsOf = (id: string) => onsen.seen.filter(s => s.who === 'k' && s.path === '/deliveries/batch').flatMap(s => s.body?.items ?? []).filter((f: any) => f.client_msg_id === id)
@@ -77,7 +78,7 @@ beforeAll(async () => {
   clearPane = pane + '-clear'
   mkdirSync(clearDir)
   clearDaemon = await startTgDaemon(apiK, join(root, 'clear'), JOEY, { ...env, GENESIS_LANES: '0', ONSEN_PEER_LOOKUP: '1',
-    ONSEN_REGISTRY_CLI: '0', ONSEN_OWNER: 'joey', ONSEN_CREDENTIAL_FILE: join(root, 'cred-k'), ONSEN_SESSIONS_DIR: clearDir,
+    ONSEN_REGISTRY_CLI: '0', ONSEN_OWNER: 'joey', ONSEN_CREDENTIAL_FILE: join(root, 'cred-k'), ONSEN_SESSIONS_DIR: clearDir, ONSEN_OBSERVATION: '*',
     CHANNEL_BOT_PROJECTS_DIR: clearDir, CHANNEL_BOT_TMUX_SESSION: clearPane })
   writeFileSync(join(clearDaemon.ws, '.cc-agent.json'), JSON.stringify({ model: 'sonnet' }))
   const started = tm('new-session', '-d', '-s', clearPane, '-x', '100', '-y', '25', 'node',
@@ -238,7 +239,23 @@ test('a /clear sent into a running turn is released with Esc and clears at once'
   expect(await until(() => tm('capture-pane', '-p', '-t', clearPane).stdout.includes('esc to interrupt'), 3000)).toBe(true)
   const keysFile = join(clearDir, 'keys'), keysBefore = existsSync(keysFile) ? readFileSync(keysFile, 'utf8') : ''
   const old = new Set(onsen.actions.keys()), saidBefore = said().length
-  expect((await hand(clearDaemon, cmd(2093, '/clear'), 93)).json.handled_here).toBe(true)
+  const observations = () => onsen.seen.filter(s => s.path.endsWith('/observation'))
+  expect(await until(() => observations().at(-1)?.body?.sessions?.[0]?.activity === 'running', 10000)).toBe(true)
+  const since = onsen.seen.length
+  const flag = join(clearDir, 'late-output')
+  writeFileSync(flag, '') // session changed; the empty local-command-stdout record has not flushed yet
+  const start = Date.now()
+  try {
+    expect((await hand(clearDaemon, cmd(2093, '/clear'), 93)).json.handled_here).toBe(true)
+  } finally { rmSync(flag, { force: true }) }
+  const typed = statSync(join(clearDir, 'typed')).mtimeMs
+  const applied = Number(readFileSync(join(clearDir, 'applied'), 'utf8'))
+  expect(typed - start).toBeLessThanOrEqual(2066)
+  const action = onsen.seen.slice(since).find(s => s.path === '/v1/actions' && s.body?.body?.text?.includes('主對話已清除'))
+  const idle = () => observations().find(s => s.at >= applied && s.body?.sessions?.[0]?.activity === 'idle')
+  await until(() => !!idle(), 1000)
+  expect(action!.at - applied).toBeLessThan(1000)
+  expect(idle()!.at - applied).toBeLessThan(1000)
   const cleared = () => made('k', a => !old.has(a.id) && String(a.body?.text ?? '').includes('主對話已清除')).length +
     said().slice(saidBefore).filter(b => String(b.body).includes('主對話已清除')).length
   const ok = await until(() => cleared() === 1, 10000)
@@ -320,4 +337,16 @@ test('the owner’s addressed group /clear reaches the registered main once acro
   expect(made('k', a => !actions.has(a.id))).toMatchObject([
     { assignees: ['joey'], body: { text: expect.stringContaining('主對話已清除') } },
   ])
+}, 30000)
+
+test('person /clear with lanes off: another sender stays pending until the original sender writes', async () => {
+  const file = join(clearDir, 'channel')
+  const received = () => existsSync(file) ? readFileSync(file, 'utf8') : ''
+  expect((await hand(clearDaemon, cmd(2100, '/clear'), 100)).json.handled_here).toBe(true)
+  const say = (n: number, from: string, text: string) => hand(clearDaemon, cmd(n, text, { kind: 'text', from }), n)
+  expect((await say(2101, 'other', '等下一則')).json.delivered).toBe(true)
+  await sleep(200)
+  expect(received()).not.toContain('等下一則')
+  expect((await say(2102, 'joey', '下一則來了')).json.delivered).toBe(true)
+  expect(await until(() => received().includes('下一則來了') && received().includes('等下一則'), 2000)).toBe(true)
 }, 30000)

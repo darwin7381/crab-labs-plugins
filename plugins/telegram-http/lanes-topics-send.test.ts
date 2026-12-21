@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // lanes-topics item 2, end to end: a real tg daemon (lanes on) against the Bot API stand-in. Joey types inside topic 7001; the <channel> meta the main
 // gets shows topic="7001" and the topic's name; the typing action goes into the topic; every part of the main's reply (rich text, plain chunks, a photo)
 // carries message_thread_id when the topic is decided (reply_to Joey's message, the bot's own message, or an explicit topic), and none otherwise;
@@ -12,7 +13,7 @@ import { startTgDaemon, until, sleep, type TgDaemon } from './test-fixtures/tg-d
 const JOEY = 1828
 const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082', 'hex')
 const msgItems = (d: TgDaemon): any[] => {
-  try { return readFileSync(join(d.stateDir, 'lanes', 'state.jsonl'), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)).filter(r => r.rec === 'msg' && r.notif) } catch { return [] }
+  try { return [...stateChanges(join(d.stateDir, 'lanes', 'state.db'))].filter(r => r.rec === 'msg' && r.notif) } catch { return [] }
 }
 const thread = (c: { body: Record<string, any> }) => c.body.message_thread_id == null ? undefined : Number(c.body.message_thread_id)
 

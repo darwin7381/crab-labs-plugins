@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // WO-132 (telegram-http 1.40.0): an alert's lane on a production machine (Chiron's ticket; Joey TG chiron:2081, 2095).
 // The incident, Prometheus 11-24 09:27–09:30Z: four warning alerts of one host (1361, 1360, 1363, 1364: httpcheck of bt-xboard-falkenstein) in 49 s each
 // opened a reflex lane (mesh-alert → prometheus.reflex.1–4, four threads); reflex.2 and reflex.3 each ran `docker compose … up -d` on the production identity
@@ -359,11 +360,11 @@ test('WO-132 item 5, replay of kot.reflex.3 (alert 1356 critical): its notify_jo
   const it = M().items(x => x.event === r.id && x.kind === 'handoff').at(-1)!
   expect(it).toBeTruthy()
   // the wake decision (11-24: 「no_wake: the run ended; the event owes nothing more」): owed to the main, the idle main is offered it
-  expect(jsonl(join(dir, 'lanes', 'state.jsonl')).filter(w => w.rec === 'wake' && w.id === r.id).map(w => w.state)).toEqual(['wake'])
+  expect([...stateChanges(join(dir, 'lanes', 'state.db'))].filter(w => w.rec === 'wake' && w.id === r.id).map(w => w.state)).toEqual(['wake'])
   expect(['queued', 'offered']).toContain(it.state)                                         // owed to the main (it takes its items oldest first)
   await end(r)
   // 11-24 the event's only wake line was the exit's no_wake; now the hand-over's wake comes first, the exit's no_wake (nothing more owed by the lane) after it
-  expect(jsonl(join(dir, 'lanes', 'state.jsonl')).filter(w => w.rec === 'wake' && w.id === r.id).map(w => w.state)).toEqual(['wake', 'no_wake'])
+  expect([...stateChanges(join(dir, 'lanes', 'state.db'))].filter(w => w.rec === 'wake' && w.id === r.id).map(w => w.state)).toEqual(['wake', 'no_wake'])
   // the same run with the boundary card off: the line goes out (1.39.1)
   process.env.LANES_BOUNDARY_CARD = '0'
   try {
