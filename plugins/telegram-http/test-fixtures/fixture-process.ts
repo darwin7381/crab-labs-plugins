@@ -41,7 +41,10 @@ export function fixtureProcesses(teardown: (cleanup: () => Promise<void>) => voi
   function spawn(args: string[], { cwd, env, stderr = 'ignore' }: {
     cwd?: string; env: NodeJS.ProcessEnv; stderr?: 'ignore' | 'pipe'
   }) {
-    const p = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '--preload', guard, ...args], {
+    // For a nested test runner --preload belongs to the test subcommand.
+    const flags = ['--no-env-file', '--no-install', '--preload', guard]
+    const cmd = args[0] === 'test' ? ['test', ...flags, ...args.slice(1)] : [...flags, ...args]
+    const p = Bun.spawn([process.execPath, ...cmd], {
       cwd, detached: true, stdout: 'ignore', stderr,
       env: { ...env, FIXTURE_OWNER_PID: String(process.pid), FIXTURE_GROUP_LEADER: '1' },
     })
