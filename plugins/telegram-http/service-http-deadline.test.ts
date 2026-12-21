@@ -1,6 +1,6 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { mockLookup } from './test-fixtures/service-dns.ts'
-import { createServer, type AddressInfo, type Socket } from 'node:net'
+import { createServer, type AddressInfo, Socket } from 'node:net'
 import { serviceFetch } from './service-http.ts'
 import { apiHttp } from './api-http.ts'
 
@@ -206,4 +206,55 @@ test('disconnect after the IPv4 POST body cannot start AAAA or replay the write'
     expect(writes).toBe(1)
     expect(queries).toEqual([4])
   } finally { lookup.mockRestore(); server.close() }
+})
+
+// Delay starting a real TCP connection instead of relying on the platform's
+// listen backlog and SYN retransmit timing. The review's Linux stall exceeded 1s.
+for (const only of [true, false]) test(`the ${only ? 'only' : 'last'} A keeps its socket past one second without an AAAA`, async () => {
+  let writes = 0
+  const server = Bun.serve({ hostname: v4.address, port: 0, async fetch(req) {
+    writes++
+    return new Response(await req.text())
+  } })
+  const net = require('node:net')
+  const dial = net.connect
+  let attempts = 0
+  const stub = spyOn(net, 'connect').mockImplementation((opts: any, ...rest: any[]) => {
+    if (opts.host !== 'slow.test') return dial(opts, ...rest)
+    const socket = new Socket()
+    if (++attempts === 1 && !only) queueMicrotask(() => socket.destroy(Object.assign(Error('unreachable'), { code: 'ENETUNREACH' })))
+    else setTimeout(() => { if (!socket.destroyed) socket.connect(server.port!, v4.address) }, 1150)
+    return socket
+  })
+  try {
+    const first = { address: '192.0.2.1', family: 4 }
+    const send = serviceFetch(undefined, { resolve: async () => only ? [v4] : [first, v4, v4] })
+    const r = await send('http://slow.test:' + server.port, { method: 'POST', body: 'once', signal: AbortSignal.timeout(3500) })
+    expect(await r.text()).toBe('once')
+    expect(attempts).toBe(only ? 1 : 2)
+    expect(writes).toBe(1)
+  } finally { stub.mockRestore(); await server.stop(true) }
+})
+
+test('a dial failure proves no write only on the first hop', async () => {
+  const { RequestNotSentError } = await import('./service-http.ts')
+  const send = serviceFetch(undefined, { resolve: async () => { throw Object.assign(Error('missing'), { code: 'ENOTFOUND' }) } })
+  const missing = 'http://missing.test/'
+  let writes = 0
+  const server = Bun.serve({ hostname: v4.address, port: 0, async fetch(req) {
+    await req.text()
+    writes++
+    return Response.redirect(missing, 307)
+  } })
+  try {
+    const post = (url: string) => send(url, { method: 'POST', body: 'once', redirect: 'follow' }).catch(e => e)
+    const first = await post(missing)
+    const redirected = await post('http://127.0.0.1:' + server.port)
+    expect(writes).toBe(1)
+    expect(first.code).toBe('ENOTFOUND')
+    expect(redirected.code).toBe('ENOTFOUND')
+    expect(first.cause?.code).toBe('ENOTFOUND')
+    expect(first).toBeInstanceOf(RequestNotSentError)
+    expect(redirected).not.toBeInstanceOf(RequestNotSentError)
+  } finally { await server.stop(true) }
 })

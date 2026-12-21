@@ -14,12 +14,24 @@ export type ServiceFetch = HttpFetch & { retire(url: string | URL, why: string):
 export type HttpLog = (level: 'info' | 'warn', line: string) => void
 export const stderrLog: HttpLog = (level, line) => console.error(`[${level}] ${line}`)
 
+/** The connector never handed a socket to HTTP for this request. The same
+ * errno on an established socket carries no such guarantee. */
+export class RequestNotSentError extends Error {
+  readonly code?: string
+  constructor(cause: Error, message = cause.message) {
+    super(message, { cause })
+    this.name = cause.name
+    this.code = (cause as NodeJS.ErrnoException).code
+  }
+}
+
 // After a DHCP change several idle sockets can still have the old local IPv4.
 // A single dropped socket is normal. Three consecutive failures retire even
 // the idle connections the application has not tried yet.
 const RESET_AFTER = 3
 const NETWORK_CODES = /^(?:E(?:CONNREFUSED|CONNRESET|CONNABORTED|PIPE|TIMEDOUT|TIMEOUT|HOSTUNREACH|HOSTDOWN|NETUNREACH|NETDOWN|NETRESET|ADDRNOTAVAIL|AI_AGAIN|NOTFOUND)|UND_ERR_(?:SOCKET|CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT))$/
 function networkCode(error: Error): string | undefined {
+  if (error instanceof RequestNotSentError) return networkCode(error.cause as Error)
   if (error.name === 'TimeoutError') return error.name
   const code = (error as NodeJS.ErrnoException).code
   if (code && NETWORK_CODES.test(code)) {
@@ -48,7 +60,7 @@ export function agentOptions(origin: string) {
 type DialOptions = { resolve?: (host: string) => Promise<LookupAddress[]>; ca?: string; poolIdleMs?: number }
 const CONNECT_MS = 10_000 // includes DNS, CONNECT and TLS, never the response
 const DNS_CACHE_MS = 5000
-const TCP_CONNECT_MS = 1000 // only while another address or family may still be tried
+const TCP_CONNECT_MS = 1000 // only while another address is available
 const RETRY_CONNECT = /^(?:E(?:HOSTUNREACH|HOSTDOWN|NETUNREACH|NETDOWN|ADDRNOTAVAIL|CONNREFUSED|CONNRESET|TIMEDOUT)|UND_ERR_CONNECT_TIMEOUT)$/
 
 // Bun can return only one /etc/hosts entry with all:true. Share lookups
@@ -77,32 +89,41 @@ function directConnector(origin: string, { resolve, ca }: DialOptions): buildCon
   // Once handed to undici it is too late to fall back to another address.
   async function dial(params: DialParams) {
     const { signal } = params
-    const attempt = (ip?: LookupAddress, hasMore = false) => new Promise<Socket>((accept, reject) => {
+    const attempt = (ip?: LookupAddress, fallback?: true | (() => Promise<boolean>)) => new Promise<Socket>((accept, reject) => {
       signal.throwIfAborted()
       const connect = buildConnector({
         ...tls, lookup: ip ? (_name, _options, done) => done(null, ip.address, ip.family) : undefined,
       })
       let timer: ReturnType<typeof setTimeout> | undefined
-      const connected = () => clearTimeout(timer)
+      let pending = true
+      const connected = () => { pending = false; clearTimeout(timer) }
       const cancel = () => socket.destroy(signal.reason)
       // undici 6 returns the connecting Socket but declares the return type void.
       const socket = connect({ ...params, servername: host }, (err, ready) => {
-        clearTimeout(timer)
+        connected()
         socket.off('connect', connected)
         signal.removeEventListener('abort', cancel)
         if (err) reject(err)
         else accept(ready)
       }) as unknown as Socket
       signal.addEventListener('abort', cancel, { once: true })
-      if (hasMore) {
-        // TCP connect precedes secureConnect. TLS gets all remaining time.
-        timer = setTimeout(() => socket.destroy(new errors.ConnectTimeoutError()), TCP_CONNECT_MS)
+      if (fallback) {
+        // For the last A, keep TCP alive while checking for a real AAAA.
+        // Never cut off a connection that reached TLS during the lookup.
+        timer = setTimeout(async () => {
+          if (fallback !== true && !await fallback()) return
+          if (pending) socket.destroy(new errors.ConnectTimeoutError())
+        }, TCP_CONNECT_MS)
         socket.once('connect', connected)
       }
     })
     if (!host) return attempt()
     if (!cached || performance.now() >= cached.expires) cached = resolveHost(host, resolve)
     const batch = cached
+    const hasIPv6 = async () => {
+      try { return (await batch.addresses(6)).length > 0 }
+      catch { return false }
+    }
     let failure: unknown
     for (const family of [4, 6] as const) {
       signal.throwIfAborted()
@@ -110,11 +131,10 @@ function directConnector(origin: string, { resolve, ca }: DialOptions): buildCon
       try { addresses = await batch.addresses(family) }
       catch (err) { failure ??= err; continue }
       signal.throwIfAborted()
-      const tried = new Set<string>()
-      for (const [i, ip] of addresses.entries()) {
-        if (tried.has(ip.address)) continue
-        tried.add(ip.address)
-        try { return await attempt(ip, family === 4 || i + 1 < addresses.length) }
+      const candidates = [...new Map(addresses.map(ip => [ip.address, ip])).values()]
+      for (const [i, ip] of candidates.entries()) {
+        const fallback = i + 1 < candidates.length ? true : family === 4 ? hasIPv6 : undefined
+        try { return await attempt(ip, fallback) }
         catch (err) {
           signal.throwIfAborted()
           if (!RETRY_CONNECT.test((err as NodeJS.ErrnoException).code ?? '')) throw err
@@ -152,6 +172,10 @@ function openSocket(connect: buildConnector.connector, params: buildConnector.Op
     if ((error as NodeJS.ErrnoException).code === 'UND_ERR_SOCKET') {
       error = Object.assign(Error('Proxy disconnected during CONNECT', { cause: error }), { code: 'ECONNRESET' })
     }
+    // Keep explicit caller cancellation intact. A deadline that expires
+    // inside DNS, TCP, CONNECT or TLS is still a proven pre-write failure.
+    if (error instanceof Error && !(error instanceof RequestNotSentError) &&
+        (!caller?.aborted || error.name === 'TimeoutError')) error = new RequestNotSentError(error)
     callback(error, null)
   }
   const cancelled = () => done(signal.reason, null)
@@ -295,7 +319,14 @@ async function exchange(dispatcher: Dispatcher, input: string | URL, init: Reque
   for (let hops = 0; ; hops++) {
     // undici 6 tests the truthiness of reason, even on a warm socket.
     if (init.signal?.aborted) throw init.signal.reason || new errors.RequestAbortedError()
-    const r = await request(url, { dispatcher, method, headers: Object.fromEntries(headers), signal: init.signal, body: payload })
+    let r
+    try {
+      r = await request(url, { dispatcher, method, headers: Object.fromEntries(headers), signal: init.signal, body: payload })
+    } catch (e) {
+      // A failed dial after an opted-in redirect says nothing about the first write.
+      if (hops && e instanceof RequestNotSentError) throw e.cause
+      throw e
+    }
     const location = r.headers.location
     if (!location || ![301, 302, 303, 307, 308].includes(r.statusCode)) return r
     if (init.redirect === 'manual' || (init.redirect == null && !IDEMPOTENT.has(method))) return r
