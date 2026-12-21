@@ -204,7 +204,8 @@ export function recordTransition(cfg: Cfg, s: State, now: number) {
 export function publishWall(cfg: Cfg, s: State, now: number) {
   const ep = s.episode
   if (!ep || ep.retired) return
-  const row = publicRow(cfg, s, ep, new Date(now).toISOString())
+  const eventTime = Date.parse(ep.events?.at(-1)?.updated_at ?? '') || 0
+  const row = publicRow(cfg, s, ep, new Date(Math.max(now, eventTime)).toISOString())
   const dir = join(cfg.wallDir, 'runners')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   if (lstatSync(dir).isSymbolicLink()) return

@@ -389,3 +389,104 @@ test('Z05 downgrade requires idle auto helper and applied machine assignment',as
   s.pump();await s.stop({offline:false})
   expect(guard()).toBe(0)
 })
+
+test('X16 an older rejected review notice cannot block later owner messages',async()=>{
+  const f=fixture(),r=f.open(),req=r.onsen.req
+  r.onsen.req=async(m:string,p:string,b:any)=>p==='/messages' && b.to==='retired'?{status:403}:req(m,p,b)
+  r.state.wall_notices=[{to:'retired',sender:'system:alert',sent_at:iso(),idem_key:'old',body:'old'}]
+  await r.flushWallNotices()
+  f.queue(r,'refuse')
+  r.pump();await until(()=>r.walled() && f.notice.length===1)
+  await r.checkGroup()
+  await until(()=>f.notice.length===2 && !r.sendingWallNotices)
+  expect(f.notice.map(x=>x.idem_key.split(':').at(-1))).toEqual(['enter','clear'])
+  expect(r.state.wall_notices.map((x:any)=>x.idem_key)).toEqual(['old'])
+  expect(r.state.notice_failure.status).toBe(403)
+})
+
+test('X13 an ordinary agy answer is unchanged, contradictory steps cannot clear a wall',()=>{
+  const step=(state:string,text_delta:string)=>({event:'step_update',step_update:{step_type:'agent_response',step_index:1,state,text_delta}})
+  const raw=nd({event:'init',conversation_id:'ok'},step('DONE','O'),step('ACTIVE','K'),{event:'result',result:{status:'SUCCESS',response:'OK'}})
+  expect(agyEvents(raw).completed).toBe(true)
+  expect(probeResult('agy',raw,true)).toBe('unknown')
+})
+
+test('X18 lease loss while held leaves a free slot for each unrelated Call',async()=>{
+  const f=fixture(),r=f.open()
+  f.cfg.max=1
+  const j=f.queue(r,'act refuse')
+  r.pump();await until(()=>j.state==='held' && r.walled())
+  r.items.lose(j.item_id)
+  await r.checkGroup()
+  for(let i=0;i<5;i++) {
+    expect(r.openSlots()).toBe(1)
+    const next=f.queue(r,'new','k'+i)
+    r.pump();await until(()=>next.state==='done')
+  }
+  expect(f.effects()).toHaveLength(1)
+  expect(j.state).toBe('held')
+  expect(f.runs()).toHaveLength(6)
+})
+
+test('X02 X18 prior input_required receipt alone prevents a second connector from spending a slot',async()=>{
+  const f=fixture(),r=f.open(),req=r.onsen.req
+  r.onsen.req=async(m:string,p:string,b:any)=>m==='GET' && p==='/v1/calls/1'
+    ? {status:200,json:{data:{state:'running',result:{outcome:'input_required'},events:[]}}}:req(m,p,b)
+  const j=f.queue(r,'act refuse')
+  r.pump();await until(()=>j.state==='held')
+  expect(r.openSlots()).toBe(f.cfg.max)
+  expect(f.runs()).toHaveLength(0)
+  expect(f.calls.some(x=>x[0]==='PUT' && x[1]==='/v1/calls/1/state')).toBe(false)
+})
+
+test('All merged Calls stay held and appear in the single release notice with the final tool',async()=>{
+  const f=fixture(),r=f.open()
+  f.cfg.mergeCalls=true
+  patchCLI(f,cli.replace("if 'refuse' in text and", "emit(type='item.completed',item={'type':'mcp_tool_call','tool':'last_tool'})\nif 'refuse' in text and"))
+  const a=f.queue(r,'refuse'),b=f.queue(r,'second')
+  r.pump();await until(()=>a.state==='held' && b.state==='held')
+  await r.checkGroup()
+  await until(()=>f.notice.length===2 && !r.sendingWallNotices)
+  expect(f.runs()).toHaveLength(1)
+  expect(f.notice[1].body).toContain('last_tool')
+  for (const job of [a,b]) {
+    expect(f.notice[1].body).toContain('Call '+job.call_id)
+    expect(f.calls.filter(c=>c[1]==='/v1/items/'+job.item_id+'/report').map(x=>x[2].outcome)).toEqual(['in_session','stuck'])
+    expect(f.calls.filter(c=>c[1]==='/v1/calls/'+job.call_id+'/state').map(x=>x[2].result.outcome)).toEqual(['input_required'])
+  }
+})
+
+test('A quota refusal on a timed out #dev turn cannot use its ordinary timeout path',async()=>{
+  const f=fixture(),r=f.open(),j=f.queue(r,'original')
+  const dir=join(f.home,'work')
+  mkdirSync(join(dir,'.codex-runner'),{recursive:true})
+  writeFileSync(join(dir,'.codex-runner/run-1.jsonl'),nd(
+    {type:'turn.started'},{type:'item.completed',item:{type:'command_execution',status:'completed'}},
+    {type:'turn.failed',error:{status:429}}))
+  Object.assign(j,{state:'running',timed_out:true,dir,n:1,started_at:iso(),dev:{repo:'fake',branch:'topic',base:'initial'}})
+  r.state.sessions[j.key]={dir,session_id:null,runs:1}
+  r.pushDev=()=>{ throw Error('must not push interrupted work') }
+  r.exited(j,137,'SIGKILL')
+  expect(r.walled()).toBe(true)
+  await r.checkGroup()
+  expect(j.state).toBe('held')
+  expect(f.runs()).toEqual([])
+})
+
+test('X28 after a tool, release never attempts another preparation or reports never started',async()=>{
+  const f=fixture(),r=f.open(),j=f.queue(r,'act refuse')
+  r.pump();await until(()=>r.walled() && j.state==='held' && j.review.reported)
+  const req=r.onsen.req
+  let attempted=false
+  r.onsen.req=async(m:string,p:string,b:any)=>{
+    if(m==='GET' && p==='/v1/calls/1' && j.state==='starting'){
+      attempted=true
+      chmodSync(join(f.cfg.codexHome,'auth.lock'),0o644)
+    }
+    return req(m,p,b)
+  }
+  await r.checkGroup()
+  expect([attempted,j.state,r.items.ended(j.item_id)]).toEqual([false,'held',false])
+  expect(f.effects()).toHaveLength(1)
+  expect(f.notice[1].body).toContain('核對')
+})

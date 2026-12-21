@@ -20,7 +20,7 @@ function underway(f:any,r:any,lines:string,extra={}) {
   mkdirSync(join(dir,'.codex-runner'),{recursive:true})
   r.state.sessions[j.key]={dir,runs:1,session_id:'thread'}
   Object.assign(j,{state:'running',dir,n:1,run_auth:loginIdentity(f.cfg),run_model:modelIdentity(f.cfg),
-    generation:r.state.generation??0,run_episode:r.state.episode?.id,run_walls:r.state.episode?.walls,
+    generation:r.state.generation??0,
     attempt:crypto.randomUUID(),started_at:iso(),before:{},...extra})
   writeFileSync(join(dir,'.codex-runner','run-1.jsonl'),lines)
   return j

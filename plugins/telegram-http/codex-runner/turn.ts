@@ -11,6 +11,7 @@ export function turnEvidence(engine: 'codex' | 'agy', text: string) {
   let success = false, failed = false, started = false, tool = false, uncertain = false
   let invalid = false, conflicting = false
   let invalidLogin = false, lastTool: string | undefined
+  const endedSteps = new Set<number>()
   function observeTool(name: unknown, fallback: string) {
     tool = true
     // Never copy arguments, command lines or tool output into owner messages.
@@ -64,6 +65,12 @@ export function turnEvidence(engine: 'codex' | 'agy', text: string) {
           break
         case 'error': refuse(e, false); break
         case 'step_update':
+          // An old parser may still return a user-facing answer for these
+          // steps. Never count that as proof for quota or rotation.
+          if (Number.isInteger(e.step_update?.step_index)) {
+            if (endedSteps.has(e.step_update.step_index) && e.step_update.state !== 'DONE') uncertain = true
+            if (e.step_update.state === 'DONE') endedSteps.add(e.step_update.step_index)
+          }
           if (!['user_input', 'agent_response', 'thinking'].includes(e.step_update?.step_type)) observeTool(e.step_update?.tool_name ?? e.step_update?.step_type, 'unknown')
           break
         case 'result':

@@ -172,9 +172,9 @@ export type Cfg = {
    *  moment it comes (no slot limit), and the Calls of one session still queued when its next run starts run in that run together (a Claude
    *  agent reads every message of its turn at once); its last message is each one's result and reply. Unset or 0: one run per Call */
   mergeCalls?: boolean
-  /** CODEX_RUNNER_WALL_FORWARD=<member>: forward refused Calls and critical alerts. A new Call gets one local try first. */
+  /** CODEX_RUNNER_WALL_FORWARD=<member>: forward eligible unstarted Calls and critical alerts during a wall. */
   wallForward?: string | null
-  /** CODEX_RUNNER_WALL_PROBE_S: retry one waiting job this long after the last usage refusal. */
+  /** CODEX_RUNNER_WALL_PROBE_S: interval for independent probes after a refusal. */
   wallProbeMs: number
   wallDir: string; swapTool: string; profileTool: string; agyLoginFile?: string
   runnerHome: string; inheritedHome: string
@@ -488,7 +488,7 @@ export type Job = {
   merged?: string[]; merged_into?: string
   /** WO-236: the messages this run answers, in order (this job's own first), for the prompt */
   parts?: Array<{ id: string; mid: string; at: string; text: string; context?: string[] }>
-  /** the job's own prompt before other jobs were merged into its run (restored when the run is stopped by the usage limit) */
+  /** the original input for each job before merging and adding delivery notes */
   own_text?: string
   cli_lock?: string
   attempt?: string; generation?: number; process_start?: string; group?: number
@@ -942,6 +942,7 @@ export class CodexRunner {
   private wallTimer?: ReturnType<typeof setTimeout>
   private storageFailed = false
   private sendingWallNotices = false
+  private retryNotices = new Set<string>()
   private profileStamp?: string
   private checkingLogin = false
   private rotating?: { ep: Episode; refused: State['wall_auth'] }
@@ -1997,7 +1998,7 @@ export class CodexRunner {
     this.checking = {ep,auth,model:newest.id,walls}
     ep.expedite = false
     ep.checked_at = this.iso()
-    if (!this.save()) return
+    if (!this.save()) { this.checking = undefined; return }
     try {
       const results = new Map<string,Awaited<ReturnType<typeof groupProbe>>>()
       for (const t of targets) {
@@ -2069,7 +2070,7 @@ export class CodexRunner {
     if (this.stopped || !j.review || this.reporting.has(j.id) || !this.save()) return
     this.reporting.add(j.id)
     try {
-      const note = 'input_required · ' + j.why?.replace(/。$/, '') + '。' + this.heldSummary(j)
+      const note = 'input_required · ' + (j.why ?? '請核對工作進度').replace(/。$/, '') + '。' + this.heldSummary(j)
       if (j.item_id && this.items.owns(j.item_id)) this.items.report(j.item_id,'stuck',{note})
       if (!j.call_id || j.review.reported) return
       const result = await this.put(j, this.takeCall(j) ? 'input_required' : 'failed',
@@ -2184,7 +2185,7 @@ export class CodexRunner {
     const { agent, reportConversation } = this.cfg
     const ep = this.state.episode!
     if (event === 'clear' && ep.deferred_clear) {
-      ;(this.state.wall_notices ??= []).push(ep.deferred_clear)
+      ;(this.state.wall_notices ??= []).push({...ep.deferred_clear,body})
       delete ep.deferred_clear
       ep.notified_clear = true
       queueMicrotask(() => void this.flushWallNotices())
@@ -2210,19 +2211,27 @@ export class CodexRunner {
     if (!pending?.length || this.sendingWallNotices || !this.save()) return
     this.sendingWallNotices = true
     try {
-      while (pending.length && !this.stopped) {
-        const notice = pending[0]!
+      // A permanent refusal for one destination cannot block new episodes.
+      for (let i = 0; i < pending.length && !this.stopped;) {
+        const notice = pending[i]!
+        const key = notice.idem_key
+        if (this.retryNotices.has(key)) { i++; continue }
         let r: Answer = null
         try { r = await this.onsen.req('POST', '/messages', notice) } catch {}
         if (!r || r.status < 200 || r.status >= 300) {
-          this.state.notice_failure = {key:notice.idem_key, status:r?.status ?? 0, at:this.iso()}
+          this.state.notice_failure = {key, status:r?.status ?? 0, at:this.iso()}
           this.save()
-          this.log('warn', `usage limit notice ${notice.idem_key}: ${r ? 'HTTP ' + r.status : 'no answer'}, will retry`)
-          this.later(this.cfg.retryMs, () => void this.flushWallNotices())
-          return
+          this.log('warn', `usage limit notice ${key}: ${r ? 'HTTP ' + r.status : 'no answer'}, will retry`)
+          this.retryNotices.add(key)
+          this.later(this.cfg.retryMs, () => {
+            this.retryNotices.delete(key)
+            void this.flushWallNotices()
+          })
+          i++
+          continue
         }
-        delete this.state.notice_failure
-        pending.shift()
+        pending.splice(i,1)
+        if (!pending.length) delete this.state.notice_failure
         this.save()
       }
     } finally { this.sendingWallNotices = false }
@@ -2705,6 +2714,14 @@ export class CodexRunner {
         // Only reconciliation of a persisted /send receipt may recognize
         // our own result after a lost PUT acknowledgement.
         if (c.result) {
+          if ('id' in x && (x as Job).state === 'starting' && c.result.outcome === 'input_required') {
+            const job = x as Job
+            job.review = { reported:true }
+            for (const part of rows) if ('id' in part)
+              this.hold(part as Job, '先前的 connector 已要求人工核對這件工作，請勿自動重送。')
+            this.changed(job)
+            return null
+          }
           if (!result || c.result.body?.format !== 'markdown' || c.result.body.text !== result.text) return null
           result.applied = true
         }
@@ -3119,8 +3136,8 @@ export class CodexRunner {
     child.stderr.on('data', data => { if (diagnostic.length < 8192) diagnostic += data.toString().slice(0, 8192) })
     const abort = () => {
       child.stdin.destroy()
+      if (this.procs.get(j.id) === child && j.state !== 'running') this.procs.delete(j.id)
       if (this.stopped || j.state !== 'starting' || j.attempt !== attempt) return
-      this.procs.delete(j.id)
       this.hold(j, '無法驗證啟動程序，請先查證此次嘗試。')
       this.changed(j)
     }
@@ -3336,7 +3353,7 @@ export class CodexRunner {
     }
     const noLast = !last
     const ok = ev.completed && !ev.failed && !j.timed_out && !j.why && !noLast && (!agy || agy.completed) && (adopted ? ev.completed && !!last : code === 0)
-    // Only a completed turn on the login and model we still use can release other jobs.
+    // A verified work turn can replenish the account switch budget. It never clears a wall.
     const fresh = j.run_auth === loginIdentity(this.cfg) && j.run_model === modelIdentity(this.cfg,j.dir)
     if (ok && fresh && !ev.uncertain && (agy || last === ev.answer) && j.generation === (this.state.generation ?? 0)) {
       delete this.state.repaired_login
