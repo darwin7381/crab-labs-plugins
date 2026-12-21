@@ -1397,7 +1397,18 @@ export class CodexRunner {
     try { r = await this.onsen.req('GET', `/v1/calls?recipient=${encodeURIComponent(this.cfg.agent)}&number=${j.number}&caller=${encodeURIComponent(j.caller ?? '')}`) } catch {}
     const c = r?.status === 200 && Array.isArray(r.json?.items) ? r.json.items[0] : null
     if (c?.id != null && !['completed', 'failed', 'cancelled'].includes(c.state)) {
-      j.call_id = String(c.id); j.state = 'queued'
+      j.call_id = String(c.id)
+      try {
+        if (await this.adoptForward(j.call_id,j.item_id,j.text)) {
+          j.state = 'skipped'
+          this.changed(j)
+          return
+        }
+      } catch {
+        this.later(this.cfg.retryMs, () => void this.lookup(j))
+        return
+      }
+      j.state = 'queued'
       this.log('info', `${j.id}: its Call is ${j.call_id}: queued`)
     } else {
       j.state = 'skipped'; j.why = r ? 'no Call for it (a poke or a notice): not work' : 'Onsen did not answer the lookup'
@@ -1788,7 +1799,7 @@ export class CodexRunner {
       return
     }
     const r = this.items.rec(given.id)
-    if (r && !r.job && !r.end) {                    // not work (a duplicate, a notice, a peer_call that is no Call): settled, no job
+    if (r && !r.job && !r.end && !this.state.forwards?.[given.id]) {                    // not work (a duplicate, a notice, a peer_call that is no Call): settled, no job
       this.items.report(given.id, 'completed')
     }
   }
@@ -2284,6 +2295,8 @@ export class CodexRunner {
   }
 
   private async forwardRow(row: InboxItem): Promise<void> {
+    const { t } = this.sessionThread({payload:row.payload, refs:Object.fromEntries((row.refs ?? []).map(x=>[x.kind,x.value]))})
+    if (this.state.jobs.some(j => j.key === 't:'+t && (j.state === 'held' || j.continuation && OPEN.has(j.state)))) return
     if (!(await this.takeRows([row])).has(row.id)) return
     const given = this.items.takeGiven(row.id) ?? row
     await this.forwardOne(given.id, given.from, given.kind, given.call_id ?? null, given.created_at ?? this.iso(),
@@ -2382,7 +2395,7 @@ export class CodexRunner {
   busy(): Job[] { return this.state.jobs.filter(j => BUSY.has(j.state)) }
   private sessionOwner(j: Job): Job | undefined {
     return this.state.jobs.find(x => x !== j && x.key === j.key &&
-      (x.state === 'held' || (x.state === 'queued' && (x.interrupted || x.continuation))))
+      (x.state === 'held' || (OPEN.has(x.state) && (x.interrupted || x.continuation))))
   }
   private pollProfiles() {
     this.pump()
@@ -2672,6 +2685,16 @@ export class CodexRunner {
         const c = await this.callRecord(x.call_id)
         if (!c || !['queued', 'accepted', 'running'].includes(c.state) ||
           (c.recipient && c.recipient !== this.cfg.agent)) return null
+        // A prior connector may have published a forward after this job
+        // entered our journal. Recheck even on recovery and at the gate.
+        if ('id' in x && !x.wake) {
+          if (Object.values(this.state.forwards ?? {}).some(i => i.call_id === x.call_id)) return null
+          const source = c.events?.find((e:any)=>e.state === 'queued' && e.message_id)
+          const item = x.item_id ?? /^cm([0-9]+)$/.exec(source?.message_id ?? '')?.[1]
+          if (item) {
+            try { if (await this.forwardMarker(item,x.call_id)) return null } catch { return null }
+          }
+        }
         // Only reconciliation of a persisted /send receipt may recognize
         // our own result after a lost PUT acknowledgement.
         if (c.result) {
@@ -2826,7 +2849,13 @@ export class CodexRunner {
    *  session still queued go into this run, in the order they came, each with its time and message number. One Codex run, one answer; each
    *  merged message keeps its own delivery facts (in_session / seen now, turn_end with this run's end) */
   private mergeQueued(j: Job): void {
-    const more = this.state.jobs.filter(x => x !== j && !x.interrupted && !x.continuation && !x.merged?.length && x.state === 'queued' && x.source === 'person' && x.key === j.key)
+    if (j.attachments.length) return
+    const more: Job[] = []
+    for (const x of this.state.jobs) {
+      if (x === j || x.state !== 'queued' || x.source !== 'person' || x.key !== j.key) continue
+      if (x.interrupted || x.continuation || x.merged?.length || x.attachments.length) break
+      more.push(x)
+    }
     if (!more.length) return
     const part = (x: Job) => ({ id: x.id, mid: x.message_id ?? (x.answer_to ? `（呼叫 ${x.answer_to} 的回覆）` : ''), at: x.received_at, text: x.text, ...(x.context?.length ? { context: x.context } : {}) })
     j.parts = [part(j), ...more.map(part)]
@@ -2834,7 +2863,6 @@ export class CodexRunner {
     for (const x of more) {
       x.state = 'skipped'; x.why = `併入 ${j.id}`; x.merged_into = j.id
       x.started_at = this.iso()
-      j.attachments = [...j.attachments, ...x.attachments]
       void this.facts(x, ['in_session', 'seen'])
       this.changed(x)
     }
@@ -2842,7 +2870,7 @@ export class CodexRunner {
   }
   /** a #dev item (Chiron mesh 13257): the runner clones the repo into the item's folder (./repo, `git clone --reference` the local copy, so the
    *  local copy is only read) and checks out its branch (codex/call-<id> unless branch= names one; an existing branch on origin goes on from
-   *  there). A follow-up in the same session reuses the clone. Throws with the reason when it cannot (the item then fails, saying so). */
+   *  there). A new job gets a separate clone. A continuation keeps the current one. Throws with the reason when it cannot (the item then fails, saying so). */
   private prepareDev(j: Job, ask: { repo: string; branch: string | null }): void {
     const local = ask.repo.startsWith('/') ? ask.repo : this.cfg.devRepos[ask.repo]
     if (!local) throw new Error(`#dev repo=${ask.repo}：不認得這個名字（可用 ${Object.keys(this.cfg.devRepos).join('、')}，或本機 git repo 的絕對路徑）`)
@@ -2975,11 +3003,10 @@ export class CodexRunner {
       : [head, ...(j.context?.length ? ['', ...j.context] : [])]
     const text = j.continuation ? '上次因用量上限中斷。先檢查已完成的操作與結果，不要重做，接著完成未做完的部分。若無法確認，請先回報。'
       : [...brief, ...body, ...(j.notes?.length ? ['', ...j.notes.map(n => `（${n}）`)] : [])].join('\n')
-    const effort = j.dev ? this.cfg.devEffort ?? this.cfg.effort : this.cfg.effort     // Chiron #200750: #dev at max, the rest as set
     const spec = effectiveModel(this.cfg,j.dir,!!j.dev)
     if (this.cfg.engine === 'agy') return agyArgv(j.dir!, j.resumed ?? null, spec.model, spec.effort, text, j.continuation ? [] : j.images ?? [], this.cfg.sandbox === 'danger-full-access')
     const model = [...(spec.valid && spec.model ? ['-m', spec.model] : []),
-      ...(spec.valid && spec.provider ? ['-c','model_provider='+JSON.stringify(spec.provider)] : []), ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : []),
+      ...(spec.valid && spec.provider ? ['-c','model_provider='+JSON.stringify(spec.provider)] : []), ...(spec.valid && spec.effort ? ['-c','model_reasoning_effort='+JSON.stringify(spec.effort)] : []),
       ...(j.dev ? ['-c', 'sandbox_workspace_write.network_access=true'] : [])]   // #dev: 127.0.0.1 and the throwaway PG (it opens the internet too)
     return ['exec', '--skip-git-repo-check', '-s', this.cfg.sandbox, '-C', j.dir!, ...model, ...(j.resumed ? ['resume', j.resumed] : []), ...out, ...imgs, '--', text]
   }
@@ -3319,7 +3346,8 @@ export class CodexRunner {
       if (same && !this.walled() && (!ep.model_key || j.run_model === ep.model_key) && ep.cleared_by === 'probe_retry' && !ep.confirmed_at) {
         ep.confirmed_at = this.iso()
         this.wallNotice('clear', `✅ ${this.cfg.agent} 的 ${this.name} 用量上限解除，已恢復處理排隊的工作。`)
-        this.transition()
+        this.changed()
+        this.publishWall()
       }
     }
     if (ok) {
@@ -4042,12 +4070,13 @@ async function main(): Promise<void> {
       }
       if (s.wall_notices?.length || s.item_reports?.length || s.episode?.deferred_clear) issues.add('pending acknowledgements')
       if (Object.keys(s.forwards ?? {}).length) issues.add('forwarding')
+      if (s.login_check) issues.add('pending login check')
       if (s.walled_until || s.episode?.pending) issues.add('active wall')
       if (cfg.codexHome && !privateLogin(cfg)) issues.add('private home')
       if (s.episode) {
         const path = join(cfg.wallDir,'runners','.'+wallKey('runner-'+cfg.agent)+'.json.pushed')
         const mark = JSON.parse(readFileSync(path,'utf8'))
-        if (mark.active !== false || mark.ok !== true || mark.cursor < (s.episode.events?.at(-1)?.updated_at ?? ''))
+        if (mark.active !== false || mark.ok !== true || !mark.cursor || mark.cursor < (s.episode.events?.at(-1)?.updated_at ?? ''))
           issues.add('BTCC release unconfirmed')
       }
     } catch { issues.add('cannot verify journal, locks or BTCC release') }
