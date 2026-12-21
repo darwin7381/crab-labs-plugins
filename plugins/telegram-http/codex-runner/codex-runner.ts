@@ -1065,7 +1065,9 @@ export class CodexRunner {
   save(force = false): boolean {
     if (this.storageFailed || (this.stopped && !force)) return false
     const s = this.state
-    const done = s.jobs.filter(j => !OPEN.has(j.state))
+    // Merged records carry their own claims even while their carrier waits.
+    const pinned = new Set(s.jobs.filter(j => OPEN.has(j.state)).flatMap(j => j.merged ?? []))
+    const done = s.jobs.filter(j => !OPEN.has(j.state) && !pinned.has(j.id))
     if (done.length > KEEP_DONE) {
       const cutoff = this.now() - JOB_VISIBLE_MS
       const drop = new Set(done.slice(0, done.length - KEEP_DONE).filter(j => jobEventAt(j) <= cutoff).map(j => j.id))
@@ -2360,7 +2362,7 @@ export class CodexRunner {
   /** CODEX_RUNNER_WAKE=1: every wake of this session still queued joins this run (a Claude agent reads the notifications that came in during its
    *  turn at once): one run, each ended or overdue job its own section, in the order they came */
   private mergeWakes(j: Job): void {
-    const more = this.state.jobs.filter(x => x !== j && !x.continuation && x.wake && x.key === j.key && x.state === 'queued')
+    const more = this.state.jobs.filter(x => x !== j && !x.continuation && !x.merged?.length && x.wake && x.key === j.key && x.state === 'queued')
     if (!more.length) return
     const body = (t: string) => t.endsWith(WAKE_FOOTER) ? t.slice(0, -WAKE_FOOTER.length).trimEnd() : t
     j.own_text ??= j.text
@@ -2375,7 +2377,7 @@ export class CodexRunner {
   /** CODEX_RUNNER_MERGE_CALLS=1: the Calls of this session still queued join this run, in the order they came, each its own section; each is
    *  answered with this run's last message (report: its result, its reply, its Item) */
   private mergeCalls(j: Job): void {
-    const more = this.state.jobs.filter(x => x !== j && !x.continuation && x.key === j.key && x.state === 'queued' && this.mergeable(x))
+    const more = this.state.jobs.filter(x => x !== j && !x.continuation && !x.merged?.length && x.key === j.key && x.state === 'queued' && this.mergeable(x))
     if (!more.length) return
     const head = (x: Job) => `── ${x.caller ?? '?'}${x.call_id ? `（Call ${x.call_id}` : '（'}，${x.received_at.slice(11, 16)}Z）──`
     j.own_text ??= j.text
@@ -2431,7 +2433,7 @@ export class CodexRunner {
   private async mergeTurn(j: Job): Promise<void> {
     await this.pullLow(j)
     if (this.cfg.priority) this.collapseQueuedAlerts()
-    const more = this.state.jobs.filter(x => x !== j && !x.continuation && x.key === j.key && x.state === 'queued' && this.turnKind(x))
+    const more = this.state.jobs.filter(x => x !== j && !x.continuation && !x.merged?.length && x.key === j.key && x.state === 'queued' && this.turnKind(x))
     if (!more.length) return
     const kinds = ['call', 'wake', 'schedule', 'alert'] as const
     const all = [j, ...more]
@@ -2456,7 +2458,13 @@ export class CodexRunner {
     this.log('info', `${j.id}: ${more.length} queued job(s) of this session join this run: ${more.map(x => `${x.id} (${this.turnKind(x)}${x.call_id ? ` Call ${x.call_id}` : ''})`).join(', ')}`)
   }
   private participants(j: Job): Job[] {
-    return [j, ...(j.merged ?? []).map(id => this.state.jobs.find(x => x.id === id)!).filter(Boolean)]
+    const rows = [j]
+    for (const id of j.merged ?? []) {
+      const x = this.state.jobs.find(row => row.id === id)
+      if (!x || x.merged_into !== j.id || x.merged?.length) return []
+      rows.push(x)
+    }
+    return rows
   }
 
   private async authorized(rows: Array<Pick<Job, 'item_id' | 'call_id' | 'wake'>>, result?: { text: string; applied: boolean }): Promise<boolean> {
@@ -2464,7 +2472,7 @@ export class CodexRunner {
   }
   private async leaseGuard(rows: Array<Pick<Job, 'item_id' | 'call_id' | 'wake'>>, result?: { text: string; applied: boolean }): Promise<(() => boolean) | null> {
     const mode = this.take
-    if (this.stopped || (mode && !mode.canReceive && !this.legacyOn)) return null
+    if (!rows.length || this.stopped || (mode && !mode.canReceive && !this.legacyOn)) return null
     const listed = mode?.canReceive
     if (listed) {
       const check = await deliveryMode(mode.req, mode.path, mode.connector)
@@ -2502,8 +2510,8 @@ export class CodexRunner {
   private async begin(j: Job): Promise<void> {
     j.state = 'starting'
     // A probe spends one attempt on exactly one job, even on a shared session.
-    if (!j.continuation && !j.wall_probe && j.source === 'person') this.mergeQueued(j)
-    if (!j.continuation && !j.wall_probe && this.cfg.mergeCalls && this.turnKind(j)) await this.mergeTurn(j)
+    if (!j.merged?.length && !j.continuation && !j.wall_probe && j.source === 'person') this.mergeQueued(j)
+    if (!j.merged?.length && !j.continuation && !j.wall_probe && this.cfg.mergeCalls && this.turnKind(j)) await this.mergeTurn(j)
     if (!j.continuation && this.state.wall_forwarded?.length && (!this.walled() || j.wall_probe)) {
       const w = this.state.wall_forwarded
       j.own_text ??= j.text
@@ -2511,10 +2519,16 @@ export class CodexRunner {
         ...w.map(f => `- ${f.at.slice(0, 16).replace('T', ' ')}Z ${f.from} 的${f.kind === 'alert' ? '警報' : '呼叫'}${f.call_id ? ` Call ${f.call_id}` : ''}：${f.line}`), '', j.text].join('\n')
       j.wall_list = w.length
     }
-    else if (j.wake && !j.continuation && !j.wall_probe) this.mergeWakes(j)
-    if (this.participants(j).some(x => x.item_id) && !await this.authorized(this.participants(j))) return this.deferLaunch(j)
+    else if (j.wake && !j.merged?.length && !j.continuation && !j.wall_probe) this.mergeWakes(j)
+    const participants = this.participants(j)
+    if (!participants.length) {
+      this.hold(j, '合併工作紀錄不完整，請核對所有參與工作的領取權。')
+      this.changed(j)
+      return
+    }
+    if (participants.some(x => x.item_id) && !await this.authorized(participants)) return this.deferLaunch(j)
     // WO-212: the Item is in the session now (its Call reads running); the messages merged into this run with it
-    for (const x of [j, ...(j.merged ?? []).map(id => this.state.jobs.find(y => y.id === id))]) if (x?.item_id) this.items.report(x.item_id, 'in_session', { session_id: 'main' })
+    for (const x of participants) if (x.item_id) this.items.report(x.item_id, 'in_session', { session_id: 'main' })
     this.openSpan(j)
     this.state.last_activity_at = this.iso()
     this.changed(j)
@@ -2611,7 +2625,7 @@ export class CodexRunner {
    *  session still queued go into this run, in the order they came, each with its time and message number. One Codex run, one answer; each
    *  merged message keeps its own delivery facts (in_session / seen now, turn_end with this run's end) */
   private mergeQueued(j: Job): void {
-    const more = this.state.jobs.filter(x => x !== j && !x.continuation && x.state === 'queued' && x.source === 'person' && x.key === j.key)
+    const more = this.state.jobs.filter(x => x !== j && !x.continuation && !x.merged?.length && x.state === 'queued' && x.source === 'person' && x.key === j.key)
     if (!more.length) return
     const part = (x: Job) => ({ id: x.id, mid: x.message_id ?? (x.answer_to ? `（呼叫 ${x.answer_to} 的回覆）` : ''), at: x.received_at, text: x.text, ...(x.context?.length ? { context: x.context } : {}) })
     j.parts = [part(j), ...more.map(part)]

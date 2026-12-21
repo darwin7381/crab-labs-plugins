@@ -655,10 +655,11 @@ for(const path of ['.runner-owner.lock','.jobs.lock']) test('P0-4 setup refuses 
   const { exclusive } = await import('./codex-runner/locks.ts')
   const { closeSync } = await import('node:fs')
   const f=fixture()
+  const version=loginIdentity(f.cfg)
   const fd=exclusive(join(f.cfg.codexHome,path))!
   try {
     expect(()=>setupCodexHome(f.cfg,{force:true})).toThrow(/busy/)
-    expect(readFileSync(f.login,'utf8')).toBe('private')
+    expect(loginIdentity(f.cfg)).toBe(version)
   } finally { closeSync(fd) }
 })
 
@@ -725,4 +726,23 @@ for (const engine of ['codex','agy']) test('R1 '+engine+' cannot confirm a diffe
   expect(f.effects()).toEqual(['act refuse'])
   expect(f.runs()[1][1]).not.toContain('act refuse')
   expect(f.notice.some(n=>n.to==='peer' && n.body.includes('核對'))).toBe(true)
+})
+
+test('R13 missing claim records for a merged participant stop the entire launch',async()=>{
+  const f=fixture(), r=f.open(), j=f.queue(r,'act merged')
+  j.merged=['missing']
+  r.pump()
+  await until(()=>j.state==='held' || j.state==='done')
+  expect(j.state).toBe('held')
+  expect(f.runs()).toHaveLength(0)
+})
+
+test('R13 history trimming retains the claims of a merged continuation',()=>{
+  const f=fixture(), r=f.open(), j=f.queue(r), child=f.queue(r)
+  const old=iso(Date.now()-86400000)
+  Object.assign(j,{continuation:'thread',merged:[child.id]})
+  Object.assign(child,{state:'skipped',merged_into:j.id,received_at:old,updated_at:old})
+  for(let i=0;i<205;i++) r.state.jobs.push({id:'past'+i,state:'done',received_at:old,updated_at:old})
+  expect(r.save()).toBe(true)
+  expect(r.state.jobs.some((x:any)=>x.id===child.id)).toBe(true)
 })
