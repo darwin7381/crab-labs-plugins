@@ -18,7 +18,7 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { CodexRunner, MAIL_PROTOCOL, alertKey, usageWall, cleanConfig, codexHomeReady, configFromEnv, declinesReply, lastUsed, madeBy, mailPrompt, procsUnder, readEvents, reposUnder, safeName, setupCodexHome, snapshot, socketsUnder, tmuxLabel, tmuxShim, unsavedWork, type Cfg } from './codex-runner.ts'
+import { CodexRunner, MAIL_PROTOCOL, alertKey, usageWall, cleanConfig, codexHomeReady, configFromEnv, declinesReply, lastUsed, jobOutputs, mailPrompt, procsUnder, readEvents, reposUnder, safeName, setupCodexHome, socketsUnder, tmuxLabel, tmuxShim, unsavedWork, type Cfg } from './codex-runner.ts'
 import { pinLine } from '../telegram-bridge/agent.ts'
 import { SinceTracker } from '../onsen-visible.ts'
 import { loginIdentity } from './runner-wall.ts'
@@ -1551,17 +1551,16 @@ describe('the folder', () => {
     delete process.env.FAKE_CODEX_BIG
   })
 
-  test('snapshot / madeBy / safeName', () => {
+  test('job outputs exclude inputs, hidden files, symlinks and CLI answers', () => {
     const d = mkdtempSync(join(tmpdir(), 'codex-runner-snap-'))
     tmps.push(d)
     writeFileSync(join(d, 'old.txt'), 'a')
     mkdirSync(join(d, '.codex-runner')); writeFileSync(join(d, '.codex-runner', 'run-1.jsonl'), '{}')
-    const before = snapshot(d)
-    expect(Object.keys(before)).toEqual(['old.txt'])
+    symlinkSync(join(d,'old.txt'),join(d,'link.txt'))
     writeFileSync(join(d, 'last-1.txt'), 'answer')
     mkdirSync(join(d, 'out')); writeFileSync(join(d, 'out', 'new.png'), 'p')
     writeFileSync(join(d, '.hidden'), 'h')
-    expect(madeBy(d, before)).toEqual(['out/new.png'])
+    expect(jobOutputs(d,['old.txt'])).toEqual(['out/new.png'])
     expect(safeName('../../etc/passwd', 'f')).toBe('passwd')
     expect(safeName('.bashrc', 'f')).toBe('bashrc')
     expect(safeName('last-3.txt', 'f')).toBe('f')

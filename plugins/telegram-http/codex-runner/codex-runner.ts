@@ -524,7 +524,6 @@ export type Job = {
   /** CODEX_RUNNER_WAKE=1: this run is the member woken by its own registration (codex-wake): which one, and done or overdue */
   wake?: { id: string; label: string; what: 'done' | 'overdue' }
   updated_at?: string; first_started_at?: string
-  before?: Record<string, string>
   outcome?: 'completed' | 'failed'; result_text?: string; files?: string[]; skipped_files?: string[]
   uploads?: Record<string, string>; steps?: Record<string, boolean>; why?: string
   /** a #dev item (Chiron mesh 13257): the repo it asked for, the clone the runner made in its folder, the branch, the base it started from,
@@ -707,35 +706,24 @@ const size = (n: number): string => n >= 1_048_576 ? `${Math.round(n / 1_048_576
 
 // ------------------------------------------------------------------ the folder: what a run made
 const SCAN_MAX = 5000
-/** every regular file under dir (relative path → size:mtime), hidden names and symlinks skipped, at most SCAN_MAX */
-export function snapshot(dir: string, skip?: string): Record<string, string> {
-  const out: Record<string, string> = {}
-  let n = 0
-  const walk = (d: string, depth: number): void => {
-    if (depth > 6 || n >= SCAN_MAX) return
-    let names: string[] = []
-    try { names = readdirSync(d) } catch { return }
-    for (const name of names.sort()) {
-      if (name.startsWith('.') || n >= SCAN_MAX) continue
-      if (skip && depth === 0 && name === skip) continue                // a #dev item's clone: its branch is the answer, not its files
-      const p = join(d, name)
-      let st
-      try { st = lstatSync(p) } catch { continue }
-      if (st.isSymbolicLink()) continue
-      if (st.isDirectory()) walk(p, depth + 1)
-      else if (st.isFile()) { out[relative(dir, p)] = `${st.size}:${Math.round(st.mtimeMs)}`; n++ }
+// The job owns this directory. No comparison against a session-wide
+// snapshot can attribute a file created by another attempt.
+export function jobOutputs(dirRoot: string, inputs: string[], dev = false): string[] {
+  const names: Array<[string,number]> = []
+  const collect = (dir:string, depth:number) => {
+    if (depth > 6 || !lstatSync(dir).isDirectory()) return
+    for (const name of readdirSync(dir)) {
+      if (names.length >= SCAN_MAX) return
+      if (name.startsWith('.') || (!depth && (inputs.includes(name) || /^last-\d+\.txt$/.test(name)
+        || name === 'GEMINI.md' || (dev && name === 'repo')))) continue
+      const path = join(dir,name), st = lstatSync(path,{throwIfNoEntry:false})
+      if (st?.isDirectory()) collect(path,depth+1)
+      else if (st?.isFile() && st.nlink === 1) names.push([relative(dirRoot,path),st.mtimeMs])
     }
   }
-  walk(dir, 0)
-  return out
+  collect(dirRoot,0)
+  return names.sort((a,b) => a[1]-b[1] || a[0].localeCompare(b[0])).map(x=>x[0])
 }
-/** the files this run made or changed (not last-<n>.txt), oldest first */
-export function madeBy(dir: string, before: Record<string, string>, skip?: string): string[] {
-  const now = snapshot(dir, skip)
-  const changed = Object.keys(now).filter(k => before[k] !== now[k] && !/^last-\d+\.txt$/.test(k))
-  return changed.sort((a, b) => Number(now[a]!.split(':')[1]) - Number(now[b]!.split(':')[1]) || a.localeCompare(b))
-}
-/** the --json events: the session id (thread.started), whether the turn completed, the last error message */
 /** WO-235: the text of the last agent_message (any phase) in a run's events, '' when none */
 export function lastAgentText(file: string): string {
   let text = '', last = ''
@@ -2007,7 +1995,7 @@ export class CodexRunner {
     ep.model_key = spec.id
     ep.config_key = spec.revision
     if (result === 'ok' && !blind) {
-      this.clearWall('probe_retry')
+      this.clearWall()
       this.pump()
       return
     }
@@ -2175,16 +2163,15 @@ export class CodexRunner {
     ep.told = true
     this.wallNotice('enter', `⚠️ ${this.cfg.agent} 的 ${this.name} 用量到上限了。${note}工作已保留，預計台北時間 ${taipei(s.walled_until!)} 重試。新訊息和 Call 也會觸發重試。`)
   }
-  private clearWall(by: 'ok_turn' | 'probe_retry'): void {
+  private clearWall(): void {
     const s = this.state, ep = s.episode!
-    this.log('info', `usage limit lifted (${by})`)
+    this.log('info', 'usage limit lifted after independent OK')
     s.observed_login = loginIdentity(this.cfg)
-    ep.cleared_by = by
+    ep.cleared_by = 'probe_retry'
     ep.cleared_at = this.iso()
-    ep.confirmed_at = by === 'ok_turn' ? ep.cleared_at : undefined
+    ep.confirmed_at = undefined
     ep.blind_at = undefined
     ep.restart_job = undefined
-    if (by === 'ok_turn') this.wallNotice('clear', `✅ ${this.cfg.agent} 的 ${this.name} 用量上限解除，已恢復處理排隊的工作。`)
     clearTimeout(this.wallTimer)
     s.walled_until = s.walled_since = s.walled_note = s.wall_last_at = s.wall_auth = null
     for (const x of s.jobs) { x.wall_probe = undefined; x.wall_fresh = undefined }
@@ -3939,20 +3926,7 @@ export class CodexRunner {
   private ownedFiles(j: Job): string[] {
     if (!j.workspace || !j.dir || j.output_owner !== this.ownerOf(j) ||
         j.dir !== join(this.state.sessions[j.key]!.dir,j.id + '-' + j.workspace)) return []
-    const names: Array<[string,number]> = []
-    const collect = (dir:string, depth:number) => {
-      if (depth > 6 || !lstatSync(dir).isDirectory()) return
-      for (const name of readdirSync(dir)) {
-        if (names.length >= SCAN_MAX) return
-        if (name.startsWith('.') || (!depth && (j.input_files?.includes(name) || /^last-\d+\.txt$/.test(name)
-          || name === 'GEMINI.md' || (j.dev && name === 'repo')))) continue
-        const path = join(dir,name), st = lstatSync(path,{throwIfNoEntry:false})
-        if (st?.isDirectory()) collect(path,depth+1)
-        else if (st?.isFile() && st.nlink === 1) names.push([relative(j.dir!,path),st.mtimeMs])
-      }
-    }
-    collect(j.dir,0)
-    return names.sort((a,b) => a[1]-b[1] || a[0].localeCompare(b[0])).map(x=>x[0])
+    return jobOutputs(j.dir, j.input_files ?? [], !!j.dev)
   }
 
   /** Older versions unconditionally requeued refused attempts. Inspect
