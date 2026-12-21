@@ -1,10 +1,12 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { appendFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { LaneArchive, recentArchivedLanes, type SavedThread } from './lanes-archive.ts'
 import type { Lane } from './lanes.ts'
 
+const fixtures = fixtureProcesses(afterEach)
 test('archive offsets survive a torn tail, a second archival and deletion of the disposable index', () => {
   const dir = mkdtempSync(join(tmpdir(), 'lane-archive-'))
   let archive = new LaneArchive(dir)
@@ -38,7 +40,7 @@ test('archive offsets survive a torn tail, a second archival and deletion of the
 test('a returning thread restores its archived worker; listing and recurring history lookups have bounded fs reads', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lane-archive-route-'))
   try {
-    const p = Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, 'test-fixtures/history-reads.ts'), dir],
+    const p = fixtures.spawn([join(import.meta.dir, 'test-fixtures/history-reads.ts'), dir],
       { env: { ...process.env, HOME: dir }, stdout: 'pipe', stderr: 'pipe' })
     const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited])
     expect(stderr).toBe('')

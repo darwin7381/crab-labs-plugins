@@ -1,11 +1,13 @@
 // Universe 002l (S0 item 2): the router never starts a lane run on a session id that is live in another process (the CLI has no lock; two resumes of one id
 // fork its history silently). design/stability 「重啟時接錯 session」; docs/en/sessions 「同一個 session id 同時在兩個行程接回，紀錄會交錯，沒有鎖」. No model.
-import { test, expect, afterAll } from 'bun:test'
+import { test, expect, afterAll, afterEach } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, existsSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 process.env.LANES_FLOOD_CONTROL = '0'
 process.env.LANES_SESSION_BUSY_RETRY_MS = '200'
+const fixtures = fixtureProcesses(afterEach)
 const L = await import('./lanes.ts?pl-s0lock-test') as typeof import('./lanes.ts')
 const ROUTER = process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json'
 const dir = mkdtempSync(join(tmpdir(), 'lanes-pls0-'))
@@ -35,10 +37,9 @@ test('S0: while a lane process runs, its session id is locked; the lock goes wit
 
 test('S0: another process resuming the lane\'s session id (not started by this daemon) holds back the lane\'s next run until it is gone; nothing is lost', async () => {
   const lane = Object.values(st.lanes)[0]
-  // Keep --resume in sh's argv until we explicitly release it. A timed sleep
+  // Keep --resume in argv until we explicitly release it. A timed sleep
   // could end during ps, routing or the retry window on a busy machine.
-  const fake = Bun.spawn(['/bin/sh', '-c', 'read -r release; :', 'claude', '--resume', lane.session_id],
-    { stdin: 'pipe', stdout: 'ignore', stderr: 'ignore' })
+  const fake = fixtures.spawn(['-e', 'await Bun.stdin.text()', '--', '--resume', lane.session_id], { env: {}, stdin: 'pipe' })
   const spawns = () => rows().filter(r => r.kind === 'spawn' && r.lane === lane.id)
   const n = spawns().length
   try {
@@ -50,7 +51,7 @@ test('S0: another process resuming the lane\'s session id (not started by this d
     expect(spawns()).toHaveLength(n)
     expect(rows().some(r => r.kind === 'session_busy' && r.session_id === lane.session_id && r.holder === fake.pid)).toBe(true)
   } finally {
-    fake.stdin.end()
+    fake.stdin!.end()
     await fake.exited
   }
   expect(await until(() => rows().some(r => r.kind === 'exit' && r.event === 'm-2'))).toBe(true)

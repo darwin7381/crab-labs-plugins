@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { Database } from 'bun:sqlite'
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -8,6 +9,7 @@ import { LaneHistory } from './lanes-history.ts'
 import { openLaneIndex, setAsideIndex } from './lanes-index.ts'
 import type { Lane } from './lanes.ts'
 
+const fixtures = fixtureProcesses(afterEach)
 const dirs: string[] = []
 // A backup can also have files named <backup>-wal, <backup>-shm and <backup>-journal.
 const savedIndexes = (dir: string) => readdirSync(dir).filter(f => /\.bad-[\da-f-]+$/.test(f))
@@ -39,7 +41,7 @@ test('startup catches up with an active reader in another process and leaves an 
   legacy.exec('PRAGMA journal_mode=DELETE')
   legacy.close()
   appendFileSync(archive.path, JSON.stringify({ ...rows[0], runs: 3 }) + '\n')
-  const reader = Bun.spawn([process.execPath, '--no-env-file', '-e', `
+  const reader = fixtures.spawn(['-e', `
     import { Database } from 'bun:sqlite'
     const db = new Database(process.argv[1], {readonly:true})
     const it = db.query('SELECT id FROM lane WHERE last>=?').iterate('2026-01-01')
@@ -48,8 +50,8 @@ test('startup catches up with an active reader in another process and leaves an 
     Bun.sleepSync(600)
     it.return()
     db.close()
-  `, index], { stdout: 'pipe', stderr: 'pipe' })
-  const ready = await reader.stdout.getReader().read()
+  `, index], { env: {}, stdout: 'pipe', stderr: 'pipe' })
+  const ready = await reader.stdout!.getReader().read()
   expect(new TextDecoder().decode(ready.value)).toContain('holding')
   try {
     const writer = new LaneArchive(dir)
@@ -156,20 +158,20 @@ test('a sidecar still held open by another process prevents recovery even when e
   const dir = indexDir()
   const path = join(dir, 'index.sqlite')
   writeFileSync(path, 'damaged')
-  const holder = Bun.spawn([process.execPath, '--no-env-file', '-e', `
+  const holder = fixtures.spawn(['-e', `
     import { openSync, closeSync } from 'node:fs'
     const fd = openSync(process.argv[1], 'w')
     console.log('ready')
     await Bun.stdin.text()
     closeSync(fd)
-  `, path + '-wal'], { stdin: 'pipe', stdout: 'pipe' })
+  `, path + '-wal'], { env: {}, stdin: 'pipe', stdout: 'pipe' })
   try {
-    expect(new TextDecoder().decode((await holder.stdout.getReader().read()).value)).toContain('ready')
+    expect(new TextDecoder().decode((await holder.stdout!.getReader().read()).value)).toContain('ready')
     const error = Object.assign(Error('busy index'), { code: 'SQLITE_NOTADB' })
     expect(() => setAsideIndex(path, error, statSync(path))).toThrow('busy index')
     expect(readFileSync(path, 'utf8')).toBe('damaged')
     expect(statSync(path + '-wal').size).toBe(0)
-  } finally { holder.stdin.end(); await holder.exited }
+  } finally { holder.stdin!.end(); await holder.exited }
 })
 
 test('a newer nonempty journal prevents moving any part of a damaged index', () => {
@@ -206,19 +208,19 @@ test('two processes recovering the same broken inode do not depend on a readable
   writeFileSync(index, 'damaged')
   writeFileSync(join(dir, '.lanes-index-recovery.sqlite'), 'also damaged')
   // Both processes have already observed the bad inode. Only one may move it.
-  const workers = [1, 2].map(() => Bun.spawn([process.execPath, '--no-env-file', '-e', `
+  const workers = [1, 2].map(() => fixtures.spawn(['-e', `
     import { setAsideIndex } from './lanes-index.ts'
     import { statSync } from 'node:fs'
     const path = process.argv[1], original = statSync(path)
     console.log('ready')
     await Bun.stdin.text()
     setAsideIndex(path, { code: 'SQLITE_NOTADB' }, original)
-  `, index], { cwd: import.meta.dir, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' }))
+  `, index], { cwd: import.meta.dir, env: {}, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' }))
   try {
     for (const worker of workers)
-      expect(new TextDecoder().decode((await worker.stdout.getReader().read()).value)).toContain('ready')
+      expect(new TextDecoder().decode((await worker.stdout!.getReader().read()).value)).toContain('ready')
   } finally {
-    for (const worker of workers) worker.stdin.end()
+    for (const worker of workers) worker.stdin!.end()
     await Promise.all(workers.map(w => w.exited))
   }
   for (const worker of workers) expect(worker.exitCode, await new Response(worker.stderr).text()).toBe(0)

@@ -38,14 +38,15 @@ export function fixtureProcesses(teardown: (cleanup: () => Promise<void>) => voi
   }
   teardown(async () => { await Promise.all([...live].map(p => stop(p))) })
 
-  function spawn(args: string[], { cwd, env, stderr = 'ignore' }: {
-    cwd?: string; env: NodeJS.ProcessEnv; stderr?: 'ignore' | 'pipe'
+  function spawn(args: string[], { cwd, env, executable = process.execPath, stdin = 'ignore', stdout = 'ignore', stderr = 'ignore' }: {
+    cwd?: string; env: NodeJS.ProcessEnv; executable?: string
+    stdin?: 'ignore' | 'pipe'; stdout?: 'ignore' | 'pipe'; stderr?: 'ignore' | 'pipe'
   }) {
     // For a nested test runner --preload belongs to the test subcommand.
     const flags = ['--no-env-file', '--no-install', '--preload', guard]
     const cmd = args[0] === 'test' ? ['test', ...flags, ...args.slice(1)] : [...flags, ...args]
-    const p = Bun.spawn([process.execPath, ...cmd], {
-      cwd, detached: true, stdout: 'ignore', stderr,
+    const p = Bun.spawn([executable, ...cmd], {
+      cwd, detached: true, stdin, stdout, stderr,
       env: { ...env, FIXTURE_OWNER_PID: String(process.pid), FIXTURE_GROUP_LEADER: '1' },
     })
     live.add(p)
@@ -55,8 +56,8 @@ export function fixtureProcesses(teardown: (cleanup: () => Promise<void>) => voi
   }
   // A real PID for registry and liveness tests. Plain sleep would survive
   // SIGKILL of the runner for up to ten minutes.
-  function idle(seconds = 600) {
-    return spawn(['-e', `setTimeout(() => {}, ${seconds * 1000})`], { env: {} })
+  function idle(seconds = 600, env: NodeJS.ProcessEnv = {}, executable = process.execPath) {
+    return spawn(['-e', `setTimeout(() => {}, ${seconds * 1000})`], { env, executable })
   }
   return { spawn, stop, idle }
 }

@@ -1,17 +1,19 @@
 // fleet-launch.ts (phase 1): the launch today's four launchers build, from one manifest. The fixtures have the shapes of the real manifests
 // (2026-12-03): a Mac mini supervisor agent, Sonn's channel bot, a txmonster agent with its copied (stale) manifest, the MBP, chiron on a plugin
 // copy, and a manifest with model_override. Every machine here is a temp home; nothing reads or writes the real ~/.claude or /tmp keeper files.
-import { test, expect, describe, afterAll } from 'bun:test'
+import { test, expect, describe, afterAll, afterEach } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { spawn, spawnSync } from 'child_process'
+import { spawnSync } from 'child_process'
 import {
   MARKETPLACE_PLUGIN, PIN_NEXT_START, SELF, argvGroups, buildLaunch, chooseSession, compareAll, compareArgv, compareEnv, discoverManifests, ensurePinFile, findClaude, formatCompare, liveManagedEnv, pinFile, prepareWorkspacePin,
   parseClaudeCommand, parseLstart, processStartEpoch, readMachineDefaults, shellLine, shellWords, staleCheck, startAgent, tmuxBinary, trustAction, trustWatch,
   type LaunchPlan,
 } from './fleet-launch.ts'
 
+const fixtures = fixtureProcesses(afterEach)
 const REPO_LANES = join(import.meta.dir, 'lanes-launch.ts')
 const saved = { LANES_DIR: process.env.LANES_DIR, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, CLAUDE_LAUNCH_DEFAULTS: process.env.CLAUDE_LAUNCH_DEFAULTS }
 delete process.env.LANES_DIR; delete process.env.CLAUDE_CONFIG_DIR; delete process.env.CLAUDE_LAUNCH_DEFAULTS
@@ -551,9 +553,9 @@ describe('compare', () => {
     const { home } = machine()
     const { ws } = agent(home, 'claude-e2e', ws => ({ name: 'claude-e2e', tmux_session: 'claude-e2e', workspace_dir: ws, channels: { telegram: { http_port: 17999 } }, model: 'claude-opus-5-5', launch: { lanes: false } }))
     const bin = join(tmp('fl-claude-'), 'claude'); symlinkSync(process.execPath, bin)   // argv[0] "…/claude", and readable env (not an Apple binary)
-    const child = spawn(bin, ['-e', 'setTimeout(() => {}, 30000)'], { env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, TELEGRAM_HTTP_PORT: '17999', AGENT_INBOX_HTTP_PORT: '1' }, stdio: 'ignore' })
-    const orphan = spawn(bin, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' })
-    const shell = spawn('sleep', ['30'], { stdio: 'ignore' })
+    const child = fixtures.idle(30, { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, TELEGRAM_HTTP_PORT: '17999', AGENT_INBOX_HTTP_PORT: '1' }, bin)
+    const orphan = fixtures.idle(30, {}, bin)
+    const shell = fixtures.idle(30)
     const tm = fakeTmux()
     process.env.FAKE_TMUX_PANES = `claude-e2e|fl|${child.pid}|fl|claude|fl|${ws}\nstray|fl|${orphan.pid}|fl|claude|fl|/\nshell|fl|${shell.pid}|fl|zsh|fl|/\n`
     try {
@@ -570,7 +572,7 @@ describe('compare', () => {
       expect(rows.find(x => x.name === 'stray')).toMatchObject({ status: 'no manifest', pid: orphan.pid })
       expect(rows.find(x => x.name === 'shell')).toBeUndefined()
       expect((await compareAll({ home, tmux: tm.bin, only: true, manifests: [] }))).toEqual([])
-    } finally { child.kill(); orphan.kill(); shell.kill(); delete process.env.FAKE_TMUX_PANES }
+    } finally { delete process.env.FAKE_TMUX_PANES }
   })
 
   test('tmux missing is an error, not "no agents"; tmuxBinary looks past a PATH without it', async () => {
@@ -583,14 +585,14 @@ describe('compare', () => {
 
   test('liveManagedEnv: reads the managed keys of a live process and nothing else', async () => {
     // bun, not /bin/sleep: macOS `ps -E` shows no env for Apple's own binaries
-    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { env: { ...process.env, TELEGRAM_HTTP_PORT: '12345', OTEL_LOGS_EXPORTER: 'otlp', FLEET_TEST_SECRET_TOKEN: 'never-read' }, stdio: 'ignore' })
+    const child = fixtures.idle(30, { TELEGRAM_HTTP_PORT: '12345', OTEL_LOGS_EXPORTER: 'otlp', FLEET_TEST_SECRET_TOKEN: 'never-read' })
     try {
       await new Promise(r => setTimeout(r, 300))
       const e = liveManagedEnv(child.pid!)
       expect(e).toBeDefined()
       expect(e).toMatchObject({ TELEGRAM_HTTP_PORT: '12345', OTEL_LOGS_EXPORTER: 'otlp' })
       expect(Object.keys(e!).every(k => !k.includes('SECRET'))).toBe(true)
-    } finally { child.kill() }
+    } finally { await fixtures.stop(child) }
   })
 })
 
@@ -617,7 +619,7 @@ describe('stale', () => {
 
   test('a real process: its start time, and the CLI exit codes (comma list of scripts)', async () => {
     const before = Math.floor(Date.now() / 1000)
-    const child = spawn('sleep', ['30'], { stdio: 'ignore' })
+    const child = fixtures.idle(30)
     try {
       await new Promise(r => setTimeout(r, 150))
       const st = processStartEpoch(child.pid!)
@@ -631,7 +633,7 @@ describe('stale', () => {
       const stale = cli(`${old},${fresh}`)
       expect(stale.status).toBe(1)
       expect(stale.stdout).toMatch(/^stale: pid \d+ started .*new\.sh changed .*\n$/)
-    } finally { child.kill() }
+    } finally { await fixtures.stop(child) }
     await new Promise(r => setTimeout(r, 100))
     expect(spawnSync(process.execPath, [SELF, 'stale', '--keeper-pid', String(child.pid), '--script', SELF], { encoding: 'utf8' }).status).toBe(2)
   })
