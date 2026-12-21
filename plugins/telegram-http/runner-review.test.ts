@@ -9,19 +9,16 @@ import { readAgyEvents } from './codex-runner/agy.ts'
 import { readWallState } from './usage-wall.ts'
 import { runners, lines, str, nd, iso, far, until, cli, fixture, mockLogin } from './runner-review-fixture.ts'
 
-for (const engine of ['codex','agy']) test('R1 '+engine+' resumes after a successful tool without repeating the instruction',async()=>{
-  const f=fixture(engine), r=f.open(), j=f.queue(r,'act refuse')
-  r.pump()
-  await until(()=>r.walled() && j.state==='queued')
-  expect(f.effects()).toHaveLength(1)
+for (const engine of ['codex','agy']) test('R1 '+engine+' never repeats a successful tool after restart',async()=>{
+  const f=fixture(engine),r=f.open(),j=f.queue(r,'act refuse')
+  r.pump();await until(()=>r.walled() && j.state==='held')
+  await r.stop({offline:false})
   f.switchLogin()
-  r.pump()
-  await until(()=>j.state==='done')
-  expect(f.runs()).toEqual([[false,'act refuse'],[true,expect.stringContaining('不要重做')]])
-  expect(f.runs()[1][1]).not.toContain('act refuse')
+  const n=f.open();n.recover();n.pump()
+  await until(()=>!n.walled())
   expect(f.effects()).toEqual(['act refuse'])
-  expect(lines(join(f.home,'resumed'))).toEqual(['thread'])
-  expect(f.calls.filter(x=>x[2]?.outcome==='in_session')).toHaveLength(1)
+  expect(f.runs()).toHaveLength(1)
+  expect(n.state.jobs[0].state).toBe('held')
 })
 
 test('R2 a forward accepted before a lost acknowledgement cannot run locally',async()=>{
@@ -83,16 +80,16 @@ test('R4 structured refusals survive generic errors, contradictory success stays
   expect(usageWall(failureText({type:'turn.failed',error:{code:429,message:'rejected'}}),1)).toBeTruthy()
 })
 
-test('R5 zero-exit Codex error with no turn.completed holds the Call and leaves the wall',async()=>{
+test('R5 zero-exit Codex error with no turn.completed holds the Call after a confirmed release',async()=>{
   const f=fixture(), r=f.open()
   f.wall(r)
   const j=f.queue(r,'truncate')
-  j.wall_probe='probe_retry'
+  await r.checkGroup()
   r.pump()
   await until(()=>j.state==='held' && !r.busy().length)
   expect(j.state).toBe('held')
   expect(r.state.items[j.item_id].end).toBeUndefined()
-  expect(r.walled()).toBe(true)
+  expect(r.walled()).toBe(false)
 })
 
 test('R6 adopting a pre-upgrade failure cannot charge the new login for an unknown old run',async()=>{
@@ -118,14 +115,10 @@ test('R6 adopting a pre-upgrade failure cannot charge the new login for an unkno
 })
 
 test('R7 bare v1 waiting state has one enter and one clear',async()=>{
-  const f=fixture(), old=f.open(), j=f.queue(old,'refuse')
+  const f=fixture(), old=f.open(), j=f.queue(old,'first')
   writeFileSync(f.journal,str({v:1,seq:1,jobs:[j],items:old.state.items,walled_until:far}))
   const r=f.open()
   r.recover()
-  r.pump()
-  await until(()=>r.state.episode.walls===2)
-  expect(f.notice.length).toBe(1)
-  f.switchLogin()
   r.pump()
   await until(()=>r.stats.completed===1)
   expect(f.notice.map(x=>x.idem_key.split(':').at(-1))).toEqual(['enter','clear'])
@@ -190,29 +183,19 @@ test('R10 daemon with an explicit different Claude tmux cannot fall back to a ru
   expect(readWallState(who,{dir,now})).toBeNull()
 })
 
-test('R11 a blind runner does not retry the same held job on timer alone',async()=>{
+test('R11 legacy blind hint cannot grant a previously interrupted job',async()=>{
   const f=fixture(), r=f.open(), j=f.queue(r,'act refuse repeat')
-  let now=Date.now()
-  f.cfg.now=()=>now
   f.wall(r)
-  Object.assign(r.state.episode,{blind_at:iso(now),restarted_at:iso(now-60000)})
-  for (let i=1;i<=3;i++) {
-    now+=61000
-    r.pump()
-    await Bun.sleep(75)
-  }
-  expect(j.state).toBe('queued')
-  expect(r.walled()).toBe(true)
-  expect(r.state.episode.blind_at).toBeTruthy()
-  expect(f.runs().length).toBe(0)
-  expect(lines(join(f.home,'probes'))).toHaveLength(3)
+  Object.assign(r.state.episode,{blind_at:iso(),restart_job:j.id})
+  r.recover()
+  await r.checkGroup()
+  expect([r.walled(),j.state,f.runs().length]).toEqual([false,'held',0])
+  expect(lines(join(f.home,'probes'))).toHaveLength(1)
 })
 
 test('R12 crash window after spawn: only starting on disk, recovery cannot rerun the Call',async()=>{
   const f=fixture(), first=f.open()
-  f.wall(first)
   const j=f.queue(first,'act slow')
-  j.wall_probe='probe_retry'
   // Freeze disk at the sync log line between spawn() and changed(). No manual editing of state fields.
   let frozen=''
   f.cfg.log=(_level:string, msg:string)=>{
@@ -256,24 +239,16 @@ test('R13 a recovered queued job cannot run after loss of its claim and rejectio
   expect(f.effects()).toEqual([])
 })
 
-test('R14 earlier refusal with delayed exit on unchanged login cannot create another episode after newer success',async()=>{
-  const f=fixture(),r=f.open()
-  const slow=f.queue(r,'early refuse','slow')
+test('R14 a delayed CLI exit is accounted for even after an independent success',async()=>{
+  const f=fixture(),r=f.open(),slow=f.queue(r,'early refuse','slow')
   r.pump()
   await until(()=>existsSync(join(f.home,'refusals')))
   f.queue(r,'refuse','fast')
-  r.pump()
-  await until(()=>r.walled() && slow.state==='running')
-  const first=r.state.episode.id
-  const fresh=f.queue(r,'success','new')
-  fresh.wall_probe='probe_retry'
-  r.pump()
-  await until(()=>!r.walled() && slow.state==='running' && !!r.state.episode.confirmed_at)
-  expect(r.state.episode.confirmed_at).toBeTruthy()
-  await until(()=>slow.state!=='running' && !r.busy().length)
-  expect(r.walled()).toBe(false)
-  expect(r.state.episode.id).toBe(first)
-  expect(f.notice.map(x=>x.idem_key.split(':').at(-1))).toEqual(['enter','clear'])
+  r.pump();await until(()=>r.walled() && slow.state==='running')
+  await r.checkGroup()
+  await until(()=>slow.state==='held')
+  expect(r.walled()).toBe(true)
+  expect(f.runs()).toHaveLength(2)
 })
 
 test('R15 failure saving the journal blocks dispatch until the transition is durable',async()=>{
@@ -299,23 +274,23 @@ test('R15 failure saving the journal blocks dispatch until the transition is dur
   expect(f.notice.every(x=>x.idem_key.endsWith(':enter'))).toBe(true)
 })
 
-test('R16 a provisional clear then a real refusal yields only one final clear in one episode',async()=>{
+test('R16 a new refusal after a release starts another episode',async()=>{
   const f=fixture(),r=f.open()
   f.cfg.wallForward='peer'
   f.queue(r,'refuse')
   r.pump()
-  await until(()=>r.state.jobs[0].state==='skipped' && f.notice.length===1)
+  await until(()=>r.state.jobs[0].state==='held' && f.notice.length===1)
   const id=r.state.episode.id
   await r.checkGroup()
-  expect(r.state.episode.cleared_by).toBe('probe_retry')
+  expect(r.walled()).toBe(false)
   await r.stop({offline:false})
   const n=f.open()
   const next=f.queue(n,'refuse','new')
   n.pump()
-  await until(()=>next.state==='done')
-  expect(n.state.episode.id).toBe(id)
-  expect(f.notice.map(x=>x.idem_key.split(':').at(-1))).toEqual(['enter','clear'])
-  expect(new Set(f.notice.map(x=>x.idem_key)).size).toBe(2)
+  await until(()=>next.state==='held' && f.notice.length===3)
+  expect(n.state.episode.id).not.toBe(id)
+  expect(f.notice.map(x=>x.idem_key.split(':').at(-1))).toEqual(['enter','clear','enter'])
+  expect(new Set(f.notice.map(x=>x.idem_key)).size).toBe(3)
 })
 
 test('R17 recovery sends no signals after the stored PID fails the CLI identity check (signals stubbed)',async()=>{
@@ -359,16 +334,16 @@ test('R18 two startup checks of the same runner.pid cannot both acquire it',asyn
   expect(results.sort()).toEqual([[0,'false'],[0,'true']])
 })
 
-test('R19 ambiguous zero-exit Codex stream with a late 429 and no final answer cannot clear the wall',async()=>{
+test('R19 ambiguous zero-exit Codex stream with a late 429 and no final answer after a confirmed release',async()=>{
   const f=fixture(),r=f.open()
   f.wall(r)
   const j=f.queue(r,'conflict')
-  j.wall_probe='probe_retry'
+  await r.checkGroup()
   r.pump()
   await until(()=>j.state==='held' && !r.busy().length)
   const raw=readFileSync(join(j.dir,'.codex-runner','run-1.jsonl'),'utf8')
   expect(probeResult('codex',raw,true)).toBe('unknown')
-  expect(r.walled()).toBe(true)
+  expect(r.walled()).toBe(false)
   expect(j.state).toBe('held')
 })
 
@@ -376,7 +351,7 @@ test('R20 structured 429 never forwards raw diagnostics',async()=>{
   const f=fixture(),r=f.open(),j=f.queue(r,'unhandled')
   r.pump()
   await until(()=>!r.busy().length)
-  expect(j.state).toBe('queued')
+  expect(j.state).toBe('held')
   expect(r.walled()).toBe(true)
   expect(f.calls.some(([m,p,b])=>m==='PUT' && p.includes('/calls/') && b?.result?.body?.text?.includes('INTERNAL_FIXTURE_DIAGNOSTIC'))).toBe(false)
 })
@@ -436,9 +411,9 @@ test('R1 migration inspects queued v1 attempts before sending anything', async (
   const next=f.open()
   next.recover()
   next.pump()
-  await until(()=>next.stats.completed===1)
+  await until(()=>!next.walled() && next.state.jobs[0].state==='held')
   expect(f.effects()).toHaveLength(0)
-  expect(f.runs()).toEqual([[true,expect.stringContaining('不要重做')]])
+  expect(f.runs()).toEqual([])
 })
 
 test('R1 agy with possible tool use and no conversation requires a human check', async () => {
@@ -534,11 +509,10 @@ test('R16 migrating a first-round provisional release does not repeat its clear'
   Object.assign(ep,{cleared_by:'probe_retry',cleared_at:iso(Date.now()-3600000)})
   Object.assign(r.state,{walled_until:null,wall_auth:null})
   writeFileSync(f.journal,str(r.state))
-  const n=f.open(), j=f.queue(n,'refuse')
+  const n=f.open(), j=f.queue(n,'work')
   n.pump()
   await until(()=>j.state==='done')
   expect(n.state.episode.id).toBe(ep.id)
-  expect(n.state.episode.confirmed_at).toBeTruthy()
   expect(f.notice).toHaveLength(0)
 })
 
@@ -555,7 +529,7 @@ test('R4 an invalid provider reset is a probe deadline only, never a trustworthy
   expect(r.state.episode.reset).toBeUndefined()
 })
 
-test('R16 migrating an unacknowledged provisional clear preserves its key until confirmation',async()=>{
+test('R16 migrating an unacknowledged provisional clear preserves its key at delivery',async()=>{
   const f=fixture(), r=f.open()
   f.wall(r)
   const ep=r.state.episode
@@ -567,28 +541,11 @@ test('R16 migrating an unacknowledged provisional clear preserves its key until 
   writeFileSync(f.journal,str(r.state))
   const n=f.open()
   await n.flushWallNotices()
-  expect(f.notice).toHaveLength(0)
+  expect(f.notice).toHaveLength(1)
   const j=f.queue(n,'work')
   n.pump()
   await until(()=>j.state==='done')
   expect(f.notice).toEqual([notice])
-})
-
-for (const engine of ['codex','agy']) test('R1 '+engine+' cannot confirm a different or unavailable resume session', async()=>{
-  const f=fixture(engine), r=f.open(), j=f.queue(r,'act refuse')
-  f.cfg.wallForward='peer'
-  r.pump()
-  await until(()=>r.walled() && j.state==='queued')
-  expect(j.continuation).toBe('thread')
-  if (engine==='agy') writeFileSync(f.cfg.agyBin,cli.replace("if agy: emit(event='init'","if again: sys.exit(2)\nif agy: emit(event='init'"))
-  else writeFileSync(f.cfg.codexBin,cli.replace("thread_id='thread'","thread_id='different'"))
-  f.switchLogin()
-  r.pump()
-  await until(()=>['held','failed','done'].includes(j.state))
-  expect(j.state).toBe('held')
-  expect(f.effects()).toEqual(['act refuse'])
-  expect(f.runs()).toHaveLength(1)
-  expect(f.notice.some(n=>n.to==='review-owner' && n.body.includes('核對'))).toBe(true)
 })
 
 test('R13 missing claim records for a merged participant stop the entire launch',async()=>{

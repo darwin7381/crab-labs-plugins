@@ -32,26 +32,6 @@ const used={type:'item.completed',item:{type:'command_execution',status:'complet
 const agyStart={event:'init',conversation_id:'thread'}
 const agyDone={event:'result',result:{status:'SUCCESS',response:'done',conversation_id:'thread'}}
 
-for(const engine of ['codex','agy']) test('N01 '+engine+' continuation owns the session and outputs',async()=>{
-  const f=fixture(engine),r=f.open()
-  const t='review#t-dead'
-  useCLI(f, cli.replace("if 'slow' in text", "if text=='second': Path('second-only.txt').write_text('fixture')\nif 'slow' in text"))
-  const a=f.queue(r,'act refuse','t:'+t)
-  r.pump()
-  await until(()=>r.walled() && a.state==='queued')
-  r.items.taken({id:'22',kind:'call',version:1,claim:{id:'c22',taken_at:iso()}},{})
-  await r.deliver({seq:22,sender:'other',kind:'peer_call',call_id:'2',payload:{text:'second',thread:t}},'22')
-  await until(()=>r.state.jobs.every((x:any)=>x.state==='done'))
-  expect(f.runs().map(x=>x[1])).toEqual(['act refuse',expect.stringContaining('不要重做'),'second'])
-  expect(lines(join(f.home,'resumed'))).toEqual(['thread','thread'])
-  expect(r.state.jobs[1].files).toContain('second-only.txt')
-  expect(a.files).not.toContain('second-only.txt')
-  expect(f.calls.filter(([m,p,b])=>m==='PUT' && p.startsWith('/v1/calls/') &&
-    b?.result?.attachment_file_ids?.includes('fixture')).map(x=>x[1])).toEqual(['/v1/calls/2/state']
-  )
-  expect(lines(join(f.home,'probes'))).toHaveLength(1)
-})
-
 test.if(!!process.env.REVIEW_PRIOR)('N02 hold a split v1 batch together',async()=>{
   const f=fixture()
   const {CodexRunner:Legacy}=await import(process.env.REVIEW_PRIOR!)
@@ -143,7 +123,7 @@ test('N05 result PUT retry does not stop rotation',async()=>{
   r.pump()
   await until(()=>a.state==='finishing' && r.stats.reports_retried>=4)
   expect(r.procs.size).toBe(0)
-  expect([b.state,r.state.episode.pending,f.notice.length,existsSync(join(f.home,'attempted'))]).toEqual(['queued',false,1,true])
+  expect([b.state,r.state.episode.pending,f.notice.length,existsSync(join(f.home,'attempted'))]).toEqual(['held',false,1,true])
   for(let i=0;i<10;i++) r.pump()
   expect(r.state.episode.pending).toBe(false)
   down=false
@@ -154,7 +134,7 @@ test('N06 mtime alone never retries',async()=>{
   const f=fixture(),r=f.open(),j=f.queue(r,'refuse repeat')
   useCLI(f,cli.replace("if 'refuse' in text", "if len((root/'runs').read_text().splitlines())<4: (Path(os.environ['CODEX_HOME'])/'auth.json').touch()\nif 'refuse' in text"))
   r.pump()
-  await until(()=>r.walled() && j.state==='queued')
+  await until(()=>r.walled() && j.state==='held')
   expect(f.runs().map(x=>x[1])).toEqual(['refuse repeat'])
   expect(r.state.episode.walls).toBe(1)
 })
@@ -168,17 +148,6 @@ test('N07 missing thread ID must not borrow a previous one',async()=>{
   await Bun.sleep(200)
   expect(j.state).toBe('held')
   expect(lines(join(f.home,'resumed'))).toEqual([])
-})
-
-for(const engine of ['codex','agy']) test('N08 '+engine+' wrong history cannot run tools',async()=>{
-  const f=fixture(engine),r=f.open(),j=f.queue(r,'act refuse')
-  r.pump(); await until(()=>r.walled() && j.state==='queued')
-  useCLI(f,cli.replaceAll("_id='thread'","_id='other'")
-    .replace("if text.startswith('act'):", "if again: log('effects','wrong-session')\nif text.startswith('act'):"))
-  f.switchLogin();r.pump()
-  await until(()=>j.state==='held')
-  expect(f.effects()).toEqual(['act refuse'])
-  expect(f.notice.some(n=>n.body.includes('核對'))).toBe(true)
 })
 
 test('N09 mixed conversation stays held', async()=>{
@@ -257,7 +226,7 @@ test('N13 scratch uses project model',async()=>{
   useCLI(f,cli.replace("if 'refuse' in text", "if any((p/'.codex'/'config.toml').exists() for p in Path.cwd().parents) or 'refuse' in text"))
   f.cfg.wallForward='peer'
   const j=f.queue(r,'work')
-  r.pump();await until(()=>j.state==='skipped')
+  r.pump();await until(()=>j.state==='held')
   expect(r.walled()).toBe(true)
   await r.checkGroup()
   expect([r.walled(),r.state.episode.cleared_by]).toEqual([true,undefined])
@@ -278,7 +247,7 @@ test('N14 only one old clear survives',async()=>{
   writeFileSync(f.journal,str(r.state))
   const n=f.open()
   await n.flushWallNotices()
-  expect(f.notice.length).toBe(0)
+  expect(f.notice.length).toBe(1)
   f.queue(n);n.pump()
   await until(()=>n.stats.completed===1)
   expect(new Set(f.notice.map(x=>x.idem_key)).size).toBe(1)
@@ -306,7 +275,7 @@ test('N15 missed publication can catch up',async()=>{
 test('N16 cancel after effects needs review',async()=>{
   const f=fixture(),r=f.open(),j=f.queue(r,'act refuse')
   r.pump()
-  await until(()=>r.walled() && j.state==='queued')
+  await until(()=>r.walled() && j.state==='held')
   const dir=join(f.cfg.stateDir,'control')
   mkdirSync(dir,{recursive:true})
   writeFileSync(join(dir,'cancel-1.json'),str({from:j.caller,at:iso()}))
@@ -315,7 +284,7 @@ test('N16 cancel after effects needs review',async()=>{
   expect(f.effects()).toHaveLength(1)
   expect(j.state).toBe('held')
   expect(r.items.ended(j.item_id)).toBe(false)
-  expect(f.notice.some(x=>x.body.includes('核對'))).toBe(true)
+  expect(j.why).toBe('撞到用量上限中斷')
 })
 
 test('N17 ACTIVE answer is incomplete',async()=>{
@@ -336,7 +305,8 @@ test('N18 lost restart claim frees unrelated work',async()=>{
   const j=f.queue(r,'old')
   r.state.episode.restart_job=j.id
   r.items.lose(j.item_id)
-  const next=f.queue(r,'new','other');next.wall_probe='probe_retry'
+  const next=f.queue(r,'new','other')
+  r.recover()
   let clock=Date.now()
   f.cfg.now=()=>clock
   for(let i=0;i<6;i++){ clock+=61000;r.pump();await Bun.sleep(5) }
@@ -414,37 +384,9 @@ test('N22 concurrent success cannot discard a later refusal',async()=>{
   r.pump()
   await until(()=>other.state==='done')
   expect(j.state).toBe('running')
-  await until(()=>r.walled() && j.state==='queued')
+  await until(()=>r.walled() && j.state==='held')
   expect(f.runs().filter(x=>x[1]==='slow refuse repeat')).toHaveLength(1)
   expect(r.state.episode.walls).toBe(1)
-})
-
-for(const engine of ['codex','agy']) test('N23 '+engine+' bound continuation survives restart',async()=>{
-  const f=fixture(engine),r=f.open(),j=f.queue(r,'act refuse')
-  useCLI(f,cli.replace("if 'slow' in text",[
-    "if again:",
-    "    assert a[a.index('--conversation' if agy else 'resume')+1]=='thread'",
-    "    assert (Path.cwd()/'.history-thread').read_text()=='acted'",
-    "    assert '不要重做' in text and 'act refuse' not in text",
-    "else: (Path.cwd()/'.history-thread').write_text('acted')",
-    "if 'slow' in text"].join('\n')))
-  r.pump();await until(()=>r.walled() && j.state==='queued')
-  await r.stop({offline:false});f.switchLogin()
-  const n=f.open()
-  n.recover();n.pump()
-  await until(()=>n.stats.completed===1)
-  expect(f.effects()).toEqual(['act refuse'])
-  expect(n.state.jobs[0].n).toBe(2)
-})
-
-test('N24 truncated continuation needs review',async()=>{
-  const f=fixture(),r=f.open()
-  const j=underway(f,r,nd(codexStart,started,used),{continuation:'thread'})
-  r.exited(j,1,null)
-  await Bun.sleep(60)
-  expect(j.state).toBe('held')
-  expect(r.items.ended(j.item_id)).toBe(false)
-  expect(f.notice.length).toBe(1)
 })
 
 test('N25 later tool invalidates completion',async()=>{
@@ -483,31 +425,17 @@ test.if(!!process.env.REVIEW_PRIOR)('N26 downgrade guard blocks dangerous v1 inp
   expect(guard.stderr.toString()).toContain('held')
 })
 
-for (const engine of ['codex','agy']) test('N08 '+engine+' lost native history is held without launching a resume',async()=>{
-  const f=fixture(engine),r=f.open(),j=f.queue(r,'act refuse')
-  r.pump()
-  await until(()=>r.walled() && j.state==='queued')
-  const {unlinkSync}=await import('node:fs')
-  unlinkSync(engine==='agy' ? join(f.home,'.gemini/antigravity/conversations/thread.pb')
-    : join(f.cfg.codexHome,'sessions/rollout-thread.jsonl'))
-  f.switchLogin()
-  r.pump()
-  await until(()=>j.state==='held' || j.state==='done')
-  expect(j.state).toBe('held')
-  expect(f.runs()).toHaveLength(1)
-})
-
 test('failed scratch never touches queued prompts, attachments or the session', async()=>{
   const f=fixture(),r=f.open(),j=f.queue(r,'act refuse')
   r.pump()
-  await until(()=>r.walled() && j.state==='queued')
+  await until(()=>r.walled() && j.state==='held')
   const count=r.state.sessions[j.key].runs
   writeFileSync(join(f.cfg.codexHome,'config.toml'),'model="blocked"')
   r.pump()
   await until(()=>lines(join(f.home,'probes')).length>0 && !r.checking)
   expect(f.effects()).toEqual(['act refuse'])
   expect(r.state.sessions[j.key].runs).toBe(count)
-  expect(j.state).toBe('queued')
+  expect(j.state).toBe('held')
   expect(r.walled()).toBe(true)
 })
 
@@ -538,7 +466,7 @@ test('machine assignment waits for the busy runner then probes its new private a
   await until(()=>a.state==='done' && b.state==='done')
   expect(loginIdentity(f.cfg)).not.toBe(original)
   expect(lines(join(f.home,'probes'))).toHaveLength(1)
-  expect(JSON.parse(lines(join(store,'.runners/review.json'))[0]!)).toEqual({email:'second@example.test',seen:'request1'})
+  expect(JSON.parse(lines(join(store,'.runners/review.json'))[0]!)).toMatchObject({email:'second@example.test',seen:'request1'})
 })
 
 for (const broken of [false,true]) test('D6 invalid grant restores the same account once, probe still invalid = '+broken,async()=>{
@@ -555,7 +483,7 @@ if 'truncate' in text:`))
   r.pump()
   await until(()=>lines(join(f.home,'probes')).length)
   await until(()=>f.notice.some(m=>m.body.includes('登入失效')))
-  expect(readFileSync(f.login,'utf8')).toBe(readFileSync(join(store,'first@example.test/auth.json'),'utf8'))
+  expect(JSON.parse(readFileSync(f.login,'utf8')).runner_access_only).toBe(true)
   if (broken) {
     const stamp = Bun.file(f.login).lastModified
     await r.stop({offline:false})
@@ -567,8 +495,9 @@ if 'truncate' in text:`))
     expect(f.runs()).toHaveLength(1)
     expect(f.notice.filter(m=>m.body.includes('登入失效'))).toHaveLength(1)
   } else {
-    await until(()=>j.state==='done')
-    expect(f.runs().map(x=>x[0])).toEqual([false,true])
+    await until(()=>!r.checkingLogin && !r.state.login_check)
+    expect(j.state).toBe('held')
+    expect(f.runs().map(x=>x[0])).toEqual([false])
   }
   expect(f.effects()).toEqual(['act once'])
 })
@@ -582,8 +511,9 @@ test('D6 a misleading OK followed by another 401 cannot loop the restore or repl
 if text.startswith('act'):`))
   const r=f.open(),j=f.queue(r,'check login')
   r.pump()
-  await until(()=>f.runs().length>=2)
-  await Bun.sleep(450)
+  await until(()=>j.state==='held' && !r.checkingLogin && !r.state.login_check)
+  const newer=f.queue(r,'another','other');r.pump()
+  await until(()=>newer.state==='held')
   expect(j.state).toBe('held')
   expect(f.runs()).toHaveLength(2)
   expect(f.notice.filter(m=>m.body.includes('登入失效'))).toHaveLength(1)
