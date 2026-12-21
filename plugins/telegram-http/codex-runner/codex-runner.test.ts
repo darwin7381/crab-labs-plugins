@@ -3124,6 +3124,37 @@ print(json.dumps({'status': status, 'private': 'PRIVATE_DETAIL'}))
     expect(readFileSync(join(dir, 'switches'), 'utf8')).toBe('checked\n')
   })
 
+  test('7 a machine owner added after startup receives both notices before the report conversation', async () => {
+    const { cfg, dir, onsen } = setup({ reportConversation: '263' })
+    const r = await start(cfg)
+    const folder = join(dir, '.config', 'crab-labs-plugins')
+    mkdirSync(folder, { recursive: true })
+    writeFileSync(join(folder, 'env'), 'ONSEN_OWNER=ops\n')
+    onsen.pushPerson(pm(9490, { text: 'LIMIT_ONCE' }))
+    await refused(r)
+    utimesSync(join(cfg.codexHome!, 'auth.json'), 2, 2)
+    r.pump()
+    await until(() => records(onsen).length === 2)
+    expect(records(onsen).map(n => n.to)).toEqual(['ops', 'ops'])
+  })
+
+  test('4/5/11 restart between a swap and its reply checks the new login before trying another swap', async () => {
+    const { cfg, dir, onsen } = setup({ owner: 'ops' })
+    stub(cfg, dir, 'full')
+    onsen.pushPerson(pm(9491, { text: 'LIMIT_ONCE' }))
+    const r = await start(cfg)
+    await until(() => records(onsen).length === 1, 2000)
+    await r.stop({ offline: false })
+    r.state.episode!.pending = true
+    r.save(true)
+    utimesSync(join(cfg.codexHome!, 'auth.json'), 3, 3)
+    const next = await start(cfg)
+    await until(() => next.stats.completed === 1 && records(onsen).length === 2, 3000)
+    expect(readFileSync(join(dir, 'switches'), 'utf8')).toBe('checked\n')
+    expect(bound(cfg)?.walled).toBe(false)
+    expect(next.state.episode?.pending).toBe(false)
+  })
+
   test('1/4 late refusal from the old login reoffers a job without rotating the new login', async () => {
     const { cfg, dir, onsen, codexLog } = setup()
     stub(cfg, dir, 'full')
