@@ -137,7 +137,7 @@ export function publishWall(cfg: Cfg, s: State, now: number) {
   const lock = exclusive(path + '.lock')
   if (lock === null) return
   try {
-    const prune = !s.walled_until && ep.cleared_at && now - Date.parse(ep.cleared_at) > 7 * 86400_000
+    const prune = !s.walled_until && ep.confirmed_at && now - Date.parse(ep.confirmed_at) > 7 * 86400_000
     if (existsSync(path)) {
       if (!lstatSync(path).isFile()) return
       const old = JSON.parse(readFileSync(path, 'utf8'))

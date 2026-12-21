@@ -3,7 +3,7 @@ import { afterEach, test, expect } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { configFromEnv, CodexRunner, readEvents } from './codex-runner/codex-runner.ts'
+import { configFromEnv, CodexRunner, readEvents, setupCodexHome } from './codex-runner/codex-runner.ts'
 import { loginIdentity, newEpisode, publishWall, usageWall, failureText } from './codex-runner/runner-wall.ts'
 import { groupProbe, probeResult } from './codex-runner/group-probe.ts'
 import { readAgyEvents } from './codex-runner/agy.ts'
@@ -166,13 +166,17 @@ test('R2 a forward accepted before a lost acknowledgement cannot run locally',as
   f.cfg.wallForward='peer'
   f.wall(r)
   const accepted = new Set()
+  let before:any
   const req = r.onsen.req
   r.onsen.req = async(m:string,p:string,b:any)=>{
-    if (p==='/send' && b.dedupe?.startsWith('wall-forward:')) {accepted.add(b.dedupe); return null}
+    if (p==='/send' && b.dedupe?.startsWith('wall-forward:')) {before=JSON.parse(readFileSync(f.journal,'utf8'));accepted.add(b.dedupe); return null}
     return req(m,p,b)
   }
   await r.resolveWall()
   expect(accepted.size).toBe(1)
+  expect(before.jobs[0].state).toBe('forwarding')
+  expect(accepted.has(before.forwards[j.item_id].dedupe)).toBe(true)
+  f.cfg.wallForward = 'different'
   expect(j.state).toBe('forwarding')
   const intent=JSON.parse(readFileSync(f.journal,'utf8')).forwards[j.item_id]
   expect(intent.to).toBe('peer')
@@ -184,7 +188,7 @@ test('R2 a forward accepted before a lost acknowledgement cannot run locally',as
   n.pump()
   await until(()=>n.state.jobs[0].state==='skipped')
   expect(f.effects()).toHaveLength(0)
-  expect(f.calls.find(x=>x[1]==='/send')[2].dedupe).toBe(intent.dedupe)
+  expect(f.calls.find(x=>x[1]==='/send')[2]).toMatchObject({to:'peer',dedupe:intent.dedupe})
 })
 
 test('R3 a disk error cannot invoke rotation',async()=>{
@@ -604,4 +608,54 @@ test('R14 a changed provider config during a scratch probe invalidates the resul
   await until(()=>existsSync(join(f.home,'probes')))
   writeFileSync(join(f.cfg.codexHome,'config.toml'),'model_provider="new"')
   expect(await checking).toBe('unknown')
+})
+
+test('R2 accepted result with lost PUT response reconciles exactly that receipt', async () => {
+  const f=fixture(), r=f.open(), j=f.queue(r)
+  f.cfg.wallForward='peer'
+  f.wall(r)
+  const req=r.onsen.req
+  let result:any, writes=0
+  r.onsen.req=async(m:string,p:string,b:any)=>{
+    if (m==='PUT' && p.endsWith('/state')) { result=b.result; writes++; return null }
+    if (result && m==='GET' && p.startsWith('/v1/calls/')) return {status:200,json:{data:{state:'running',result}}}
+    return req(m,p,b)
+  }
+  await r.resolveWall()
+  expect(j.state).toBe('forwarding')
+  await r.reconcile(r.state.forwards[j.item_id])
+  expect(j.state).toBe('skipped')
+  expect(f.calls.filter(x=>x[1]==='/send')).toHaveLength(1)
+  expect(writes).toBe(1)
+  expect(f.runs()).toHaveLength(0)
+})
+
+test('R9 seven-day pruning requires a confirmed release and stops after one removal',()=>{
+  const f=fixture(), r=f.open(), c=f.cfg, now=Date.now()
+  f.wall(r)
+  r.state.walled_until=null
+  const ep=r.state.episode
+  ep.cleared_at=iso(now-8*86400000)
+  ep.cleared_by='probe_retry'
+  const own=join(c.wallDir,'runners','runner-review.json')
+  publishWall(c,r.state,now)
+  expect(existsSync(own)).toBe(true)
+  const data=readFileSync(own,'utf8')
+  ep.confirmed_at=ep.cleared_at
+  publishWall(c,r.state,now)
+  expect(existsSync(own)).toBe(false)
+  writeFileSync(own,data)
+  publishWall(c,r.state,now+60000)
+  expect(existsSync(own)).toBe(true)
+})
+
+for(const path of ['.runner-owner.lock','.jobs.lock']) test('P0-4 setup refuses to replace a busy login under '+path, async()=>{
+  const { exclusive } = await import('./codex-runner/locks.ts')
+  const { closeSync } = await import('node:fs')
+  const f=fixture()
+  const fd=exclusive(join(f.cfg.codexHome,path))!
+  try {
+    expect(()=>setupCodexHome(f.cfg,{force:true})).toThrow(/busy/)
+    expect(readFileSync(f.login,'utf8')).toBe('private')
+  } finally { closeSync(fd) }
 })

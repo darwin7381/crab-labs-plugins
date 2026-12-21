@@ -347,9 +347,22 @@ export function worldConfig(text: string, root: string): { text: string; added: 
 /** make (or check) Codex's own home: the folders, config.toml, a private auth.json and auth.lock, and the rollouts of the sessions the runner already has, so they resume. Returns the lines to print. */
 export function setupCodexHome(cfg: Cfg, o: { force?: boolean } = {}): string[] {
   if (!cfg.codexHome || !cfg.childHome) throw new Error('Codex runner requires a dedicated home')
-  const out: string[] = []
-  for (const d of [cfg.codexHome, cfg.childHome]) mkdirSync(d, { recursive: true, mode: 0o700 })
+  mkdirSync(cfg.codexHome, { recursive: true, mode: 0o700 })
   if (!privateHome(cfg)) throw new Error('Codex runner needs a separate home')
+  const owner = exclusive(join(cfg.codexHome, '.runner-owner.lock'))
+  if (owner === null) throw new Error('Codex home busy')
+  try {
+    // A supervisor can outlive its runner, including across a deployment.
+    const idle = exclusive(join(cfg.codexHome, '.jobs.lock'))
+    if (idle === null) throw new Error('Codex home busy')
+    try { return installHome(cfg, o) } finally { closeSync(idle) }
+  } finally { closeSync(owner) }
+}
+
+function installHome(cfg: Cfg, o: { force?: boolean }): string[] {
+  if (!cfg.codexHome || !cfg.childHome) throw new Error('Codex runner requires a dedicated home')
+  const out: string[] = []
+  mkdirSync(cfg.childHome, { recursive: true, mode: 0o700 })
   const conf = join(cfg.codexHome, 'config.toml')
   const root = cfg.fleetRules ? cfg.root.replace(/\/+$/, '') : null          // WO-243: the fleet's rules read from the member root
   if (!existsSync(conf) || o.force) {
@@ -1098,7 +1111,7 @@ export class CodexRunner {
     const notReady = codexHomeReady(this.cfg)
     if (notReady) this.log('error', `${notReady}: every item fails with this note until it is there`)
     else if (this.cfg.engine === 'agy') this.log('info', `Agy runs with the inherited home and ${this.cfg.sandbox === 'danger-full-access' ? '--dangerously-skip-permissions' : '--sandbox --mode auto'}`)
-    else this.log('info', this.cfg.codexHome ? `Codex runs with its own home ${this.cfg.codexHome} (HOME ${this.cfg.childHome})` : 'Codex runs with the inherited home (CODEX_RUNNER_CODEX_HOME=inherit)')
+    else this.log('info', `Codex runs with its own home ${this.cfg.codexHome} (HOME ${this.cfg.childHome})`)
     this.installTmuxShim()
     if (this.cfg.wake) this.installWake()
     this.recover()
@@ -1957,7 +1970,7 @@ export class CodexRunner {
     this.armWallCheck()
     if (result === 'walled') {
       // The live login may stay exhausted for a week while a spare resets
-      // much earlier. Recheck it under the same machine-wide cooldown.
+      // much earlier. Recheck it under this runner’s own refusal history.
       if (canRotate(this.cfg, auth)) {
         ep.pending = true
         this.save()
@@ -2197,9 +2210,11 @@ export class CodexRunner {
         if (!this.save()) return
       }
       if (!this.items.ended(id)) {
-        if (!await this.authorized([intent])) return
-        await this.settleUnrun(id, callId, `（codex-runner）${this.cfg.agent} 的 ${this.name} 用量到上限（到 ${until}），這一件轉給 ${to}（#${intent.receipt}）處理。`,
-          `codex-runner: forwarded to ${to} during the usage limit`)
+        const result = { text: `（codex-runner）${this.cfg.agent} 的 ${this.name} 用量到上限（到 ${until}），這一件轉給 ${to}（#${intent.receipt}）處理。`, applied: false }
+        if (!await this.authorized([intent], result)) return
+        const note = `codex-runner: forwarded to ${to} during the usage limit`
+        if (result.applied) this.items.report(id, 'completed', { note })
+        else await this.settleUnrun(id, callId, result.text, note)
         if (!this.items.ended(id)) return
       }
       const j = this.state.jobs.find(x => x.id === intent.job)
@@ -2219,7 +2234,7 @@ export class CodexRunner {
   /** CODEX_RUNNER_WALL_FORWARD, when the limit is hit: the Calls and alerts already taken and waiting to start go on too (the member's own wakes,
    *  schedules and mail stay) */
   private async forwardQueued(): Promise<void> {
-    const pending = this.state.jobs.filter(y => y.state === 'queued' && !y.continuation && !y.wall_probe && !this.forwarding.has(y.id)
+    const pending = this.state.jobs.filter(y => y.state === 'queued' && !y.continuation && !y.merged?.length && !y.wall_probe && !this.forwarding.has(y.id)
       && y.item_id && y.call_id && !y.wake && !y.mail && (this.turnKind(y) === 'call' || (y.kind === 'alert' && critical(y.own_text ?? y.text))))
     // More than one run can hit the first wall. Reserve the whole batch before the first network wait.
     for (const x of pending) this.forwarding.add(x.id)
@@ -2424,25 +2439,34 @@ export class CodexRunner {
     return [j, ...(j.merged ?? []).map(id => this.state.jobs.find(x => x.id === id)!).filter(Boolean)]
   }
 
-  private async authorized(rows: Array<Pick<Job, 'item_id' | 'call_id' | 'wake'>>): Promise<boolean> {
+  private async authorized(rows: Array<Pick<Job, 'item_id' | 'call_id' | 'wake'>>, result?: { text: string; applied: boolean }): Promise<boolean> {
+    return !!(await this.leaseGuard(rows, result))?.()
+  }
+  private async leaseGuard(rows: Array<Pick<Job, 'item_id' | 'call_id' | 'wake'>>, result?: { text: string; applied: boolean }): Promise<(() => boolean) | null> {
     const mode = this.take
-    if (this.stopped || (mode && !mode.canReceive && !this.legacyOn)) return false
+    if (this.stopped || (mode && !mode.canReceive && !this.legacyOn)) return null
     const listed = mode?.canReceive
     if (listed) {
       const check = await deliveryMode(mode.req, mode.path, mode.connector)
-      if (!check.take) { mode.unconfirmed(check.response); return false }
+      if (!check.take) { mode.unconfirmed(check.response); return null }
     }
     const guards = await Promise.all(rows.map(async x => {
       if (x.call_id) {
         const c = await this.callRecord(x.call_id)
-        if (!c || !['queued', 'accepted', 'running'].includes(c.state) || c.result ||
+        if (!c || !['queued', 'accepted', 'running'].includes(c.state) ||
           (c.recipient && c.recipient !== this.cfg.agent)) return null
+        // Only reconciliation of a persisted /send receipt may recognize
+        // our own result after a lost PUT acknowledgement.
+        if (c.result) {
+          if (!result || c.result.body?.format !== 'markdown' || c.result.body.text !== result.text) return null
+          result.applied = true
+        }
       }
       if (x.item_id) return listed ? this.items.verifyLease(x.item_id, mode!) : null
       if (listed && x.call_id && !x.wake) return null
       return () => true
     }))
-    return !this.stopped && (!listed || !!mode?.canReceive) && guards.every(test => test?.())
+    return () => !this.stopped && (!listed || !!mode?.canReceive) && guards.every(test => test?.())
   }
 
   private deferLaunch(j: Job): void {
@@ -2477,7 +2501,7 @@ export class CodexRunner {
     try {
       if (j.mail) {                                                 // WO-240: the mail is opened (read) before anything runs, never run unopened
         const o = await this.openMail(j)
-        if (o === 'stopped') return                                 // still 'starting' on disk: queued again at the next start
+        if (o === 'stopped') return                                 // still 'starting' on disk: verify before any new attempt
         if (o === 'gone') { j.state = 'skipped'; this.log('info', `${j.id}: ${j.why}: no run`); this.after(j); return }
       }
       const conv = await this.session(j)
@@ -2502,7 +2526,7 @@ export class CodexRunner {
       j.resumed = j.continuation ?? conv.session_id
       if (!j.continuation) j.before = snapshot(conv.dir, j.dev ? 'repo' : undefined)
       j.started_at = this.iso()
-      if (this.stopped) return                                      // stopping: still 'starting' on disk, queued again at the next start
+      if (this.stopped) return                                      // stopping: still 'starting' on disk, verified on recovery
       const notReady = codexHomeReady(this.cfg)                     // Codex's own home missing: this item fails with the note, never runs elsewhere
       if (notReady) throw new Error(notReady)
       if (j.source === 'call') {
@@ -2838,9 +2862,9 @@ export class CodexRunner {
       j.process_start = birth
       if (!this.save()) return abort()
       this.log('info', `${j.id}: ${this.cfg.engine} waiting for authorization (run ${j.n}, pid ${pid})`)
-      void this.authorized(this.participants(j)).then(ok => {
+      void this.leaseGuard(this.participants(j)).then(valid => {
         if (this.stopped || j.attempt !== attempt || j.state !== 'starting') return abort()
-        if (!ok || !ownsProcess(j) || j.run_auth !== loginIdentity(this.cfg) || j.run_model !== modelIdentity(this.cfg)) {
+        if (!valid?.() || !ownsProcess(j) || j.run_auth !== loginIdentity(this.cfg) || j.run_model !== modelIdentity(this.cfg)) {
           this.procs.delete(j.id)
           this.deferLaunch(j)
           child.stdin.destroy()
@@ -2854,6 +2878,13 @@ export class CodexRunner {
           this.transition()
         } else this.changed(j)
         if (this.stopped) return abort()
+        // The journal fsync may have used up a short lease.
+        if (!valid() || !ownsProcess(j)) {
+          this.procs.delete(j.id)
+          this.deferLaunch(j)
+          child.stdin.destroy()
+          return
+        }
         const argv = [this.cfg.engine === 'agy' ? this.cfg.agyBin : this.cfg.codexBin, ...this.argv(j)]
         child.stdin.end(JSON.stringify({ attempt, output: join(meta, `run-${j.n}.jsonl`), argv }) + '\n')
         this.stats.runs++
@@ -3223,7 +3254,7 @@ export class CodexRunner {
   private async callState(j: Job, state: 'accepted' | 'running'): Promise<'ok' | 'gone' | 'retry'> {
     if (!j.call_id || this.takeCall(j)) return 'ok'
     const r = await this.put(j, state)
-    if (r === 'invalid') return (await this.callRecord(j.call_id))?.state === 'running' ? 'ok' : 'retry'                        // no body here: nothing of ours to shrink (as before, it goes on)
+    if (r === 'invalid') return (await this.callRecord(j.call_id))?.state === 'running' ? 'ok' : 'retry'
     if (r === 'gone' && state === 'accepted') {
       let c: Answer = null
       try { c = await this.onsen.req('GET', `/v1/calls/${encodeURIComponent(j.call_id)}`) } catch {}
@@ -3661,6 +3692,10 @@ async function main(): Promise<void> {
   }
   mkdirSync(cfg.stateDir, { recursive: true, mode: 0o700 })
   if (!lock(cfg.stateDir)) { console.error('another codex-runner is running (runner.pid)'); process.exit(1) }
+  if (cfg.engine === 'codex' && (!privateHome(cfg) || exclusive(join(cfg.codexHome!, '.runner-owner.lock')) === null)) {
+    console.error('Codex home missing, shared or busy. Check this runner’s --setup before restarting.')
+    process.exit(1)
+  }
   const r = new CodexRunner(cfg)
   let stopping = false
   const stop = (sig: string): void => {
