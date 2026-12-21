@@ -595,7 +595,7 @@ describe('compare', () => {
 })
 
 describe('stale', () => {
-  test('the ps fallback requests the runtime time zone and parses the same instant across TZ changes', () => {
+  test.each(['set', 'unset'])('the ps fallback parses the same instant across runtime zone changes with TZ %s', state => {
     const bin = tmp('fl-ps-')
     writeFileSync(join(bin, 'ps'), `#!/bin/sh
 case "$TZ" in
@@ -605,15 +605,23 @@ case "$TZ" in
 esac
 `, { mode: 0o755 })
     const { PATH, TZ } = process.env
+    const originalZone = Intl.DateTimeFormat().resolvedOptions().timeZone
     try {
       process.env.PATH = bin
-      for (const zone of ['Asia/Taipei', 'UTC', 'Asia/Taipei']) {
+      for (const zone of ['UTC', 'Asia/Taipei', 'UTC']) {
         process.env.TZ = zone
+        if (state === 'unset') {
+          // Bun 1.3.11 keeps the active zone when TZ is set to undefined. Deleting TZ also removes its setter.
+          process.env.TZ = undefined
+          expect(process.env.TZ).toBeUndefined()
+          expect(Intl.DateTimeFormat().resolvedOptions().timeZone).toBe(zone)
+        }
         expect(processStartEpoch(123, 'darwin')).toBe(Date.parse('2026-12-03T01:31:47Z') / 1000)
       }
     } finally {
       if (PATH === undefined) delete process.env.PATH; else process.env.PATH = PATH
-      if (TZ === undefined) delete process.env.TZ; else process.env.TZ = TZ
+      process.env.TZ = originalZone
+      process.env.TZ = TZ
     }
   })
 
