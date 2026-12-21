@@ -3249,6 +3249,41 @@ exec -a agy /bin/bash -c 'echo "{\\"event\\":\\"init\\",\\"conversation_id\\":\\
     expect(probeResult('codex', '{"type":"error","code":429,"message":"rejected"}', false)).toBe('walled')
   })
 
+  test('10/11 a restart grant saved before a shutdown belongs to the rejected job, not the queue head', async () => {
+    const { cfg, onsen, codexLog } = setup()
+    onsen.pushPerson(pm(9483, { text: 'head LIMIT_ONCE' }))
+    const r = await start(cfg)
+    await refused(r)
+    onsen.pushPerson(pm(9484, { via: 'web', client: null, conversation_id: '7112', text: 'reopen LIMIT_ONCE' }))
+    await until(() => r.stats.runs === 2 && !r.busy().length, 2000)
+    await r.stop({ offline: false })
+    // Simulate the persisted transition between deciding to restart and spawning.
+    Object.assign(r.state.episode!, { restart_job: r.state.jobs[1]!.id, reopened: 1 })
+    r.save(true)
+    const booted = await start(cfg)
+    await until(() => booted.stats.completed === 2, 2500)
+    expect(codexLog().filter(x => x.ev === 'start')[2].text).toContain('reopen')
+    expect(snapshot(cfg).restarted_at).toBeTruthy()
+    expect(booted.walled()).toBe(false)
+  }, 7000)
+
+  test('2/11 the runner retires its own cleared public record after seven days', async () => {
+    let now = Date.now()
+    const { cfg, onsen } = setup({ now: () => now })
+    onsen.pushPerson(pm(9485, { text: 'LIMIT_ONCE' }))
+    const r = await start(cfg)
+    await refused(r)
+    utimesSync(join(cfg.codexHome!, 'auth.json'), 1, 1)
+    r.pump()
+    await until(() => r.stats.completed === 1, 2500)
+    expect(snapshot(cfg).in_wall).toBe(false)
+    await r.stop({ offline: false })
+    now += 7 * 86400_000 + 1
+    const next = await start(cfg)
+    expect(next.walled()).toBe(false)
+    expect(existsSync(join(cfg.wallDir, 'runner-' + cfg.agent + '.json'))).toBe(false)
+  })
+
   test('1/10 classification rejects arbitrary numbers, incomplete responses and ordinary errors', () => {
     expect(usageWall('Error reading file on line 429', 1)).toBeNull()
     expect(usageWall('usage_limit_reached', 1)).toBe(3600001)
