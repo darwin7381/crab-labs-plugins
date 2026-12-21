@@ -1169,6 +1169,11 @@ export class CodexRunner {
       const hit = from ? this.state.jobs.filter(j => (j.state === 'queued' || j.state === 'lookup') && j.source === 'call' && !j.wake && j.caller === from) : []
       const text = `（codex-runner）這一件沒有跑：${from} 在 ${req.at ?? this.iso()} 要求作廢還沒開始的呼叫${req.note ? `（${String(req.note).slice(0, 300)}）` : ''}。`
       for (const j of hit) {
+        if (j.attempt || j.started_at || j.continuation || j.n || j.merged?.length) {
+          this.hold(j, '收到取消要求，但已有執行痕跡，請核對進度及結果。')
+          this.changed(j)
+          continue
+        }
         j.state = 'skipped'; j.why = text
         this.log('info', `${j.id}: cancelled before it started (${from}${j.call_id ? `, Call ${j.call_id}` : ''})`)
         this.changed(j)
@@ -3045,7 +3050,7 @@ export class CodexRunner {
     if (!wall && !ev.ambiguous && !ev.started && !ev.completed && !ev.session && !signal && code !== 0 && !j.timed_out)
       wall = startupWall(startup, this.now())
     // #dev (Chiron mesh 13257): the first time its limit stops it, it goes on once in the same session instead of failing
-    if (!wall && j.timed_out && j.dev && !j.dev.continued && !j.why && conv) {
+    if (!wall && !j.continuation && j.timed_out && j.dev && !j.dev.continued && !j.why && conv) {
       j.dev.continued = true
       j.first_started_at ??= j.started_at
       j.timed_out = false
@@ -3064,7 +3069,9 @@ export class CodexRunner {
       return
     }
     this.tmuxCleanup(j)                                             // after the one #dev continuation above: the job is over now
-    if (j.continuation && ev.session !== j.continuation) {
+    if ((j.continuation && (ev.session !== j.continuation || !ev.completed || !last || !!signal || !!j.timed_out
+          || !!j.why || (code !== null && code !== 0))) || (j.resumed && ev.session && ev.session !== j.resumed)
+        || (ev.effects === 'used' && !ev.terminal && !j.timed_out)) {
       this.hold(j, '無法確認 CLI 已接續原本的對話，請核對先前操作與執行結果。')
       this.changed(j)
       this.pump()
@@ -3074,7 +3081,7 @@ export class CodexRunner {
       if (ev.effects !== 'none' && !j.continuation) {
         // A resumed command is still a new user turn. A possible side
         // effect binds *all* merged jobs to this one continuation.
-        j.continuation = ev.session ?? j.resumed ?? undefined
+        j.continuation = ev.session ?? undefined
         if (!j.continuation) this.hold(j, '用量中斷，找不到可接續的對話。請先核對已執行的操作，避免重做。')
       }
       return this.hitWall(j, wall, providerReset(ev.error, this.now()) !== null)
@@ -3640,13 +3647,24 @@ export class CodexRunner {
     const ev = this.cfg.engine === 'agy' ? readAgyEvents(file) : readEvents(file)
     if (ev.ambiguous || ev.completed) return this.hold(j, '舊工作有互相矛盾或已完成的紀錄，請先核對結果。')
     if (ev.effects === 'none') return
-    j.continuation = ev.session ?? j.resumed ?? undefined
+    j.continuation = ev.session ?? undefined
     if (!j.continuation) this.hold(j, '舊工作缺少可接續的對話，請先核對進度。')
   }
 
   /** A started attempt is never returned to the ordinary input queue. */
   recover(): void {
     let n = 0
+    // v1 split batches lost their merge links. A started child without
+    // an attempt cannot be separated safely from its carrier.
+    const split = new Set(this.state.jobs.filter(j => j.state === 'queued' && !j.attempt
+      && !!j.started_at && (!j.n || !j.dir)).map(j => j.key))
+    for (const j of this.state.jobs) {
+      if (j.state !== 'queued') continue
+      if (split.has(j.key) || !j.attempt && (j.merged?.length || j.merged_into || j.parts?.length))
+        this.hold(j, '舊合併工作缺少各件執行證據，請整批核對。')
+      else this.migrateRetry(j)
+    }
+    if (!this.save()) return
     this.retryForwards()
     // WO-212: an open claim whose job is not on disk (stopped between the take and the job): handed back (not_taken), taken again as new;
     // one whose job is over but whose report never went (its claim was lapsed then): completed now
@@ -3661,8 +3679,7 @@ export class CodexRunner {
     for (const j of this.state.jobs) if (j.delivery && !j.delivery.done)      // WO-235: a delivery check a restart cut off is done now / when due
       this.later(Math.max(0, Date.parse(j.delivery.due) - this.now()), () => void this.checkDelivered(j))
     for (const j of this.state.jobs) {
-      if (j.state === 'queued') this.migrateRetry(j)
-      else if (j.state === 'starting') {
+      if (j.state === 'starting') {
         // A previous binary could have spawned before saving running.
         // Never infer permission to execute again from a missing PID.
         n++

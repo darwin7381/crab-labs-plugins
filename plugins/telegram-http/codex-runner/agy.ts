@@ -46,7 +46,11 @@ export function agyEvents(text: string) {
     last = step.text.trim()
     if (step.done && index < latest) notes.push(last)
   }
-  const answer = steps.get(latest)?.text.trim() || (!last ? response : '')
+  const final = steps.get(latest)
+  const answer = final?.done ? final.text.trim() : !steps.size ? response : ''
+  if (evidence.completed && (final && !final.done || (answer && response && !response.endsWith(answer)))) {
+    return { ...evidence, ambiguous: true, failed: true, completed: false, answer: '', notes, last, error: 'inconsistent agy response' }
+  }
   const completed = evidence.completed && !!answer
   const error = evidence.error ?? (completed ? null : evidence.completed ? 'agy returned no final answer' : 'missing agy result')
   return { ...evidence, completed, failed: !!error, error, notes, answer, last: last || response }

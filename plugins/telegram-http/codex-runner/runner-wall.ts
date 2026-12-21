@@ -59,11 +59,11 @@ export function startupWall(stderr: string, now: number): number | null {
 // Only inspect failed CLI events, never user prompts, tool output or assistant prose.
 export function usageWall(error: string | null | undefined, now: number): number | null {
   const e = String(error ?? '')
-  const normalized = e.replace(/[_-]+/g, ' ')
-  if (!/^HTTP 429\b/i.test(e) && /\b(?:disk|storage|filesystem|file system|enospc|edquot|time[ d]?out|disconnected|connection (?:reset|failed|refused)|(?:fetch|get|read|check|query) (?:the )?(?:usage|rate) limits?|(?:usage|rate) limit status)\b/i.test(normalized)) return null
-  const quota = /\b(?:usage limit|rate limit(?:ed)?|billing error|insufficient quota|resource exhausted|quota (?:has been |is )?(?:limit|exhausted|exceeded|reached)|(?:exhausted|exceeded) (?:your |the )?(?:model )?quota)\b/i
-  const http = /(?:^\s*|\b(?:http(?: status)?|status(?: code)?|code|error)["' :=]+)429\b|\b429 too many requests\b/i
-  if (!quota.test(normalized) && !http.test(e)) return null
+  const normalized = e.trim().replace(/[_-]+/g, ' ').replace(/^(?:(?:API )?error:\s*)+/i, '')
+  // Never search arbitrary error prose for "quota" or "rate limit".
+  const http = /^(?:HTTP(?: status)?[ :=]+)?429\b/i.test(normalized)
+  const provider = /^(?:you(?:'ve| have) hit your usage limit|usage limit(?: reached| exceeded)?|rate limit(?:ed| exceeded| reached)?|billing error|insufficient quota|resource exhausted|(?:model )?quota (?:has been |is )?(?:exhausted|exceeded|reached))(?=$|[.:,!(]|\s+(?:resets?|retry|try again|for model|please)\b)/i
+  if (!http && !provider.test(normalized)) return null
   return providerReset(e, now) ?? now + 3600_000
 }
 

@@ -6,8 +6,17 @@ export function turnEvidence(engine: 'codex' | 'agy', text: string) {
   let session: string | null = null, answer = '', error: string | null = null
   let success = false, failed = false, started = false, tool = false, uncertain = false
   let invalid = false, conflicting = false
+  let invalidLogin = false
+  function identify(id: unknown) {
+    if (id == null) return
+    if (typeof id !== 'string' || !id.trim() || (session && session !== id)) conflicting = true
+    else session = id
+  }
   function refuse(e: any, terminal: boolean) {
     const next = failureText(e)
+    invalidLogin ||= [e?.code, e?.status, e?.error?.code, e?.error?.status].some(v =>
+      /^(401|invalid_grant|token_expired|refresh_token_reused|invalid_token|unauthorized|authentication_error)$/i.test(String(v)))
+      || /^(?:HTTP 401\b|Your refresh token (?:has expired|could not be refreshed)|Please (?:log|sign) in again)/i.test(next)
     if (!error || !usageWall(error, 0) || (usageWall(next, 0) && /retry in|try again|resets? (at|on|in)/i.test(next)))
       error = next || 'turn failed'
     failed ||= terminal
@@ -16,13 +25,15 @@ export function turnEvidence(engine: 'codex' | 'agy', text: string) {
     if (!line.trim()) continue
     let e: any
     try { e = JSON.parse(line) } catch { invalid = true; continue }
+    if (success || failed) conflicting = true // exactly one last terminal event
     if (engine === 'codex') {
+      identify(e?.thread_id)
+      identify(e?.item?.thread_id)
       switch (e?.type) {
         case 'thread.started':
-          if (session && session !== e.thread_id) conflicting = true
-          if (typeof e.thread_id === 'string') session = e.thread_id
+          if (started || !e.thread_id) conflicting = true
           break
-        case 'turn.started': started = true; break
+        case 'turn.started': conflicting ||= started; started = true; break
         case 'turn.completed': success = true; break
         case 'turn.failed': case 'error': refuse(e, e.type === 'turn.failed'); break
         case 'item.started': case 'item.updated': case 'item.completed':
@@ -33,10 +44,13 @@ export function turnEvidence(engine: 'codex' | 'agy', text: string) {
         default: uncertain = true
       }
     } else {
+      identify(e?.conversation_id)
+      identify(e?.init?.conversation_id)
+      identify(e?.step_update?.conversation_id)
+      identify(e?.result?.conversation_id)
       switch (e?.event) {
         case 'init':
-          if (session && session !== e.conversation_id) conflicting = true
-          if (typeof e.conversation_id === 'string') session = e.conversation_id
+          if (started) conflicting = true
           started = true
           break
         case 'error': refuse(e, false); break
@@ -48,10 +62,6 @@ export function turnEvidence(engine: 'codex' | 'agy', text: string) {
             success = true
             if (typeof e.result.response === 'string') answer = e.result.response.trim()
           } else refuse(e.result, true)
-          if (typeof e.result?.conversation_id === 'string') {
-            if (session && session !== e.result.conversation_id) conflicting = true
-            session ??= e.result.conversation_id
-          }
           break
         default: uncertain = true
       }
@@ -59,6 +69,6 @@ export function turnEvidence(engine: 'codex' | 'agy', text: string) {
   }
   const ambiguous = conflicting || !!(success && (error || invalid))
   const effects = tool ? 'used' : started && failed && !invalid && !uncertain && !ambiguous ? 'none' : 'unknown'
-  return { session: conflicting ? null : session, started, completed: success && !ambiguous, failed: failed || ambiguous,
+  return { invalidLogin, terminal: success || failed, session: conflicting ? null : session, started, completed: success && !ambiguous, failed: failed || ambiguous,
     error: ambiguous ? 'inconsistent turn events' : error, answer, ambiguous, effects } as const
 }
