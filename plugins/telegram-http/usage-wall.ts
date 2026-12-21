@@ -45,7 +45,7 @@ export type WallState = {
 
 /** Which state file is this daemon's: any of tmux == CHANNEL_BOT_TMUX_SESSION, agent == AGENT_INBOX_SELF,
  *  dirname(transcript) == one of the daemon's transcript dirs. Empty identity = never matches (roamers). */
-export type WallIdentity = { tmux?: string; agent?: string; transcriptDirs?: string[] }
+export type WallIdentity = { writer?: 'claude' | 'codex-runner'; tmux?: string; agent?: string; transcriptDirs?: string[] }
 
 export function wallDir(env: NodeJS.ProcessEnv = process.env): string {
   return (env.USAGE_WALL_DIR ?? '').trim() || join(homedir(), '.claude', 'usage-wall')
@@ -93,18 +93,20 @@ export function readWallState(id: WallIdentity, opts: { dir?: string; now?: numb
     } catch { return null }
   }
   // fast path: the tmux key names the file directly
-  if (id.tmux) {
+  if (id.tmux && id.writer !== 'codex-runner') {
     const st = parse(`${wallKey(id.tmux)}.json`)
     if (st && st.writer !== 'codex-runner' && st.tmux === id.tmux && fresh(st)) return toState(st, wallKey(id.tmux))
   }
   if (!id.agent && !tdirs.length) return null
   let names: string[]
   try { names = readdirSync(dir) } catch { return null }
-  if (!id.tmux && !tdirs.length && id.agent) {
+  let runner: WallState | null = null
+  if ((id.writer === 'codex-runner' || (!id.tmux && id.writer !== 'claude')) && id.agent) {
     const key = wallKey('runner-' + id.agent)
     const own = parse(join('runners', key + '.json'))
-    if (own?.writer === 'codex-runner' && own.agent === id.agent && own.tmux === key && fresh(own))
-      return toState(own, key)
+    if (own?.writer === 'codex-runner' && own.agent === id.agent && own.tmux === key && ['codex','agy'].includes(own.engine) && fresh(own))
+      runner = toState(own, key)
+    if (id.writer === 'codex-runner' || (runner && !tdirs.length)) return runner
   }
   let best: { rank: number; upd: number; st: any; key: string } | null = null
   for (const n of names) {
@@ -119,7 +121,7 @@ export function readWallState(id: WallIdentity, opts: { dir?: string; now?: numb
     const upd = toMs(st.updated_at)!
     if (!best || rank > best.rank || (rank === best.rank && upd > best.upd)) best = { rank, upd, st, key: n.slice(0, -5) }
   }
-  return best ? toState(best.st, best.key) : null
+  return best ? toState(best.st, best.key) : runner
 }
 
 /** Cached reader (re-reads at most every cacheMs; env USAGE_WALL_CACHE_MS, default 5 s). onChange runs synchronously

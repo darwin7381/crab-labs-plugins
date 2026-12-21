@@ -583,6 +583,7 @@ export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, S
   walled_until?: string | null; walled_since?: string | null; walled_note?: string | null
   wall_last_at?: string | null; wall_auth?: string | null
   generation?: number; verified_at?: number
+  published_episode?: string
   episode?: Episode
   /** Saved with the transition. A lost acknowledgement replays the exact same Onsen write. */
   wall_notices?: Array<{ to?: string; conversation_id?: string; sender: 'system:alert'; body: string; idem_key: string; sent_at: string }>
@@ -1920,12 +1921,15 @@ export class CodexRunner {
       // The previous release sent even provisional clears. Reuse any
       // unacknowledged key at confirmation, otherwise respect delivery.
       const prefix = `codex:wall:${this.cfg.agent}:${ep.id}:`
-      const pending = s.wall_notices?.find(n => n.idem_key.startsWith(prefix) && n.idem_key.endsWith(':clear'))
-      if (pending && !ep.confirmed_at) {
-        ep.deferred_clear = pending
-        s.wall_notices = s.wall_notices!.filter(n => n !== pending)
+      const isClear = (n: { idem_key: string }) => n.idem_key.startsWith(prefix) && n.idem_key.endsWith(':clear')
+      const pending = s.wall_notices?.filter(isClear) ?? []
+      if (pending.length) {
+        // Keep the original recipient and the oldest, possibly accepted key.
+        s.wall_notices = s.wall_notices!.filter(n => !isClear(n))
+        if (ep.confirmed_at) s.wall_notices.push(pending[0]!)
+        else ep.deferred_clear = pending[0]
       }
-      ep.notified_clear = !ep.deferred_clear && (!!ep.cleared_at ||
+      ep.notified_clear = !ep.deferred_clear && (!!ep.cleared_at || !!pending.length ||
         !!ep.events?.some(e => e.episode === ep.id && !!e.cleared_at))
     }
     if (s.walled_until && !s.episode) {
@@ -1941,9 +1945,10 @@ export class CodexRunner {
   private publishWall(): void {
     if (this.stopped) return
     try {
+      const published = this.state.published_episode
       const retired = this.state.episode?.retired
       publishWall(this.cfg, this.state, this.now())
-      if (!retired && this.state.episode?.retired) this.save()
+      if (published !== this.state.published_episode || (!retired && this.state.episode?.retired)) this.save()
     }
     catch { this.log('warn', 'usage state unavailable, retrying on the next heartbeat') }
   }

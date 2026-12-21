@@ -1486,6 +1486,8 @@ const RECEIPT_CHECK = process.env.RECEIPT_CHECK !== '0'
 // ---- WO-120: usage wall (usage-wall.ts) --------------------------------------------------------------------------
 // The keeper supplies the wall state for M2, the lanes, and the enter/clear notices.
 const wallReader = new WallReader(isRoamerEnabled() ? {} : {
+  writer: process.env.USAGE_WALL_WRITER === 'codex-runner' ? 'codex-runner'
+    : process.env.USAGE_WALL_WRITER === 'claude' ? 'claude' : undefined,
   tmux: process.env.CHANNEL_BOT_TMUX_SESSION || undefined,
   agent: process.env.AGENT_INBOX_SELF || undefined,
   transcriptDirs: [TRANSCRIPT_DIR, process.env.CHANNEL_BOT_PROJECTS_DIR, process.env.KEEPWARM_PROJECTS_DIR]

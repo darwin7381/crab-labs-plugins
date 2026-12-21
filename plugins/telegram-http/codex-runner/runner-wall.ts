@@ -149,7 +149,7 @@ export function publishWall(cfg: Cfg, s: State, now: number) {
       if (!lstatSync(path).isFile()) return
       const old = JSON.parse(readFileSync(path, 'utf8'))
       if (old?.writer !== row.writer || old.agent !== row.agent || old.engine !== row.engine || old.tmux !== row.tmux
-          || (old.episode !== ep.id && (prune || !ep.previous || old.episode !== ep.previous))) return
+          || (old.episode !== ep.id && (prune || (old.episode !== ep.previous && old.episode !== s.published_episode)))) return
     }
     if (prune) {
       rmSync(path, { force: true })
@@ -160,6 +160,7 @@ export function publishWall(cfg: Cfg, s: State, now: number) {
     try {
       writeFileSync(tmp, JSON.stringify({ ...row, runner_events: ep.events }), { mode: 0o600, flag: 'wx' })
       renameSync(tmp, path)
+      s.published_episode = ep.id
     } finally { rmSync(tmp, { force: true }) }
   } finally { closeSync(lock) }
 }
