@@ -23,21 +23,21 @@ Claude 的 model 切換事實檔（J:495–518,595–608）、TUI 用量選單�
 
 ## 完成後的對照與測試
 
-以下行號對應 telegram-http `00ec980a`、JCS `6d0b5c9`、codex-accounts `68104f0`。R、J、A、P 延用上表記號。W、G、T 分別是 `codex-runner/` 下的 `runner-wall.ts`、`group-probe.ts`、`codex-runner.test.ts`。K 是 JCS 的 `tools/harness/tests/test_usage_wall_runner.py`，Q 是 A 的 `tests/test_poller.py`。
+以下行號對應 telegram-http `f1212372`、JCS `6d0b5c9`、codex-accounts `68104f0`。R、J、A、P 延用上表記號。W、G、T 分別是 `codex-runner/` 下的 `runner-wall.ts`、`group-probe.ts`、`codex-runner.test.ts`。K 是 JCS 的 `tools/harness/tests/test_usage_wall_runner.py`，Q 是 A 的 `tests/test_poller.py`。
 
 | 列 | 結果 | 改後走法 | 回歸測試 |
 |---|---|---|---|
-| 1 偵測進入 | 已補 | R:747、2723，agy.ts:16，W:27–51。讀 CLI 失敗事件的類型、代碼、原因、429、限制時間。即使退出碼為零也能辨認，模型正常答案不參與分類。 | T:3045、3158、3280、3328 |
-| 2 唯一來源 | 已補 | R:1854–1876，W:73–110。每位成員由自己的 runner 決定狀態並發布同格式心跳。usage-wall.ts:69、79、121、250 和 J:417、725、880 消費同一份結果。 | T:3045、3311，usage-wall.test.ts:97，K:48、64、96 |
-| 3 試探 | 已補 | R:1524、1711、1877–1937、2123，G:18–87。保留真人與 Call 立即試，其他新項目距最近拒絕滿一分鐘可試。到點可直接試一件，定時預設 60 秒，即使空佇列也依引擎、模型、登入共用。 | T:2339、2499、2559、2574、2606、3191、3201、3231 |
-| 4 換帳後 | 已補 | W:53、R:1889、1929、1955、2617。啟動 CLI 時先記錄登入檔中繼資料，等待時每秒檢查。重啟、手動切換、舊回合較晚被拒絕都會重新核對。agy 只看自己的檔案。 | T:2440、3045、3071、3141、3158、3246 |
-| 5 自動換帳 | Codex 已補，agy 不適用 | W:114–138、R:1914、2001，A/tools/codex-swap.py:135、300 和 A/tools/codex_quota.py:16、96。拒絕後先查本機備援，換帳後試探。全滿或無法確認就保留原規則，定時再次確認碰限時重查。agy 沒有這份登入或帳號庫。 | T:3093、3109、3141、3219、3361，Q:106–177 |
-| 6 解除 | 已補 | R:1901、2029、2746。真回合須完成且引擎所用的登入、模型、上限事件與拒絕次數相符。空佇列的共用成功可暫時解除，保留誤判保護。 | T:2543、2559、3045、3082、3338 |
-| 7 通知 | 已補 | R:2023–2076、usage-wall.ts:250。每次進入及各次解除各送一則，重送沿用同一收件人與去重鍵。J:880–975 依序轉交 BTCC，續用 F:1541–1566 的重開動態與 blind 呼叫。 | T:2587、3109、3127、3246、3338，K:74、87、110、120 |
-| 8 Onsen 與釘選 | 已有，補 agy 覆蓋 | R:3339、telegram-bridge/agent.ts:131、142、211。兩個引擎都以 `usage_limit` blocker 進入同一釘選，重置時間經過也要等通過試探才移除。 | T:2440、3045，含真正的 pinLine 輸出 |
-| 9 交付 | 已補 | R:1524、1711、1939、2001、2079、2106、2123。拆回合併的工作、附件與 claim。先嘗試本機恢復，再依 take 的轉送設定交付 Call 和 critical。warning、信件、排程、喚醒、真人訊息保留。system-alert.ts:56–67 會抑制牆內逐條 API 錯誤。 | T:2339、2374、2499、2559、3045、3093、3231 |
-| 10 試探失準 | 已補 | G:18，R:1901、1955–1977、2130、2635。共用回覆須正常結束且答 OK。不確定就繼續等。未經真回合確認的成功在 30 分鐘內重遭拒絕，同工作重開一次，再失準進入 `probe_blind`，只認自己的成功。 | T:3082、3169、3293、3328、3338，K:87 |
-| 11 重啟 | 已補 | R:765、1008、1059、1854、2001、2059、3287。舊檔升級、接管兩種 CLI、重查未完成的切換、取回原工作和通知。W:97 七天後移除已解除的公開檔。 | T:2499、2587、2626、3109、3141、3169、3260、3293、3311 |
+| 1 偵測進入 | 已補 | R:747、2738，agy.ts:16，W:27–69。讀 CLI 失敗事件的類型、代碼、原因、429、重置時間。啟動失敗且尚無 session 時也檢查明確的 CLI 額度診斷。即使退出碼為零也能辨認，模型正常答案不參與分類。 | T:3047、3201、3323、3334、3351、3399 |
+| 2 唯一來源 | 已補 | R:1855–1877，W:91–128。每位成員由自己的 runner 決定狀態並發布同格式心跳。usage-wall.ts:69、79、121、250 和 J:417、725、880 消費同一份結果。 | T:3047、3382，usage-wall.test.ts:97，K:48、64、96 |
+| 3 試探 | 已補 | R:1525、1712、1878–1940、2127，G:18–94。保留真人與 Call 立即試，其他新項目距最近拒絕滿一分鐘可試。到點可直接試一件，定時預設 60 秒，即使空佇列也依引擎、模型、登入共用。 | T:2341、2501、2561、2576、2608、3234、3244、3274 |
+| 4 換帳後 | 已補 | W:71、R:1890、1902、1932、1958、2133、2632。啟動 CLI 時先記錄登入檔中繼資料，等待時每秒檢查。重啟、手動切換、舊回合較晚被拒絕都會重新核對。換帳時不用等舊登入的查詢或試探結束。agy 只看自己的檔案。 | T:2442、3047、3073、3143、3160、3186、3201、3289 |
+| 5 自動換帳 | Codex 已補，agy 不適用 | W:132–156、R:1917、2004，A/tools/codex-swap.py:135、300 和 A/tools/codex_quota.py:16、96。拒絕後先查本機備援，換帳後試探。全滿或無法確認就保留原規則，定時再次確認碰限時重查。agy 沒有這份登入或帳號庫。 | T:3095、3111、3143、3262、3432，Q:106–177 |
+| 6 解除 | 已補 | R:1902、2033、2770。真回合須完成且引擎所用的登入、模型、上限事件與拒絕次數相符。空佇列的共用成功可暫時解除，保留誤判保護。 | T:2545、2561、3047、3084、3409 |
+| 7 通知 | 已補 | R:2027–2080、usage-wall.ts:250。每次進入及各次解除各送一則，重送沿用同一收件人與去重鍵。J:880–975 依序轉交 BTCC，續用 F:1541–1566 的重開動態與 blind 呼叫。 | T:2589、3111、3129、3289、3409，K:74、87、110、120 |
+| 8 Onsen 與釘選 | 已有，補 agy 覆蓋 | R:3361、telegram-bridge/agent.ts:131、142、211。兩個引擎都以 `usage_limit` blocker 進入同一釘選，重置時間經過也要等通過試探才移除。 | T:2442、3047，含真正的 pinLine 輸出 |
+| 9 交付 | 已補 | R:1525、1712、1942、2004、2083、2110、2127。拆回合併的工作、附件與 claim。先嘗試本機恢復，再依 take 的轉送設定交付 Call 和 critical。warning、信件、排程、喚醒、真人訊息保留。system-alert.ts:56–67 會抑制牆內逐條 API 錯誤。 | T:2341、2376、2501、2561、3047、3095、3274 |
+| 10 試探失準 | 已補 | G:18，R:1902、1958–1980、2145、2650。共用回覆須正常結束且答 OK。不確定就繼續等。未經真回合確認的成功在 30 分鐘內重遭拒絕，同工作重開一次，再失準進入 `probe_blind`，只認自己的成功。 | T:3084、3212、3364、3399、3409，K:87 |
+| 11 重啟 | 已補 | R:766、1009、1060、1855、2004、2063、3309。舊檔升級、接管兩種 CLI、重查未完成的切換、取回原工作和通知。W:115 七天後移除已解除的公開檔。 | T:2501、2589、2628、3111、3143、3212、3303、3364、3382 |
 | 12 額度站 | 已有，補共用查詢與驗證 | P:370、396、443 以同一組 RPC 讀 Codex 視窗，各帳號列一次並附現用機器。agy 依 `/usage` 的模型群組呈現。既有 PWA 介面可直接沿用。 | Q:69、85、106、178，A/tests/test_browser.py:20、test_site.py:53、185 |
 
 ## 誰決定上限，誰讀取
@@ -56,3 +56,28 @@ runner 才知道哪一個 CLI、哪個登入與哪筆工作被拒絕。工作日
 3. 更新各服務實際引用的整份 telegram-http，保留相對路徑，包含 `usage-wall.ts`、`codex-runner/{codex-runner,agy,runner-wall,group-probe}.ts`。確認各成員能讀到相同的 `USAGE_WALL_DIR`，服務環境能找到 Bun、python3 和對應 CLI。以檔案中繼資料核對 Codex 成員指向同一台的 `~/.codex/auth.json`。
 4. 確認 `ONSEN_OWNER` 指向 Joey 的成員名，或已設定 `CODEX_RUNNER_REPORT_CONVERSATION`。兩者皆無只會記警告及更新狀態。移除過去覆寫成 1800 秒的 `CODEX_RUNNER_WALL_PROBE_S` 才會採用 60 秒。重載共用讀取器的 daemon，再逐一重啟 runner。若只需暫停自動換帳，把 `CODEX_RUNNER_SWAP_TOOL` 設成空字串後重啟 runner。
 5. 用既有狀態、釘選與下一輪額度卡驗收，正常輪詢間隔為 300 秒。不須刪等待檔或執行 `auto` 模擬碰限。回退時先停新版 runner，再還原讀取端。仍有 runner 在寫公開檔時請保留新版 keeper。
+
+## 工作站重測
+
+在本機的 `plugins/telegram-http` 目錄執行。跨庫整合測試需要上述 codex-accounts 副本，會同時啟動兩個 runner 實例、假的 CLI 與實際的本機換帳工具，所有登入均為測試產生的假資料。省略 `CODEX_ACCOUNTS_TEST_REPO` 時只跑本庫的測試。
+
+```bash
+(
+  set -eu
+  T=$(mktemp -d /tmp/rel-XXXX)
+  trap 'rm -r "$T"' EXIT
+  A="$HOME/codex-dev/codex-accounts"
+  J="$HOME/codex-dev/jcs-usage-wall/tools/harness"
+  mkdir -p "$T/home"
+  unset BTCC_URL FLEET_SECRET ONSEN_OWNER ONSEN_CREDENTIAL_FILE ONSEN_BASE AGENT_INBOX_SELF CODEX_HOME CODEX_RUNNER_ROOT USAGE_WALL_DIR
+  export PATH="$HOME/.bun-versions/1.3.11:$PATH"
+  HOME="$T/home" CODEX_ACCOUNTS_TEST_REPO="$A" TMPDIR=$T CRAB_LABS_PLUGINS_ENV=/dev/null ~/.bun-versions/1.3.11/bun test ./codex-runner ./usage-wall.test.ts ./usage-wall.daemon.test.ts ./keepwarm-local.test.ts ./system-alert.test.ts ./watch-verdict.test.ts ./lanes-wo141-wall.test.ts ./lanes-wo141-wall-daemon.test.ts ./lanes-wo175-wall.test.ts
+  HOME="$T/home" TMPDIR=$T CRAB_LABS_PLUGINS_ENV=/dev/null ~/.bun-versions/1.3.11/bun test
+  export TMPDIR="$T" CRAB_LABS_PLUGINS_ENV=/dev/null PYTHONDONTWRITEBYTECODE=1
+  (cd "$A" && python3 -B -m unittest discover -s tests -v && node --check quota-pwa/static/app.js)
+  cd "$J"
+  python3 -B tests/test_usage_wall.py
+  python3 -B tests/test_usage_wall_tmux.py
+  python3 -B -m unittest discover -s tests -p 'test_usage_wall*.py'
+)
+```
