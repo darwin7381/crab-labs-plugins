@@ -25,6 +25,7 @@ run_local() {
     GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file TZ=Asia/Taipei python3 -B "$review/offline.py" "$@"
 }
 group=${1:-all}
+if [[ $group = r4 ]]; then (cd "$plugin" && run_local bun test --timeout 15000 ./runner-round4.test.ts); fi
 if [[ $group = deploy || $group = runner || $group = all ]]; then
  mkdir "$T/prior"
  git -C "$wall" archive 93c31606 'plugins/telegram-http/*.ts' plugins/telegram-http/package.json | tar -x -C "$T/prior"

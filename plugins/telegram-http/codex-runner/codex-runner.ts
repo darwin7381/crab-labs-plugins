@@ -58,7 +58,7 @@
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
 import { personCanProbe, wallKey } from '../usage-wall.ts'
 import { groupProbe } from './group-probe.ts'
-import { installProfile, installSessions, resumeProof, sessionHistory } from './profile.ts'
+import { installProfile, installSessions } from './profile.ts'
 import { exclusive } from './locks.ts'
 import { invalidLoginMessage, turnEvidence } from './turn.ts'
 import { effectiveModel, fingerprint, canRotate, privateHome, privateLogin, modelIdentity, rotate, loginIdentity, loginVersion, newEpisode, publishWall, recordTransition, startupWall, usageWall, providerReset, type Episode } from './runner-wall.ts'
@@ -110,7 +110,7 @@ export type Cfg = {
   /** Codex's own home (CODEX_HOME for the child) and the HOME it runs with; null only for agy */
   codexHome: string | null; childHome: string | null
   /** --setup: initial source for a private login copy */
-  authFrom: string; sessionsFrom?: string; agyHistoryDir?: string
+  authFrom: string; sessionsFrom?: string
   /** WO-243 (Joey TG mnemosyne:334): the fleet's rules every Claude member reads each turn, linked as <root>/AGENTS.md so Codex reads them too
    *  (CODEX_RUNNER_FLEET_RULES, default ~/.claude/CLAUDE.md; off: none) */
   fleetRules?: string | null
@@ -227,7 +227,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
   const legacy = fixed('ONSEN_WORK')
   const owner = fixed('ONSEN_OWNER')?.trim()
   return {
-    sessionsFrom: env.CODEX_RUNNER_SESSIONS_FROM, agyHistoryDir: env.CODEX_RUNNER_AGY_HISTORY_DIR,
+    sessionsFrom: env.CODEX_RUNNER_SESSIONS_FROM,
     engine, agyBin: env.AGY_BIN || 'agy', agent, rowSetting, workRows: legacy?.trim() ? featureOn(false, legacy, agent) : undefined,
     base: ((env.ONSEN_BASE ?? '').trim() || 'https://core.kbro.ai/api/onsen').replace(/\/+$/, ''),
     credentialFile: env.CODEX_RUNNER_CREDENTIAL_FILE || join(home, `.config/mesh/${engine}.credential`),
@@ -490,19 +490,13 @@ export type Job = {
   parts?: Array<{ id: string; mid: string; at: string; text: string; context?: string[] }>
   /** the job's own prompt before other jobs were merged into its run (restored when the run is stopped by the usage limit) */
   own_text?: string
-  /** Read-only migration fields from pre-scratch releases. */
-  wall_probe?: WallProbe
   cli_lock?: string
   attempt?: string; generation?: number; process_start?: string; group?: number
-  continuation?: string
-  resume_from?: number; resume_proof?: string; resume_granted?: boolean
+  review?: { episode?: string; session?: string; effects?: 'used' | 'none' | 'unknown'; tool?: string
+    reported?: boolean; acknowledged?: string }
   workspace?: string; input_files?: string[]; output_owner?: string
   run_auth?: string | null
-  run_model?: string | null; run_config?: string; interrupted?: boolean
-  run_walls?: number
-  run_episode?: string
-  shared_ok?: string
-  wall_fresh?: boolean
+  run_model?: string | null; run_config?: string
   /** Number of forwards shown in this run (older state used true). Later forwards stay for the next run. */
   wall_list?: number | true
   /** WO-237: this job reads the answer to a Call this member made (that Call's id); its reaction goes where that Call was made for */
@@ -1128,7 +1122,7 @@ export class CodexRunner {
       const hit = from ? this.state.jobs.filter(j => (j.state === 'queued' || j.state === 'lookup') && j.source === 'call' && !j.wake && j.caller === from) : []
       const text = `（codex-runner）這一件沒有跑：${from} 在 ${req.at ?? this.iso()} 要求作廢還沒開始的呼叫${req.note ? `（${String(req.note).slice(0, 300)}）` : ''}。`
       for (const j of hit) {
-        if (j.attempt || j.started_at || j.continuation || j.n || j.merged?.length) {
+        if (j.attempt || j.started_at || j.n || j.merged?.length) {
           this.hold(j, '收到取消要求，但已有執行痕跡，請核對進度及結果。')
           this.changed(j)
           continue
@@ -1550,8 +1544,6 @@ export class CodexRunner {
   /** Both pull and take go through here once per new item. A refused job or a renewed claim never comes back as fresh input. */
   private enqueue(j: Job, itemId?: string): void {
     this.fromItem(j, itemId)
-    if (this.state.login_check) delete this.state.login_check.next
-    if (this.walled() && this.state.episode) this.state.episode.expedite = true
     this.state.jobs.push(j)
   }
   /** WO-236 + WO-212: the job a message's work is in (a merged message's is the run it joined) */
@@ -1667,8 +1659,7 @@ export class CodexRunner {
   }
   /** jobs that hold a slot: the Calls taken but not started count, so a Call is taken only when it can start (queued stays Onsen's waiting) */
   private occupiesSlot(j: Job): boolean {
-    return !j.wake && ['lookup','queued','starting','running'].includes(j.state) &&
-      !this.state.jobs.some(x => x.key === j.key && x.state === 'held')
+    return !j.wake && ['lookup','queued','starting','running'].includes(j.state)
   }
   private openSlots(): number { return this.cfg.max - this.state.jobs.filter(j => this.occupiesSlot(j)).length }
   /** CODEX_RUNNER_PRIORITY=1: the slots a person's message, a Call or a mail can take: an alert or a schedule waiting to start holds none of
@@ -1720,6 +1711,7 @@ export class CodexRunner {
       this.items.takeGiven(row.id)
       if (job && runs && OPEN.has(runs.state)) {
         this.log('warn', `item ${row.id} (${job.id}${runs !== job ? ` in ${runs.id}` : ''}) came back waiting (${row.reason ?? change ?? 'its claim lapsed'}): taken again for the same job, no second one`)
+        if (runs.state === 'held') void this.reportHeld(job)
         if (BUSY.has(runs.state)) this.items.report(row.id, 'in_session', { session_id: 'main' })
         this.pump()
         return
@@ -1866,7 +1858,7 @@ export class CodexRunner {
    *  are merged into its newest, never run */
   private collapseQueuedAlerts(): void {
     const byKey = new Map<string, Job[]>()
-    for (const j of this.state.jobs) if (!j.continuation && (j.kind === 'alert' || j.kind === 'scheduled') && j.state === 'queued') {
+    for (const j of this.state.jobs) if ((j.kind === 'alert' || j.kind === 'scheduled') && j.state === 'queued') {
       const k = j.kind === 'alert' ? alertKey(j.text) : j.schedule ? `schedule:${j.schedule}` : null
       if (!k) continue
       const g = byKey.get(k)
@@ -1962,7 +1954,7 @@ export class CodexRunner {
     if (auth && this.state.wall_auth !== undefined && auth !== this.state.wall_auth) return 'probe_after_switch'
     const spec = this.probeTarget()
     if (ep?.model_key && (ep.model_key !== spec.id || ep.config_key && ep.config_key !== spec.revision)) return 'probe_retry'
-    if (ep?.expedite || ep?.restart_job) return 'probe_retry'
+    if (ep?.expedite) return 'probe_retry'
     const reset = Date.parse(this.state.walled_until!)
     if (this.now() >= reset && reset > (Date.parse(ep?.checked_at ?? '') || 0)) return 'probe_after_reset'
     return this.now() >= this.nextWallProbe() ? 'probe_retry' : null
@@ -2016,20 +2008,13 @@ export class CodexRunner {
   private hold(j: Job, why: string): void {
     j.state = 'held'
     j.why = why
-    const ep = this.state.episode
-    if (!this.walled() && ep?.cleared_by === 'probe_retry' && !ep.confirmed_at && j.run_episode === ep.id) {
-      ep.cleared_by = ep.cleared_at = undefined
-      this.state.walled_until = this.iso(this.now() + this.cfg.wallProbeMs)
-      this.state.walled_since = ep.since
-      this.state.wall_last_at = this.iso()
-      this.state.wall_auth = loginIdentity(this.cfg)
-      recordTransition(this.cfg,this.state,this.now())
-      this.armWallCheck()
-    }
+    j.review ??= {}
+    j.updated_at = this.iso()
+    queueMicrotask(() => void this.reportHeld(j))
     this.log('warn', `${j.id}: ${why}`)
     const to = this.cfg.owner ?? this.cfg.rowSetting?.('ONSEN_OWNER')?.trim() ?? this.cfg.wallForward
     const conversation_id = this.cfg.reportConversation
-    if (to || conversation_id) {
+    if (!j.review.episode && (to || conversation_id)) {
       const key = `codex:review:${this.cfg.agent}:${j.id}:${j.attempt ?? j.n ?? 0}`
       const outbox = this.state.wall_notices ??= []
       if (!outbox.some(n => n.idem_key === key)) outbox.push({ ...(to ? { to } : { conversation_id: conversation_id! }),
@@ -2039,86 +2024,72 @@ export class CodexRunner {
     }
     this.closeSpanIfIdle('interrupted')
   }
-  /** The refused jobs keep their claims. Restore each part of a merged run before saving the episode. */
+  private heldSummary(j: Job): string {
+    const review = j.review
+    const tools = review?.effects === 'used' ? '有工具執行紀錄，最後工具 ' + (review.tool ?? '不明')
+      : review?.effects === 'none' ? '未見工具執行' : '無法確定是否執行過工具'
+    const ref = [j.id, j.call_id && 'Call ' + j.call_id, j.item_id && 'Item ' + j.item_id, j.message_id && '訊息 ' + j.message_id].filter(Boolean).join(' / ')
+    return ref + '，session ' + (review?.session ?? this.state.sessions[j.key]?.session_id ?? j.key) + '，' + tools
+  }
+  // Item v1 has no input_required outcome. "stuck" retains the claim.
+  // A take Call receives a result only. A pull Call needs a terminal state.
+  private async reportHeld(j: Job) {
+    if (this.stopped || !j.review || this.reporting.has(j.id) || !this.save()) return
+    this.reporting.add(j.id)
+    try {
+      const note = 'input_required · ' + j.why + '。' + this.heldSummary(j)
+      if (j.item_id && this.items.owns(j.item_id)) this.items.report(j.item_id,'stuck',{note})
+      if (!j.call_id || j.review.reported) return
+      const result = await this.put(j, this.takeCall(j) ? 'input_required' : 'failed',
+        {outcome:'input_required',body:{format:'markdown',text:note}})
+      if (result === 'ok' || result === 'gone') {
+        j.review.reported = true
+        this.save()
+      } else this.later(this.cfg.retryMs, () => void this.reportHeld(j))
+    } finally { this.reporting.delete(j.id) }
+  }
+  private interrupt(j: Job, episode?: string) {
+    const ev = j.dir && j.n ? (this.cfg.engine === 'agy' ? readAgyEvents : readEvents)(
+      join(j.dir,'.codex-runner','run-' + j.n + '.jsonl')) : null
+    const parts = this.participants(j)
+    for (const x of parts.length ? parts : [j]) {
+      x.review = {episode,session:ev?.session ?? j.resumed ?? undefined,effects:ev?.effects,tool:ev?.lastTool}
+      this.hold(x, '撞到用量上限中斷')
+    }
+  }
   private hitWall(j: Job, until: number, resetKnown: boolean): void {
-    j.interrupted = true
-    const first = !this.walled()
+    this.enterLimit(j,until,resetKnown,true)
+  }
+  private enterLimit(j: Job | undefined, until: number, resetKnown: boolean, interrupted: boolean) {
+    const s = this.state, first = !this.walled()
     const iso = new Date(until).toISOString()
-    if (j.state === 'held' || j.continuation) {
-      if (j.state !== 'held') j.state = 'queued'
-      j.wall_probe = undefined
-      j.wall_fresh = undefined
-      j.progress_sent = undefined
-      j.ended_at = undefined
-    } else {
-      const back = [j, ...(j.merged ?? []).map(id => this.state.jobs.find(y => y.id === id)).filter((x): x is Job => !!x)]
-      if (j.parts) { // mergeQueued appended each of the other messages' attachments in order
-        const appended = back.slice(1).reduce((n, x) => n + x.attachments.length, 0)
-        j.attachments = j.attachments.slice(0, j.attachments.length - appended)
-      }
-      for (const x of back) {
-        x.state = 'queued'; x.merged_into = undefined; x.why = undefined; x.outcome = undefined; x.timed_out = undefined
-        x.ended_at = undefined; x.progress_sent = undefined
-        if (x.own_text !== undefined) { x.text = x.own_text; x.own_text = undefined }
-        x.wall_probe = undefined; x.wall_fresh = undefined; x.wall_list = undefined; x.updated_at = this.iso()
-      }
-      j.merged = undefined; j.parts = undefined
-    }
-    const s = this.state, prior = s.episode
-    const current = loginIdentity(this.cfg)
-    const same = prior && j.run_episode === prior.id && j.run_walls === prior.walls
-    const provisional = same && (j.shared_ok ?? (prior.cleared_by === 'probe_retry' && !prior.confirmed_at ? prior.cleared_at : null))
-    j.shared_ok = undefined
-    // Another session may have already proved the replacement login. A
-    // delayed refusal belongs to the old login, including its reset time.
-    if (j.run_auth === undefined || j.run_model === undefined || j.generation === undefined) {
-      // Pre-upgrade work has no trustworthy launch identity. Only a
-      // side-effect-free probe can give evidence about the current login.
-      if (j.state !== 'held') this.hold(j, '舊工作缺少啟動時的登入或模型資料，請核對進度。')
-      this.changed(j)
-      if (this.walled() && !this.stopped) void this.checkGroup()
-      return
-    }
-    // An already confirmed scratch recovery can cover an earlier refusal
-    // whose CLI just exited. An unrelated successful work item cannot.
-    if (first && prior?.confirmed_at && !same && j.generation < (s.generation ?? 0)
-        && j.run_auth === current && j.run_model === prior.model_key) {
-      this.changed(j)
-      this.pump()
-      return
-    }
-    const reopen = prior && provisional
-    if (reopen) {
-      prior.reopened++
-      prior.cleared_at = prior.cleared_by = undefined
-      s.walled_since = prior.since
-      // A CLI turn is a fresh process. Relaunch it once on the same
-      // conversation, preserving attachments, the claim and session id.
-      if (prior.restarted_at) prior.blind_at = this.iso()
-      else { prior.restarted_at = this.iso(); prior.expedite = true }
-    } else if (first) {
-      const ep = newEpisode(this.cfg.agent, this.iso(), j.attempt ?? j.id + ':' + j.n)
+    if (first) {
+      const ep = newEpisode(this.cfg.agent,this.iso(),interrupted ? j?.attempt : undefined)
       ep.previous = s.episode?.id
       ep.events = s.episode?.events ?? []
       s.episode = ep
       s.walled_since = ep.since
     }
+    const ep = s.episode!
+    if (interrupted && j) this.interrupt(j,ep.id)
+    const target = effectiveModel(this.cfg,j?.dir,!!j?.dev)
+    if (j && !(ep.targets ??= []).includes(j.id)) ep.targets.push(j.id)
+    ep.approvals = {}
     s.walled_until = iso
     s.walled_note = 'usage_limit'
     s.wall_last_at = this.iso()
-    s.wall_auth = j.run_auth
+    s.wall_auth = interrupted && j ? j.run_auth ?? null : loginIdentity(this.cfg)
     s.generation = (s.generation ?? 0) + 1
-    s.episode!.walls++
-    s.episode!.refused_job = j.id
-    s.episode!.model_key = j.run_model ?? undefined
-    s.episode!.config_key = j.run_config
-    s.episode!.reset = resetKnown ? until / 1000 : undefined
-    const switched = this.wallDue() === 'probe_after_switch'
-    if (canRotate(this.cfg, s.wall_auth) && j.run_model === this.probeTarget().id) s.episode!.pending = true
-    if (!s.episode!.pending || this.state.jobs.some(x => x.state === 'running')) this.tellWall(switched ? '登入已變更，立即重試。' : '')
+    ep.walls++
+    ep.refused_job = j?.id
+    ep.model_key = interrupted ? j?.run_model ?? undefined : target.id
+    ep.config_key = interrupted ? j?.run_config : target.revision
+    ep.reset = resetKnown ? until / 1000 : undefined
+    ep.pending = canRotate(this.cfg, s.wall_auth) && target.id === ep.model_key
+    this.tellWall()
     this.closeSpanIfIdle('interrupted')
-    this.log('warn', `${j.id}: usage limit: waiting, reset ${iso}, next timed probe ${this.iso(this.nextWallProbe())}`)
-    if (first || reopen) this.transition()
+    this.log('warn', `${j?.id ?? "probe"}: usage limit: waiting, reset ${iso}, next timed probe ${this.iso(this.nextWallProbe())}`)
+    if (first) this.transition()
     else { this.changed(); this.publishWall() }
     if (this.stopped) return
     this.armWallCheck()
@@ -2132,7 +2103,7 @@ export class CodexRunner {
     if (this.stopped || !this.save()) return
     if (ep.pending) {
       if (s.login_check || this.checkingLogin) return
-      if (this.state.jobs.some(j => j.state === 'starting' || j.state === 'running') || this.checking) return
+      if (this.procs.size || this.state.jobs.some(j => j.state === 'running') || this.checking) return
       const refused = s.wall_auth
       if (this.rotating?.ep === ep && this.rotating.refused === refused) return
       const attempt = this.rotating = { ep, refused }
@@ -2152,7 +2123,7 @@ export class CodexRunner {
       this.log('info', `local account check: ${outcome}`)
       this.changed()
     }
-    if (this.cfg.wallForward && !ep.expedite && !ep.restart_job && this.wallDue() !== 'probe_after_switch') await this.forwardQueued()
+    if (this.cfg.wallForward && !ep.expedite && this.wallDue() !== 'probe_after_switch') await this.forwardQueued()
     if (this.stopped) return
     queueMicrotask(() => this.pump())
     if (this.take?.canReceive) this.peek?.reset()
@@ -2161,7 +2132,7 @@ export class CodexRunner {
     const s = this.state, ep = s.episode!
     if (ep.told) return
     ep.told = true
-    this.wallNotice('enter', `⚠️ ${this.cfg.agent} 的 ${this.name} 用量到上限了。${note}工作已保留，預計台北時間 ${taipei(s.walled_until!)} 重試。新訊息和 Call 也會觸發重試。`)
+    this.wallNotice('enter', `⚠️ ${this.cfg.agent} 的 ${this.name} 用量到上限了。${note}中斷工作不會自動重做。新工作等待解除，將定時試探，預估重置時間為台北時間 ${taipei(s.walled_until!)}。`)
   }
   private clearWall(): void {
     const s = this.state, ep = s.episode!
@@ -2169,12 +2140,14 @@ export class CodexRunner {
     s.observed_login = loginIdentity(this.cfg)
     ep.cleared_by = 'probe_retry'
     ep.cleared_at = this.iso()
-    ep.confirmed_at = undefined
+    ep.confirmed_at = ep.cleared_at
     ep.blind_at = undefined
-    ep.restart_job = undefined
     clearTimeout(this.wallTimer)
     s.walled_until = s.walled_since = s.walled_note = s.wall_last_at = s.wall_auth = null
-    for (const x of s.jobs) { x.wall_probe = undefined; x.wall_fresh = undefined }
+    const interrupted = s.jobs.filter(j => j.review?.episode === ep.id)
+    this.wallNotice('clear', [`✅ ${this.cfg.agent} 的 ${this.name} 用量上限解除，已恢復處理排隊的工作。`,
+      ...interrupted.map(j => this.heldSummary(j)),
+      ...(interrupted.length ? ['以上工作撞到用量上限中斷。請核對已完成的操作，再決定是否重送。'] : [])].join('\n'))
     this.transition()
     if (this.take?.canReceive) this.peek!.reset()
   }
@@ -2283,8 +2256,6 @@ export class CodexRunner {
   }
 
   private async forwardRow(row: InboxItem): Promise<void> {
-    const { t } = this.sessionThread({payload:row.payload, refs:Object.fromEntries((row.refs ?? []).map(x=>[x.kind,x.value]))})
-    if (this.state.jobs.some(j => j.key === 't:'+t && (j.state === 'held' || j.continuation && OPEN.has(j.state)))) return
     if (!(await this.takeRows([row])).has(row.id)) return
     const given = this.items.takeGiven(row.id) ?? row
     await this.forwardOne(given.id, given.from, given.kind, given.call_id ?? null, given.created_at ?? this.iso(),
@@ -2365,7 +2336,7 @@ export class CodexRunner {
   /** CODEX_RUNNER_WALL_FORWARD, when the limit is hit: the Calls and alerts already taken and waiting to start go on too (the member's own wakes,
    *  schedules and mail stay) */
   private async forwardQueued(): Promise<void> {
-    const pending = this.state.jobs.filter(y => y.state === 'queued' && !y.continuation && !y.merged?.length && !this.forwarding.has(y.id) && !this.sessionOwner(y)
+    const pending = this.state.jobs.filter(y => y.state === 'queued' && !y.merged?.length && !this.forwarding.has(y.id)
       && y.item_id && y.call_id && !y.wake && !y.mail && (this.turnKind(y) === 'call' || (y.kind === 'alert' && critical(y.own_text ?? y.text))))
     // More than one run can hit the first wall. Reserve the whole batch before the first network wait.
     for (const x of pending) this.forwarding.add(x.id)
@@ -2381,10 +2352,6 @@ export class CodexRunner {
   }
   // ---------------------------------------------------------------- at most N at once, one per conversation
   busy(): Job[] { return this.state.jobs.filter(j => BUSY.has(j.state)) }
-  private sessionOwner(j: Job): Job | undefined {
-    return this.state.jobs.find(x => x !== j && x.key === j.key &&
-      (x.state === 'held' || (OPEN.has(x.state) && (x.interrupted || x.continuation))))
-  }
   private pollProfiles() {
     this.pump()
     this.later(2000, () => this.pollProfiles())
@@ -2499,19 +2466,6 @@ export class CodexRunner {
     const ep = this.state.episode
     if (this.walled()) {
       if (!ep || codexHomeReady(this.cfg)) return
-      if (ep.restart_job) {
-        const old = this.state.jobs.find(j => j.id === ep.restart_job)
-        if (old?.state === 'queued' && old.item_id && !this.items.owns(old.item_id))
-          this.hold(old,'接續工作的領取權已失效，請核對。')
-        ep.restart_job = undefined
-        ep.expedite = true
-        this.changed(old)
-      }
-      // Older releases marked the *job* as a probe. Consume the hint only.
-      for (const j of this.state.jobs) if (j.state === 'queued' && (j.wall_probe || j.wall_fresh)) {
-        ep.expedite = true
-        j.wall_probe = j.wall_fresh = undefined
-      }
       if (ep.pending) { if (!this.rotating) void this.resolveWall(); return }
       if (this.wallDue()) void this.checkGroup()
       return
@@ -2530,7 +2484,7 @@ export class CodexRunner {
       && (!this.take || this.take.canReceive || this.legacyOn)
     for (const j of order) {
       if (free <= 0) break
-      if (!canOffer(j) || this.sessionOwner(j)) continue
+      if (!canOffer(j)) continue
       keys.add(j.key)
       free--
       void this.begin(j)
@@ -2553,7 +2507,7 @@ export class CodexRunner {
   /** CODEX_RUNNER_WAKE=1: every wake of this session still queued joins this run (a Claude agent reads the notifications that came in during its
    *  turn at once): one run, each ended or overdue job its own section, in the order they came */
   private mergeWakes(j: Job): void {
-    const more = this.state.jobs.filter(x => x !== j && !x.interrupted && !x.continuation && !x.merged?.length && x.wake && x.key === j.key && x.state === 'queued')
+    const more = this.state.jobs.filter(x => x !== j && !x.merged?.length && x.wake && x.key === j.key && x.state === 'queued')
     if (!more.length) return
     const body = (t: string) => t.endsWith(WAKE_FOOTER) ? t.slice(0, -WAKE_FOOTER.length).trimEnd() : t
     j.own_text ??= j.text
@@ -2568,7 +2522,7 @@ export class CodexRunner {
   /** CODEX_RUNNER_MERGE_CALLS=1: the Calls of this session still queued join this run, in the order they came, each its own section; each is
    *  answered with this run's last message (report: its result, its reply, its Item) */
   private mergeCalls(j: Job): void {
-    const more = this.state.jobs.filter(x => x !== j && !x.interrupted && !x.continuation && !x.merged?.length && x.key === j.key && x.state === 'queued' && j.caller && j.caller === x.caller && this.mergeable(x))
+    const more = this.state.jobs.filter(x => x !== j && !x.merged?.length && x.key === j.key && x.state === 'queued' && j.caller && j.caller === x.caller && this.mergeable(x))
     if (!more.length) return
     const head = (x: Job) => `── ${x.caller ?? '?'}${x.call_id ? `（Call ${x.call_id}` : '（'}，${x.received_at.slice(11, 16)}Z）──`
     j.own_text ??= j.text
@@ -2624,7 +2578,7 @@ export class CodexRunner {
   private async mergeTurn(j: Job): Promise<void> {
     await this.pullLow(j)
     if (this.cfg.priority) this.collapseQueuedAlerts()
-    const more = this.state.jobs.filter(x => x !== j && !x.interrupted && !x.continuation && !x.merged?.length && x.key === j.key && x.state === 'queued'
+    const more = this.state.jobs.filter(x => x !== j && !x.merged?.length && x.key === j.key && x.state === 'queued'
       && !!j.caller && x.caller === j.caller && !x.attachments.length && !j.attachments.length && this.turnKind(x))
     if (!more.length) return
     const kinds = ['call', 'wake', 'schedule', 'alert'] as const
@@ -2662,7 +2616,7 @@ export class CodexRunner {
   private async authorized(rows: Array<Pick<Job, 'item_id' | 'call_id' | 'wake'>>, result?: { text: string; applied: boolean }): Promise<boolean> {
     return !!(await this.leaseGuard(rows, result))?.()
   }
-  private async leaseGuard(rows: Array<Pick<Job, 'item_id' | 'call_id' | 'wake'>>, result?: { text: string; applied: boolean }): Promise<(() => boolean) | null> {
+  private async leaseGuard(rows: Array<Pick<Job, 'item_id' | 'call_id' | 'wake'>>, result?: { text: string; applied: boolean }): Promise<((() => boolean) & {deadline:number}) | null> {
     const mode = this.take
     if (!rows.length || this.stopped || (mode && !mode.canReceive && !this.legacyOn)) return null
     const listed = !!mode?.canReceive
@@ -2699,16 +2653,31 @@ export class CodexRunner {
           result.applied = true
         }
       }
-      if (x.item_id) return listed ? this.items.verifyLease(x.item_id, mode!) : null
+      if (x.item_id) return listed ? this.items.verifyLease(x.item_id, mode!, events => {
+        const rec = this.items.rec(x.item_id!)!
+        const job = 'id' in x ? x as Job : undefined
+        const started = events.filter(e => e.kind === 'in_session')
+        // The gate may only consume the marker acknowledged for this journal.
+        // A lease transfer never grants permission to repeat an earlier run.
+        if (events.some(e => e.kind === 'stuck') || started.some(e => e.claim_id !== rec.claim || !rec.marker || e.note !== rec.marker)) {
+          if (job && job.state === 'starting') {
+            for (const part of rows) if ('id' in part) this.hold(part as Job,'先前的 connector 已接手這件工作，請核對進度，勿自動重送。')
+            this.changed(job)
+          }
+          return false
+        }
+        return !job?.pid || started.length > 0
+      }) : null
       if (listed && x.call_id && !x.wake) return null
-      return () => true
+      return Object.assign(() => true, {deadline:Infinity})
     }))
-    return () => !this.stopped && (listed ? !!mode?.canReceive : !mode || (this.legacyOn && !mode.canReceive))
-      && guards.every(test => test?.())
+    const deadline = Math.min(...guards.map(g => g?.deadline ?? 0))
+    return Object.assign(() => !this.stopped && (listed ? !!mode?.canReceive : !mode || (this.legacyOn && !mode.canReceive))
+      && guards.every(test => test?.()), {deadline})
   }
 
   private deferLaunch(j: Job): void {
-    if (this.stopped) return
+    if (this.stopped || j.state === 'held') return
     j.state = 'queued'
     this.deferred.add(j.id)
     this.closeSpanIfIdle('interrupted')
@@ -2718,23 +2687,17 @@ export class CodexRunner {
 
   /** accept → folder and attachments → running → codex */
   private async begin(j: Job): Promise<void> {
-    if (j.continuation && !this.canContinue(j)) {
-      this.hold(j,'無法核對原對話的歷史、程式版本或接續次數，請核對已執行的操作。')
-      this.changed(j)
-      return
-    }
     j.state = 'starting'
-    // A rejected turn keeps its own inputs and its place in the conversation.
-    if (!j.merged?.length && !j.continuation && !j.interrupted && j.source === 'person') this.mergeQueued(j)
-    if (!j.merged?.length && !j.continuation && !j.interrupted && this.cfg.mergeCalls && this.turnKind(j)) await this.mergeTurn(j)
-    if (!j.continuation && this.state.wall_forwarded?.length && !j.interrupted) {
+    if (!j.merged?.length && j.source === 'person') this.mergeQueued(j)
+    if (!j.merged?.length && this.cfg.mergeCalls && this.turnKind(j)) await this.mergeTurn(j)
+    if (this.state.wall_forwarded?.length) {
       const w = this.state.wall_forwarded
       j.own_text ??= j.text
       j.text = [`〔你的 ${this.name} 用量到上限那段時間（到 ${w[0]!.until}），runner 把 ${w.length} 件轉給 ${w[0]!.to} 處理〕`,
         ...w.map(f => `- ${f.at.slice(0, 16).replace('T', ' ')}Z ${f.from} 的${f.kind === 'alert' ? '警報' : '呼叫'}${f.call_id ? ` Call ${f.call_id}` : ''}：${f.line}`), '', j.text].join('\n')
       j.wall_list = w.length
     }
-    else if (j.wake && !j.merged?.length && !j.continuation && !j.interrupted) this.mergeWakes(j)
+    else if (j.wake && !j.merged?.length) this.mergeWakes(j)
     const participants = this.participants(j)
     if (!participants.length) {
       this.hold(j, '合併工作紀錄不完整，請核對所有參與工作的領取權。')
@@ -2774,12 +2737,12 @@ export class CodexRunner {
         const rules = join(this.cfg.root, 'GEMINI.md'), here = join(j.dir, 'GEMINI.md')
         try { if (existsSync(rules) && !existsSync(here)) symlinkSync(relative(j.dir, rules), here) } catch (e) { this.log('warn', `${j.id}: GEMINI.md not linked into ${conv.dir}: ${e}`) }
       }
-      if (!j.continuation && !j.input_files) await this.fetchAttachments(j)
+      if (!j.input_files) await this.fetchAttachments(j)
       const ask = devAsk(j.own_text ?? j.text)
-      if (ask && !j.dev && !j.continuation) this.prepareDev(j, ask)                              // the clone and its branch, before Codex starts (it never pushes)
+      if (ask && !j.dev) this.prepareDev(j, ask)                              // the clone and its branch, before Codex starts (it never pushes)
       conv.runs++
       j.n = conv.runs
-      j.resumed = j.continuation ?? conv.session_id
+      j.resumed = conv.session_id
       j.started_at = this.iso()
       if (this.stopped) return                                      // stopping: still 'starting' on disk, verified on recovery
       const notReady = codexHomeReady(this.cfg)                     // Codex's own home missing: this item fails with the note, never runs elsewhere
@@ -2789,6 +2752,7 @@ export class CodexRunner {
       }
       else void this.facts(j, ['in_session', 'seen'])
       if (this.stopped) return
+      if (this.walled() || this.state.login_check) return this.deferLaunch(j)
       this.spawnRun(j)
     } catch (e) {
       this.log('error', `${j.id}: could not start: ${e instanceof Error ? e.message : e}`)
@@ -2840,6 +2804,7 @@ export class CodexRunner {
       this.log('warn', `${j.id}: mail #${m.id} not opened (${r ? `HTTP ${r.status}` : 'no answer'}); asked again in ${Math.round(wait / 100) / 10} s, nothing runs before`)
       await new Promise(res => setTimeout(res, wait))
       if (this.stopped) return 'stopped'
+      if (this.walled() || this.state.login_check) { this.deferLaunch(j); return 'stopped' }
     }
   }
   /** WO-236 (Joey TG mnemosyne:288; a Claude member reads everything that came in during its turn at once): the person messages of this
@@ -2850,7 +2815,7 @@ export class CodexRunner {
     const more: Job[] = []
     for (const x of this.state.jobs) {
       if (x === j || x.state !== 'queued' || x.source !== 'person' || x.key !== j.key) continue
-      if (x.interrupted || x.continuation || x.merged?.length || x.attachments.length) break
+      if (x.merged?.length || x.attachments.length) break
       more.push(x)
     }
     if (!more.length) return
@@ -2990,7 +2955,7 @@ export class CodexRunner {
    *  --json, -o and -i after its name; -s and -C only before it). `--` keeps the text from being read as one more image (-i takes several). */
   argv(j: Job): string[] {
     const out = ['--json', '-o', join(j.dir!, `last-${j.n}.txt`)]
-    const imgs = (j.continuation ? [] : j.images ?? []).flatMap(p => ['-i', p])
+    const imgs = (j.images ?? []).flatMap(p => ['-i', p])
     // a person's message may have no text (a photo with no caption); one with neither text nor attachments says its kind
     const head = j.text.trim() || (j.source === 'person' && !j.attachments.length ? `（一則沒有文字的 ${j.kind ?? 'text'} 訊息）` : '（只有附件）')
     const brief = j.dev ? [this.devBrief(j), ''] : []
@@ -2998,10 +2963,11 @@ export class CodexRunner {
       ? [`（這段時間收到 ${j.parts.length} 則，照時間排；全部看完，回一則答案，每一則都要回應到）`,
         ...j.parts.flatMap(p => ['', `[${taipei(p.at)} 訊息 ${p.mid}]`, p.text.trim() || '（只有附件）', ...(p.context ?? [])])]
       : [head, ...(j.context?.length ? ['', ...j.context] : [])]
-    const text = j.continuation ? '上次因用量上限中斷。先檢查已完成的操作與結果，不要重做，接著完成未做完的部分。若無法確認，請先回報。'
-      : [...brief, ...body, ...(j.notes?.length ? ['', ...j.notes.map(n => `（${n}）`)] : [])].join('\n')
+    const reminders = this.state.jobs.filter(x => x.key === j.key && x.state === 'held' && x.why === '撞到用量上限中斷' && !x.review?.acknowledged)
+      .map(x => '這個對話裡有一件先前撞上限中斷、還沒處理的工作：' + this.heldSummary(x) + '。等主人決定是否重送，請勿自行接續。')
+    const text = [...reminders,...brief,...body,...(j.notes?.length ? ['', ...j.notes.map(n => `（${n}）`)] : [])].join('\n')
     const spec = effectiveModel(this.cfg,j.dir,!!j.dev)
-    if (this.cfg.engine === 'agy') return agyArgv(j.dir!, j.resumed ?? null, spec.model, spec.effort, text, j.continuation ? [] : j.images ?? [], this.cfg.sandbox === 'danger-full-access')
+    if (this.cfg.engine === 'agy') return agyArgv(j.dir!, j.resumed ?? null, spec.model, spec.effort, text, j.images ?? [], this.cfg.sandbox === 'danger-full-access')
     const model = [...(spec.valid && spec.model ? ['-m', spec.model] : []),
       ...(spec.valid && spec.provider ? ['-c','model_provider='+JSON.stringify(spec.provider)] : []), ...(spec.valid && spec.effort ? ['-c','model_reasoning_effort='+JSON.stringify(spec.effort)] : []),
       ...(j.dev ? ['-c', 'sandbox_workspace_write.network_access=true'] : [])]   // #dev: 127.0.0.1 and the throwaway PG (it opens the internet too)
@@ -3082,8 +3048,6 @@ export class CodexRunner {
     const model = effectiveModel(this.cfg,j.dir,!!j.dev)
     j.run_model = model.id
     j.run_config = model.revision
-    j.run_walls = this.state.episode?.walls
-    j.run_episode = this.state.episode?.id
     if (!this.save()) return
     const child = spawn('python3', ['-I', '-B', join(import.meta.dir, 'runner-gate.py'), attempt],
       { cwd: j.dir!, detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: { ...this.childEnv(j),
@@ -3132,33 +3096,26 @@ export class CodexRunner {
         if (this.stopped || j.attempt !== attempt || j.state !== 'starting') return abort()
         if (!valid?.() || !ownsProcess(j) || j.run_auth !== loginIdentity(this.cfg) || j.run_config !== effectiveModel(this.cfg,j.dir,!!j.dev).revision) {
           this.procs.delete(j.id)
+          j.pid = null
           this.deferLaunch(j)
           child.stdin.destroy()
           return
         }
-        if (j.continuation && !this.canContinue(j)) {
-          this.procs.delete(j.id)
-          this.hold(j,'接續前歷史或對話已變動，請核對。')
-          this.changed(j)
-          child.stdin.destroy()
-          return
-        }
         j.state = 'running'
-        if (j.continuation) j.resume_granted = true
         this.changed(j)
         if (this.stopped) return abort()
         // The journal fsync may have used up a short lease.
         if (!valid() || !ownsProcess(j) || this.walled() || this.state.login_check || this.state.observed_login !== j.run_auth) {
           this.procs.delete(j.id)
-          if (j.continuation) {
-            this.hold(j,'放行時租約失效，請核對接續狀態。')
-            this.changed(j)
-          } else this.deferLaunch(j)
+          j.pid = null
+          this.deferLaunch(j)
           child.stdin.destroy()
           return
         }
         const argv = [this.cfg.engine === 'agy' ? this.cfg.agyBin : this.cfg.codexBin, ...this.argv(j)]
-        child.stdin.end(JSON.stringify({ attempt, output: join(meta, `run-${j.n}.jsonl`), argv }) + '\n')
+        const ttl = Math.min(30_000, valid.deadline - performance.now())
+        child.stdin.end(JSON.stringify({ attempt, deadline:msg.clock + ttl / 1000,
+          limit:this.limit(j)/1000, grace:this.cfg.killGraceMs/1000, output: join(meta, `run-${j.n}.jsonl`), argv }) + '\n')
         this.stats.runs++
         this.armTimeout(j)
         if (this.cfg.progress && j.source === 'person' && j.conversation_id) this.watchProgress(j, j.n)
@@ -3238,7 +3195,7 @@ export class CodexRunner {
         code = exit.status < 0 ? 128 - exit.status : exit.status
         if (!signal && exit.status < 0) signal = 'SIG' + -exit.status
       } catch {
-        if (!j.timed_out) {
+        {
           this.procs.delete(j.id)
           this.hold(j, 'CLI 已釋放鎖，但缺少可信的退出紀錄，請核對。')
           this.changed(j)
@@ -3270,7 +3227,7 @@ export class CodexRunner {
     if (!wall && !ev.ambiguous && !ev.started && !ev.completed && !ev.session && !signal && code !== 0 && !j.timed_out)
       wall = startupWall(startup, this.now())
     // #dev (Chiron mesh 13257): the first time its limit stops it, it goes on once in the same session instead of failing
-    if (!wall && !j.continuation && j.timed_out && j.dev && !j.dev.continued && !j.why && conv) {
+    if (!wall && j.timed_out && j.dev && !j.dev.continued && !j.why && conv) {
       j.dev.continued = true
       j.first_started_at ??= j.started_at
       j.timed_out = false
@@ -3292,42 +3249,13 @@ export class CodexRunner {
     const loginFailed = ev.invalidLogin || (!ev.started && !ev.completed && code !== 0 && invalidLoginMessage(startup))
     const repeated = loginFailed && j.run_auth && this.state.repaired_login === j.run_auth
     if (loginFailed && j.run_auth === loginIdentity(this.cfg)) this.invalidLogin(j.id)
-    if ((j.continuation && (ev.session !== j.continuation || !ev.completed || !last || !!signal || !!j.timed_out
-          || !!j.why || (code !== null && code !== 0))) || (j.resumed && ev.session && ev.session !== j.resumed)
+    if (wall) return this.hitWall(j, wall, providerReset(ev.error, this.now()) !== null)
+    if (loginFailed || (j.resumed && ev.session && ev.session !== j.resumed)
         || (ev.effects === 'used' && !ev.terminal && !j.timed_out)) {
-      this.hold(j, '無法確認 CLI 已接續原本的對話，請核對先前操作與執行結果。')
+      this.hold(j, repeated ? '重取後登入仍失效，請核對工作進度。' : loginFailed ? '登入中斷，請核對先前的操作。' : '無法確認原本的對話或執行結果，請核對。')
       this.changed(j)
       this.pump()
       return
-    }
-    if (loginFailed) {
-      if (repeated) {
-        this.hold(j,'取回原帳號並試探後工作仍被拒絕，請核對帳號庫與工作進度。')
-        this.changed(j)
-        this.pump()
-        return
-      }
-      j.interrupted = true
-      if (ev.effects !== 'none') this.bindContinuation(j,ev.session)
-      if (ev.ambiguous || (ev.effects !== 'none' && !this.canContinue(j))) {
-        this.hold(j,'登入中斷，無法確認原對話或已執行的操作，請核對。')
-      } else {
-        j.state = 'queued'
-        j.ended_at = undefined
-        j.progress_sent = undefined
-      }
-      this.changed(j)
-      this.pump()
-      return
-    }
-    if (wall) {
-      if (ev.effects !== 'none' && !j.continuation) {
-        // A resumed command is still a new user turn. A possible side
-        // effect binds *all* merged jobs to this one continuation.
-        this.bindContinuation(j, ev.session)
-        if (!j.continuation) this.hold(j, '用量中斷，找不到可接續的對話。請先核對已執行的操作，避免重做。')
-      }
-      return this.hitWall(j, wall, providerReset(ev.error, this.now()) !== null)
     }
     const adopted = code === null && signal === null && !j.why
     const incomplete = (!ev.completed && !ev.failed) || (ev.completed && !last) || (agy && ev.error === 'missing agy result')
@@ -3347,14 +3275,6 @@ export class CodexRunner {
       this.state.verified_at = this.now() / 1000
       this.state.verified_model = j.run_model ?? undefined
       this.state.verified_account = j.run_auth
-      const ep = this.state.episode
-      const same = ep && ep.id === j.run_episode && ep.walls === j.run_walls
-      if (same && !this.walled() && (!ep.model_key || j.run_model === ep.model_key) && ep.cleared_by === 'probe_retry' && !ep.confirmed_at) {
-        ep.confirmed_at = this.iso()
-        this.wallNotice('clear', `✅ ${this.cfg.agent} 的 ${this.name} 用量上限解除，已恢復處理排隊的工作。`)
-        this.changed()
-        this.publishWall()
-      }
     }
     if (ok) {
       if (j.wall_list) this.state.wall_forwarded = j.wall_list === true ? [] : this.state.wall_forwarded?.slice(j.wall_list)
@@ -3533,7 +3453,7 @@ export class CodexRunner {
   /** WO-212: the job is over (its Call's result, its reply, its answer all landed first): its Item completed, once. A failed run is a
    *  completed Item too (ruling 58: the Call's result says failed) */
   private itemDone(j: Job): void {
-    if (!j.item_id || this.items.ended(j.item_id)) return
+    if (j.review || j.state === 'held' || !j.item_id || this.items.ended(j.item_id)) return
     if (!this.items.report(j.item_id, 'completed', j.answer_mid ? { response_message_ids: [j.answer_mid] } : {}))
       this.log('warn', `${j.id}: item ${j.item_id} is not held now (its claim lapsed): completed when it is taken again`)
   }
@@ -3891,19 +3811,6 @@ export class CodexRunner {
   }
 
   // ---------------------------------------------------------------- restart
-  private bindContinuation(j: Job, session: string | null) {
-    if (!session || !j.dir || !j.n || this.state.sessions[j.key]?.session_id !== session) return
-    j.continuation = session
-    j.resume_from = j.n
-    j.resume_proof = resumeProof(this.cfg,session,j.dir,j.n) ?? undefined
-  }
-
-  private canContinue(j: Job): boolean {
-    return !!(j.continuation && j.dir && j.resume_from && !j.resume_granted && j.resume_proof &&
-      this.state.sessions[j.key]?.session_id === j.continuation &&
-      resumeProof(this.cfg,j.continuation,j.dir,j.resume_from) === j.resume_proof)
-  }
-
   private ownerOf(j: Job): string {
     return fingerprint(JSON.stringify([this.cfg.agent,j.id,j.call_id,j.caller,j.conversation_id,j.key,j.workspace]))
   }
@@ -3929,20 +3836,6 @@ export class CodexRunner {
     return jobOutputs(j.dir, j.input_files ?? [], !!j.dev)
   }
 
-  /** Older versions unconditionally requeued refused attempts. Inspect
-   * their stream before granting a retry or considering forwarding. */
-  private migrateRetry(j: Job): void {
-    if (j.continuation && !j.resume_proof) return this.hold(j, '舊接續缺少原對話歷史證據，請核對。')
-    if (!j.dir || !j.n || j.continuation || j.attempt) return
-    j.interrupted = true
-    const file = join(j.dir, '.codex-runner', `run-${j.n}.jsonl`)
-    const ev = this.cfg.engine === 'agy' ? readAgyEvents(file) : readEvents(file)
-    if (ev.ambiguous || ev.completed) return this.hold(j, '舊工作有互相矛盾或已完成的紀錄，請先核對結果。')
-    if (ev.effects === 'none') return
-    this.bindContinuation(j, ev.session)
-    if (!j.continuation) this.hold(j, '舊工作缺少可接續的對話，請先核對進度。')
-  }
-
   /** A started attempt is never returned to the ordinary input queue. */
   recover(): void {
     let n = 0
@@ -3951,11 +3844,17 @@ export class CodexRunner {
     const split = new Set(this.state.jobs.filter(j => j.state === 'queued' && !j.attempt
       && !!j.started_at && (!j.n || !j.dir)).map(j => j.key))
     for (const j of this.state.jobs) {
-      if (j.state !== 'queued') continue
-      if (split.has(j.key) || !j.attempt && (j.merged?.length || j.merged_into || j.parts?.length))
+      const old = j as Job & Record<string,unknown>
+      const retry = old.continuation || old.interrupted || (this.state.episode as any)?.restart_job === j.id
+      for (const k of ['continuation','interrupted','resume_from','resume_proof','resume_granted','wall_probe','wall_fresh','run_episode','run_walls','shared_ok']) delete old[k]
+      if (j.state === 'held') { j.review ??= {}; void this.reportHeld(j); continue }
+      if (j.state !== 'queued' && !(retry && j.state === 'starting')) continue
+      if (retry || (!j.attempt && j.dir && j.n && !split.has(j.key))) {
+        this.interrupt(j,this.walled() ? this.state.episode?.id : undefined)
+      } else if (split.has(j.key) || !j.attempt && (j.merged?.length || j.merged_into || j.parts?.length))
         this.hold(j, '舊合併工作缺少各件執行證據，請整批核對。')
-      else this.migrateRetry(j)
     }
+    if (this.state.episode) delete (this.state.episode as any).restart_job
     if (!this.save()) return
     this.retryForwards()
     // WO-212: an open claim whose job is not on disk (stopped between the take and the job): handed back (not_taken), taken again as new;
@@ -4002,7 +3901,7 @@ export class CodexRunner {
   /** CONTRACT §3's observation: online; the main session running (doing codex exec) while any job is busy, else idle; offline at a clean stop */
   observation(offline = false): Observation {
     const s = this.state, busy = this.busy(), reported = this.iso()
-    const held = s.jobs.filter(j => j.state === 'held')
+    const held = s.jobs.filter(j => j.state === 'held' && !j.review?.acknowledged)
     const queued = held.length + s.jobs.filter(j => j.state === 'queued' || j.state === 'lookup').length
     if (offline) return { presence: 'offline', presence_reason: 'disconnected', lifecycle: 'stopped', main_session_id: 'main',
       sessions: [{ id: 'main', kind: 'main', thread_id: null, activity: 'unknown', activity_since: null, turn: null, doing: null, blockers: [], last_turn: s.last_turn }],
@@ -4019,7 +3918,7 @@ export class CodexRunner {
         // A running session cannot also advertise blockers in Onsen v1.
         // Keep review jobs in the pending count while another CLI runs.
         blockers: run ? [] : [...held.map(j => ({ id:'review-' + j.id, reason:'input_required', since:j.updated_at ?? j.received_at,
-          until:null,menu_kind:null,assignee:null,action_id:null,summary:j.id + ' 等待主人核對' })),
+          until:null,menu_kind:null,assignee:this.cfg.owner ?? null,action_id:null,summary:j.id + ' ' + (j.why ?? '等待主人核對') })),
           ...(s.login_check ? [{ id:'login', reason:s.login_check.failed ? 'input_required' : 'dependency', since:s.login_check.since, until:null,menu_kind:null,assignee:null,
             action_id:null,summary:s.login_check.failed ? '登入失效，等待核對' : '等待新登入試探' }] : []),
           ...(this.walled() ? [{ id: 'usage_limit', reason: 'usage_limit', since: s.walled_since ?? reported, until: s.walled_until!, menu_kind: null, assignee: null, action_id: null,
@@ -4059,7 +3958,6 @@ async function main(): Promise<void> {
       const s: State = JSON.parse(readFileSync(join(cfg.stateDir,'state.json'),'utf8'))
       for (const j of s.jobs) {
         if (OPEN.has(j.state)) issues.add(j.state)
-        if (j.continuation && OPEN.has(j.state)) issues.add('continuation')
         if (j.delivery && !j.delivery.done) issues.add('pending delivery')
         if (j.state === 'queued' && (j.started_at || j.n || j.merged_into)) issues.add('prior execution')
       }

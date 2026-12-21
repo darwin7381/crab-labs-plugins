@@ -15,7 +15,8 @@ const runFile = promisify(execFile)
 export type Episode = {
   id: string; since: string; walls: number; reopened: number
   cleared_at?: string; cleared_by?: 'ok_turn' | 'probe_retry'; confirmed_at?: string
-  restarted_at?: string; blind_at?: string; restart_job?: string
+  restarted_at?: string; blind_at?: string
+  targets?: string[]; approvals?: Record<string,string>
   model_key?: string; config_key?: string; refused_job?: string; expedite?: boolean
   checked_at?: string; pending?: boolean; told?: boolean
   previous?: string; retired?: boolean; notified_clear?: boolean; reset?: number

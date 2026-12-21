@@ -219,12 +219,12 @@ class FakeOnsen {
       if (b.outcome === 'in_session' && b.session_id !== 'main') return answer(400, { error: { code: 'invalid_request', message: 'session_id' } })
       const same = this.reports.find(r => r.item === it.id && r.status === 200 && r.body.claim_id === b.claim_id && r.body.outcome === b.outcome)
       if (same) return answer(200, { data: this.view(it) })
-      const terminal = this.reports.find(r => r.item === it.id && r.status === 200 && r.body.claim_id === b.claim_id && !['in_session','background'].includes(r.body.outcome))
+      const terminal = this.reports.find(r => r.item === it.id && r.status === 200 && r.body.claim_id === b.claim_id && !['in_session','background','stuck'].includes(r.body.outcome))
       if (terminal && b.outcome !== 'in_session') return answer(409, { error: { code: 'version_conflict' } })
       const current = it.claim?.id === b.claim_id
       const now = new Date().toISOString()
       if (b.outcome === 'in_session') { if (current) Object.assign(it, { in_session_at: b.at, session_id: it.session_id ?? 'main' }) }
-      else if (b.outcome === 'background') { if (current) it.reason = 'background' }
+      else if (['background','stuck'].includes(b.outcome)) { if (current) it.reason = b.outcome }
       else if (b.outcome === 'completed' && it.kind === 'mail' && ['unread', 'lane_read'].includes(this.mails.get(String(it.mail_id))?.status)) {
         // onsen_items: a held mail never read or checked → mail_unread, waiting again
         this.mailUnread++

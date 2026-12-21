@@ -10,7 +10,12 @@ export function turnEvidence(engine: 'codex' | 'agy', text: string) {
   let session: string | null = null, answer = '', error: string | null = null
   let success = false, failed = false, started = false, tool = false, uncertain = false
   let invalid = false, conflicting = false
-  let invalidLogin = false
+  let invalidLogin = false, lastTool: string | undefined
+  function observeTool(name: unknown, fallback: string) {
+    tool = true
+    // Never copy arguments, command lines or tool output into owner messages.
+    lastTool = typeof name === 'string' && /^[a-zA-Z0-9_.:/-]{1,96}$/.test(name) ? name : fallback
+  }
   function identify(id: unknown) {
     if (id == null) return
     if (typeof id !== 'string' || !id.trim() || (session && session !== id)) conflicting = true
@@ -41,7 +46,7 @@ export function turnEvidence(engine: 'codex' | 'agy', text: string) {
         case 'turn.completed': success = true; break
         case 'turn.failed': case 'error': refuse(e, e.type === 'turn.failed'); break
         case 'item.started': case 'item.updated': case 'item.completed':
-          if (!['agent_message', 'reasoning', 'todo_list'].includes(e.item?.type)) tool = true
+          if (!['agent_message', 'reasoning', 'todo_list'].includes(e.item?.type)) observeTool(e.item?.tool ?? e.item?.name ?? e.item?.type, 'unknown')
           if (e.type === 'item.completed' && e.item?.type === 'agent_message' && e.item.phase !== 'commentary')
             answer = typeof e.item.text === 'string' ? e.item.text.trim() : ''
           break
@@ -59,7 +64,7 @@ export function turnEvidence(engine: 'codex' | 'agy', text: string) {
           break
         case 'error': refuse(e, false); break
         case 'step_update':
-          if (!['user_input', 'agent_response', 'thinking'].includes(e.step_update?.step_type)) tool = true
+          if (!['user_input', 'agent_response', 'thinking'].includes(e.step_update?.step_type)) observeTool(e.step_update?.tool_name ?? e.step_update?.step_type, 'unknown')
           break
         case 'result':
           if (e.result?.status === 'SUCCESS') {
@@ -73,6 +78,6 @@ export function turnEvidence(engine: 'codex' | 'agy', text: string) {
   }
   const ambiguous = conflicting || !!(success && (error || invalid))
   const effects = tool ? 'used' : started && failed && !invalid && !uncertain && !ambiguous ? 'none' : 'unknown'
-  return { invalidLogin, terminal: success || failed, session: conflicting ? null : session, started, completed: success && !ambiguous, failed: failed || ambiguous,
+  return { invalidLogin, lastTool, uncertain: uncertain || invalid, terminal: success || failed, session: conflicting ? null : session, started, completed: success && !ambiguous, failed: failed || ambiguous,
     error: ambiguous ? 'inconsistent turn events' : error, answer, ambiguous, effects } as const
 }

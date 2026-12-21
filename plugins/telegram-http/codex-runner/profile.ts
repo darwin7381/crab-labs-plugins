@@ -1,4 +1,4 @@
-import { realpathSync, closeSync, constants, copyFileSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
+import { closeSync, constants, copyFileSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
   readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import type { Cfg } from './codex-runner.ts'
@@ -84,14 +84,6 @@ function rollout(root: string, id: string, cwd?: string): string | null {
   } catch { return null }
 }
 
-export function sessionHistory(cfg: Cfg, id: string): string | null {
-  if (!/^[a-zA-Z0-9_-]+$/.test(id)) return null
-  if (cfg.engine === 'codex') return rollout(cfg.codexHome!,id)
-  const file = join(cfg.agyHistoryDir ?? join(cfg.runnerHome,'.gemini','antigravity','conversations'),id+'.pb')
-  const st = lstatSync(file,{throwIfNoEntry:false})
-  return st?.isFile() && st.size > 0 ? file : null
-}
-
 export function installSessions(cfg: Cfg) {
   const journal = join(cfg.stateDir,'state.json')
   if (!existsSync(journal)) return 'sessions: no journal'
@@ -109,22 +101,4 @@ export function installSessions(cfg: Cfg) {
     copied++
   }
   return 'sessions: ' + sessions.length + ' checked, ' + copied + ' copied'
-}
-
-// Read-only proof, checked again immediately before grant. A binary upgrade,
-// switched native history, changed transcript or missing conversation requires
-// human review. No CLI is invoked for this check.
-export function resumeProof(cfg: Cfg, id: string, cwd: string, run: number): string | null {
-  try {
-    const native = sessionHistory(cfg,id)
-    const bin = Bun.which(cfg.engine === 'agy' ? cfg.agyBin : cfg.codexBin)
-    if (!native || !bin) return null
-    const stamp = (path: string) => {
-      const s = lstatSync(path,{bigint:true})
-      if (!s.isFile() || s.nlink !== 1n || !s.size) throw Error()
-      return [s.dev,s.ino,s.ctimeNs,s.size].join(':')
-    }
-    const transcript = join(cwd,'.codex-runner','run-'+run+'.jsonl')
-    return [stamp(realpathSync(bin)),stamp(native),stamp(transcript)].join('/')
-  } catch { return null }
 }

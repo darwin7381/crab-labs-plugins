@@ -56,7 +56,7 @@ def main():
         # Reap orphaned children of the CLI, including in minimal containers.
         import ctypes
         ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
-    print(json.dumps(dict(pid=pid, group=os.getpgrp(), attempt=sys.argv[1])), flush=True)
+    print(json.dumps(dict(clock=time.monotonic(), pid=pid, group=os.getpgrp(), attempt=sys.argv[1])), flush=True)
     grant = sys.stdin.buffer.readline()
     if not grant:
         return 125
@@ -68,6 +68,8 @@ def main():
     # runner can verify it again before escalating a timeout to KILL.
     signal.signal(signal.SIGTERM, lambda *_: None)
     with open(request['output'], 'xb') as output:
+        if time.monotonic() >= request['deadline']:
+            return 125
         child = subprocess.Popen(request['argv'], stdin=subprocess.DEVNULL, stdout=output,
                                  pass_fds=(lock, attempt_lock))
         status = child.wait()

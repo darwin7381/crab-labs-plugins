@@ -33,6 +33,8 @@ export type ItemRec = {
   job?: string
   /** This claim already has its in_session report, even if the usage limit paused the job. */
   in_session?: true
+  marker?: string
+  stuck?: true
   /** seen waiting again: the claim is gone, the next take moves this row to a new one */
   lost?: true
   /** the terminal outcome decided for the current claim (its report is in the outbox or landed) */
@@ -80,7 +82,8 @@ export class RunnerItems {
 
   /** Recheck the local claim at the point of use too. Subtract the whole
    * request duration from the server's remaining lease, independent of clock skew. */
-  async verifyLease(id: string, mode: TakeMode): Promise<(() => boolean) | null> {
+  async verifyLease(id: string, mode: TakeMode, inspect?: (events: any[]) => boolean):
+      Promise<((() => boolean) & {deadline: number}) | null> {
     if (!mode.canReceive || !this.owns(id)) return null
     const rec = this.recs[id]!
     const start = performance.now()
@@ -88,9 +91,10 @@ export class RunnerItems {
     const row: InboxItem = r?.json?.data
     if (r?.status !== 200 || row?.id !== id || row.member !== mode.member || row.state !== 'claimed'
         || row.claim?.id !== rec.claim || row.claim.connector !== mode.connector) return null
+    if (inspect && (!Array.isArray(row.events) || !inspect(row.events))) return null
     const expiry = Math.min(Date.parse(row.claim.expires_at), row.expires_at ? Date.parse(row.expires_at) : Infinity)
     const deadline = start + expiry - Date.parse(r.json.as_of)
-    return () => mode.canReceive && this.recs[id] === rec && this.owns(id) && performance.now() < deadline
+    return Object.assign(() => mode.canReceive && this.recs[id] === rec && this.owns(id) && performance.now() < deadline, {deadline})
   }
   waitingForMainCall(_id: string): boolean { return false }
   taken(row: InboxItem, _ref: ItemRef): void {
@@ -112,6 +116,12 @@ export class RunnerItems {
     if (outcome === 'in_session') {
       if (r.in_session) return true
       r.in_session = true
+      r.marker = 'runner-attempt/1 ' + crypto.randomUUID()
+      fields = {...fields,note:r.marker}
+    }
+    if (outcome === 'stuck') {
+      if (r.stuck) return true
+      r.stuck = true
     }
     if (!ONGOING.has(outcome)) r.end = outcome
     r.at = this.iso()
