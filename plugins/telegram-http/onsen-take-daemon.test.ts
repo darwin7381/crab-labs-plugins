@@ -76,7 +76,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
   const journal = (text = readJournal()) => text.trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
   const spawn = () => {
     const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '--preload', join(import.meta.dir, 'test-fixtures', 'item-daemon.ts'), join(import.meta.dir, 'server.ts')], {
-      cwd: import.meta.dir, stdout: 'ignore', stderr: 'pipe', env: childEnv, detached: true,
+      cwd: import.meta.dir, stdout: 'ignore', stderr: 'ignore', env: childEnv, detached: true,
     })
     clean.push(async () => {
       const draining = child.exitCode === null && existsSync(join(root, 'fixture-lane'))
@@ -100,7 +100,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
   const base = 'http://127.0.0.1:' + port
   const log = () => existsSync(join(state, 'server.log')) ? readFileSync(join(state, 'server.log'), 'utf8') : ''
   const ready = () => waitFor(async () => {
-    if (proc.exitCode !== null) throw new Error('fixture daemon exited ' + proc.exitCode + ': ' + (await new Response(proc.stderr).text()).slice(-1500))
+    if (proc.exitCode !== null) throw new Error('fixture daemon exited ' + proc.exitCode + ': ' + log().slice(-1500))
     const health = await fetch(base + '/healthz').then(r => r.ok ? r.json() : null).catch(() => null)
     return health?.pid === proc.pid
   })

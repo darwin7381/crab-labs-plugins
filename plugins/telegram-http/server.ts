@@ -227,6 +227,10 @@ const LOG_MAX_BYTES = 20 * 1024 * 1024   // rotate current log past 20MB
 const LOG_KEEP = 2                        // keep this many rotated archives
 const LOG_CHECK_EVERY = 200               // size-check cadence (log calls)
 let logCallsSinceCheck = 0
+// The parent may stop reading, or close its pipe altogether. Keep the rotating
+// file authoritative and skip the mirror while stderr is backed up or broken.
+let mirrorStderr = true
+process.stderr.on('error', () => { mirrorStderr = false })
 function rotateLogIfNeeded(): void {
   try {
     if (statSync(LOG_FILE).size < LOG_MAX_BYTES) return
@@ -241,7 +245,9 @@ function log(level: 'info' | 'warn' | 'error', msg: string): void {
   const line = `${new Date().toISOString()} [${level}] pid=${process.pid} ${msg}\n`
   if (++logCallsSinceCheck >= LOG_CHECK_EVERY) { logCallsSinceCheck = 0; rotateLogIfNeeded() }
   try { appendFileSync(LOG_FILE, line) } catch {}
-  try { process.stderr.write(line) } catch {}
+  if (mirrorStderr && !process.stderr.writableNeedDrain) {
+    try { process.stderr.write(line) } catch { mirrorStderr = false }
+  }
 }
 
 const fleetFetch = serviceFetch(log)
@@ -348,11 +354,8 @@ process.on('uncaughtException', err => {
   log('error', `uncaught exception: ${err}`)
 })
 
-// SIGPIPE handler — 2026-05-13 by Joey. Without this, if the parent claude
-// process stops draining our stderr/stdout, the OS will deliver SIGPIPE on the
-// next write and bun's default action is to exit silently. Ignoring it lets
-// write() fail with EPIPE which we can catch (or it's swallowed by log()).
-process.on('SIGPIPE' as NodeJS.Signals, () => log('warn', 'SIGPIPE received — ignored'))
+// Never log SIGPIPE to the same pipe: each write would generate another signal.
+process.on('SIGPIPE', () => {})
 
 // Lifecycle observability — 2026-05-13 by Joey. These fire as the runtime
 // unwinds, capturing the last moments. Critical for diagnosing the "bun dies
