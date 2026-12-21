@@ -79,3 +79,66 @@ test('C4 C5 C6 X07 X08 X09 X23 legacy CLI launches directly even with a short le
   expect([j.pid,!!r.syncProfile,existsSync(join(f.cfg.codexHome,'.jobs.lock'))]).toEqual([+lines(join(f.home,'pid'))[0],false,false])
   await until(()=>j.state==='done')
 })
+test('X07 X08 X23 pending machine, unavailable slot, new work during adoption and 429', async()=>{
+  const f=fixture(),r=f.open()
+  f.cfg.max=2
+  const slow=f.queue(r,'slow','a')
+  r.pump();await until(()=>f.runs().length===1)
+  await r.stop({offline:false})
+  const store=join(f.home,'.codex-accounts')
+  mkdirSync(join(store,'second@example.test'),{recursive:true})
+  writeFileSync(join(store,'.machine.json'),str({id:'next',email:'second@example.test'}))
+  const n=f.open()
+  n.recover()
+  const j=f.queue(n,'act still old','new')
+  n.pump();await until(()=>j.state==='done')
+  expect(f.effects()).toEqual(['act still old'])
+  const rejected=f.queue(n,'refuse','third')
+  n.pump();await until(()=>rejected.state==='failed')
+  expect([n.state.login_check,!!n.profileReady,probes(f).length]).toEqual([undefined,false,0])
+  expect(f.runs()).toHaveLength(3)
+  await Bun.sleep(420)
+})
+test('X09 same-account repair across four ticks after an actual invalid grant', async()=>{
+  const f=fixture(),r=f.open()
+  let t=Date.now(); f.cfg.now=()=>t
+  const slot=join(f.home,'.codex-accounts','first@example.test')
+  mkdirSync(slot,{recursive:true})
+  const path=join(slot,'auth.json')
+  writeFileSync(path,mockLogin('first@example.test'))
+  patchCLI(f,cli.replace("if text.startswith('act'):", "emit(type='turn.failed',error={'code':'invalid_grant'})\nsys.exit(1)\nif False:"))
+  const j=f.queue(r,'invalid');r.pump()
+  await until(()=>j.state==='failed')
+  writeFileSync(path,mockLogin('first@example.test')+'   ')
+  for(let i=0;i<4;i++){t+=61000;r.pump()}
+  expect([r.state.login_check,f.runs().length,probes(f).length]).toEqual([undefined,1,0])
+})
+test('X12 X30 a CLI that would write during an independent probe is never handed one',async()=>{
+  for(const engine of ['codex','agy']){
+    const f=fixture(engine),r=f.open()
+    patchCLI(f,cli.replace("if agy and a[-1]", "if '--ephemeral' in a or a[-1]=='-p=Reply with the single word OK.': log('effects','scratch')\nif agy and a[-1]"))
+    let now=Date.now();f.cfg.now=()=>now
+    r.state.walled_until=far
+    f.queue(r,'new input');r.pump()
+    for(let i=0;i<4;i++){now+=61000;r.pump()}
+    await Bun.sleep(120)
+    expect([!!r.checkGroup,f.effects().length,probes(f).length]).toEqual([false,0,0])
+  }
+})
+test('Z05 legacy argument dispatch ignores downgrade and proceeds to setup with pending metadata',async()=>{
+  const f=fixture(),r=f.open()
+  mkdirSync(join(f.home,'.codex-accounts'))
+  writeFileSync(join(f.home,'.codex-accounts/.machine.json'),str({id:'later',email:'second@example.test'}))
+  r.save()
+  const check=Bun.spawnSync([process.execPath,'codex-runner/codex-runner.ts','--check-downgrade','--setup'],{
+    timeout:2000,env:{HOME:f.home,CODEX_RUNNER_ROOT:f.cfg.root,PATH:process.env.PATH,CODEX_RUNNER_AGENT:'review'}})
+  expect(check.stdout.toString()).toContain('ready:')
+  expect(check.stdout.toString()).not.toContain('downgrade')
+})
+for (const message of ['quota exceeded: local temp directory full','unexpected status 429 Too Many Requests']) test('X14 real failed command '+message,async()=>{
+  const f=fixture(),r=f.open(),j=f.queue(r,'disk')
+  f.cfg.swapTool=f.swap
+  patchCLI(f,cli.replace("failed to save session: disk quota exceeded",message))
+  r.pump();await until(()=>j.state==='failed')
+  expect([r.walled(),existsSync(join(f.home,'attempted'))]).toEqual([false,false])
+})

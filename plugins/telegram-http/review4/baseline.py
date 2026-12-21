@@ -52,3 +52,27 @@ for case,steps in [('Y01',12),('Y02',2),('Y03',10)]:
         assert not list(g['state_files']())
         sp.run([sys.executable,'tools/harness/usage_wall.py','--relay-runners'],input=b'{}',check=True)
     print(case,steps,'ticks, no runner reader, no relay marks')
+
+# Pre-branch personal switch operated in place. These two links are the
+# topology created by the archived runner's --setup (checked above).
+import base64
+profiles=runpy.run_path('tools/codex-swap.py')['Profiles']()
+profiles.live.parent.mkdir(mode=0o700,exist_ok=True)
+profiles.store.mkdir(mode=0o700,exist_ok=True)
+def synthetic(email, revision):
+    payload=base64.urlsafe_b64encode(json.dumps(dict(email=email)).encode()).decode().rstrip('=')
+    return json.dumps(dict(tokens=dict(id_token='mock.'+payload+'.mock',access_token=revision,refresh_token=revision))).encode()
+a,b='alpha@example.test','bravo@example.test'
+profiles.live.write_bytes(synthetic(a,'v1'))
+one,two=(root/name for name in ('first-copy','second-copy'))
+for f in (one,two): f.symlink_to(profiles.live)
+profiles.save(b,synthetic(b,'v1'))
+# A directory prevents writing machine metadata. No metadata is needed to
+# propagate an in-place switch to the original symlinks.
+(profiles.store/'.machine.json').mkdir()
+assert profiles.switch(b)['ok']
+assert all(profiles.email_of(f.read_bytes())==b for f in (one,two))
+assert one.samefile(two)
+one.write_bytes(synthetic(b,'v2'))
+assert two.read_bytes()==synthetic(b,'v2')
+print('Z06 Z07 Z11 real legacy switch with blocked metadata, both linked runners changed. Simulated v2 visible from both.')
