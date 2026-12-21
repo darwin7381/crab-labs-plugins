@@ -1050,7 +1050,7 @@ export class CodexRunner {
   async start(): Promise<void> {
     mkdirSync(this.cfg.root, { recursive: true, mode: 0o700 })
     this.state.idle_since ??= this.iso()
-    this.log('info', `codex-runner up: ${this.cfg.agent} on ${this.cfg.host}, Onsen ${this.cfg.base}, at most ${this.cfg.max} at once, timeout ${this.cfg.timeoutMs / 1000} s, folders under ${this.cfg.root}`)
+    this.log('info', `codex-runner up: ${this.cfg.agent} on ${this.cfg.host}, Onsen ${this.cfg.base}, ${this.residentOn() ? 'one resident conversation (app-server; a #dev item on its own' + `, at most ${this.cfg.max})` : `at most ${this.cfg.max} at once`}, a run stopped after ${this.cfg.timeoutMs / 1000} s with no event, folders under ${this.cfg.root}`)
     if (!this.onsen.token()) this.log('warn', `no mesh credential in ${this.cfg.credentialFile}: nothing is taken until it is there (read again on every request)`)
     if (this.cfg.homeThread) this.log('info', `home thread ${this.cfg.homeThread}: a Call or follow-up with no thread joins its session (CODEX_RUNNER_HOME_THREAD)`)
     else if (this.cfg.homeThreadBad) this.log('warn', `CODEX_RUNNER_HOME_THREAD=${JSON.stringify(this.cfg.homeThreadBad)} is no thread (<agent>#t-<hex>): ignored, a new session per item`)
@@ -1972,6 +1972,7 @@ export class CodexRunner {
   private answerSrv: { stop: (force?: boolean) => void } | null = null
   private resSavedAt = 0
   residentOn(): boolean { return !!this.cfg.resident && this.cfg.engine !== 'agy' && !!this.cfg.homeThread }
+  private homeExecBusy(): boolean { return this.state.jobs.some(x => !x.resident && x.state === 'running' && x.key === `t:${this.cfg.homeThread}`) }
   private res(): ResState {
     return this.state.resident ??= { thread_id: null, instance: null, turn_id: null, turn_jobs: [], turn_started_at: null, last_text: '', last_event_at: null,
       turns: 0, reminder: false, interrupt_why: null }
@@ -1992,6 +1993,8 @@ export class CodexRunner {
     const toml = (v: unknown): string => JSON.stringify(v)
     return ['-c', `mcp_servers.fleet.command=${toml(process.execPath)}`, '-c', `mcp_servers.fleet.args=${toml(['run', join(import.meta.dir, 'fleet-mcp.ts')])}`,
       '-c', `mcp_servers.fleet.env={${Object.entries(env).map(([k, v]) => `${k}=${toml(v)}`).join(', ')}}`,
+      // the member's own tools: no one to approve them (approval policy never denies a tool that asks); bench 12-21 23:49Z: answer 'failed'
+      '-c', 'mcp_servers.fleet.default_tools_approval_mode="approve"',
       ...(this.cfg.model ? ['-c', `model=${toml(this.cfg.model)}`] : [])]
   }
   /** connect to the member's app-server (app-broker: started when nothing listens); a new instance gets the thread loaded, and a turn that
@@ -2015,6 +2018,9 @@ export class CodexRunner {
       this.app = client
       const rs = this.res()
       if (rs.instance !== hello.instance) {
+        // one writer per history: a `codex exec` run of the home session from before (the switch to resident) ends first
+        for (let i = 0; this.homeExecBusy() && !this.stopped; i++) { if (i % 30 === 0) this.log('info', `resident: waiting for the home session's codex exec run to end before loading its thread`); await Bun.sleep(2_000) }
+        if (this.stopped) return false
         const lost = rs.turn_id !== null
         try { await this.resThread() } catch (e) { this.log('error', `resident: the thread could not be loaded: ${e}`); client.close(); this.app = null; this.later(10_000, () => void this.resConnect()); return false }
         rs.instance = hello.instance
