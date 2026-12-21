@@ -511,6 +511,7 @@ export type Job = {
   call_id?: string | null; number?: number | null; caller?: string; kind?: string; no_reply?: boolean; lookup_at?: string
   /** the session's thread (an agent's item); hop: the item's hop, the answer's is one more */
   thread?: string; thread_given?: boolean; hop?: number
+  inbox_key?: string
   message_id?: string; chat?: string
   /** person: its Onsen conversation (the answer goes there), via telegram | web, the key of its delivery facts (null: none can be written),
    *  what the prompt says besides the text (the message it replies to, the quote, where it was forwarded from) */
@@ -1333,13 +1334,21 @@ export class CodexRunner {
 
   // ---------------------------------------------------------------- take: the Calls
   /** a pulled item → a job (written before Onsen hears the ack), or nothing */
+  private receive(j: Job, key: string | null): void {
+    if (key) j.inbox_key = key
+    this.changed(j)
+    if (this.storageFailed || this.stopped) throw Error('journal unavailable, delivery not acknowledged')
+    if (key) this.inbox.record(key)
+  }
+
   async deliver(it: PullItem, itemId?: string): Promise<HandResult> {
     if (this.stopped) throw new Error('stopping: left pending for the next start')   // the puller keeps it, in order
     const key = itemKey(it)
     const p = (it.payload ?? {}) as Record<string, any>
     const callId = (it as any).call_id != null ? String((it as any).call_id) : null
     // WO-212: an Item for what the pull already made a job of (a switch with that job still open): the job keeps going and reports the Item
-    if (key && this.inbox.seen(key)) {
+    if (key && (this.state.jobs.some(j => j.inbox_key === key) ||
+        (this.inbox.seen(key) && (!callId || this.state.jobs.some(j => j.call_id === callId || j.answer_to === callId))))) {
       if (itemId) this.adoptItem(itemId, j => callId ? j.call_id === callId : j.number != null && j.number === p.msg_id && j.caller === it.sender)
       return 'duplicate'
     }
@@ -1398,8 +1407,7 @@ export class CodexRunner {
     this.stats.taken++
     this.log('info', `${j.id}: ${callId ? `Call ${callId}` : followUp ? `a reply to #${p.reply_to_id} (no Call)` : `peer_call #${n} without a Call yet (looked up in ${Math.round(this.cfg.lookupDelayMs / 1000)} s)`} from ${it.sender}, thread ${t}${thread ? (this.state.sessions[j.key] ? ' (its session)' : ' (a new session)') : home ? ` (the home thread${this.state.sessions[j.key] ? '' : ', a new session'})` : ' (new)'}, ${atts.length} attachment(s): ${j.state}`)
     if (!thread && !home && followUp) this.log('warn', `${j.id}: a reply with no thread: ${this.name} cannot tell which session it continues (the caller's daemon fills the thread in for a reply_to it remembers; thread=<${this.cfg.engine}#t-…> always works): a new session`)
-    this.changed(j)                                                // the job is on disk before its key is (a crash between: taken again, not lost)
-    if (key) this.inbox.record(key)
+    this.receive(j, key)
     if (!callId) this.later(this.cfg.lookupDelayMs, () => void this.lookup(j))
     this.pump()
     return 'delivered'
@@ -1494,8 +1502,7 @@ export class CodexRunner {
     this.enqueue(j, itemId)
     this.log('info', `${j.id}: ${it.sender} 回覆了 ${this.cfg.agent} 打的呼叫 ${callId}${number != null ? `（#${number}）` : ''}：交回 ${origin ? `${origin.id} 的` : '（找不到是哪一件打的）'} session，`
       + (j.source === 'person' ? `讀完的反應回對話 ${j.conversation_id}` : '讀完不回給任何人'))
-    this.changed(j)
-    if (key) this.inbox.record(key)
+    this.receive(j, key)
     this.pump()
     return 'delivered'
   }
@@ -1527,9 +1534,8 @@ export class CodexRunner {
     this.log('info', `${j.id}: message ${mid} from ${j.caller} via ${j.via || '?'} (conversation ${conv}${chat ? `, chat ${chat}` : ''}), ${atts.length} attachment(s)`
       + `${atts.some(a => !a.url) ? ` (${atts.filter(a => !a.url).length} without a url)` : ''}: queued`)
     if (!j.fact_ref && !itemId) this.log('warn', `${j.id}: no client numbers on message ${mid} (client ${JSON.stringify(cl)}): no delivery facts for it`)
+    this.receive(j, key)
     void this.facts(j, ['delivered'])
-    this.changed(j)                                                // the job is on disk before its key is
-    if (key) this.inbox.record(key)
     this.pump()
     return 'delivered'
   }
@@ -1804,6 +1810,7 @@ export class CodexRunner {
       else if (it.kind === 'person_message') this.takePerson(it, null, given.id)
       else await this.deliver(it, given.id)
     } catch (e) {
+      if (this.stopped || this.storageFailed) return
       // not_taken: back to waiting at once (a failure, as the contract counts one), taken again by the next peek or the next start
       this.log('warn', `item ${given.id}: not made a job (${e instanceof Error ? e.message : e}): not_taken`)
       this.items.report(given.id, 'not_taken', { note: `codex-runner: ${e instanceof Error ? e.message : e}`.slice(0, 300) })
@@ -2494,10 +2501,17 @@ export class CodexRunner {
   private async leaseGuard(rows: Array<Pick<Job, 'item_id' | 'call_id' | 'wake'>>, result?: { text: string; applied: boolean }): Promise<(() => boolean) | null> {
     const mode = this.take
     if (!rows.length || this.stopped || (mode && !mode.canReceive && !this.legacyOn)) return null
-    const listed = mode?.canReceive
-    if (listed) {
-      const check = await deliveryMode(mode.req, mode.path, mode.connector)
-      if (!check.take) { mode.unconfirmed(check.response); return null }
+    const listed = !!mode?.canReceive
+    const check = await deliveryMode(mode?.req ?? ((m,p,b,t) => this.onsen.req(m,p,b,t)),
+      mode?.path ?? '/v1/members/' + encodeURIComponent(this.cfg.agent) + '/items',
+      mode?.connector ?? (this.cfg.host + '/' + this.cfg.agent).slice(0,80))
+    if (listed && !check.take) { mode!.unconfirmed(check.response); return null }
+    if (!listed) {
+      const json = check.response?.json
+      if (check.status !== 409 || (json?.error?.code ?? json?.detail?.code) !== 'not_take_member') {
+        if (mode) mode.unconfirmed(check.response)
+        return null
+      }
     }
     const guards = await Promise.all(rows.map(async x => {
       if (x.call_id) {
@@ -2515,7 +2529,8 @@ export class CodexRunner {
       if (listed && x.call_id && !x.wake) return null
       return () => true
     }))
-    return () => !this.stopped && (!listed || !!mode?.canReceive) && guards.every(test => test?.())
+    return () => !this.stopped && (listed ? !!mode?.canReceive : !mode || (this.legacyOn && !mode.canReceive))
+      && guards.every(test => test?.())
   }
 
   private deferLaunch(j: Job): void {
@@ -2547,7 +2562,7 @@ export class CodexRunner {
       this.changed(j)
       return
     }
-    if (participants.some(x => x.item_id) && !await this.authorized(participants)) return this.deferLaunch(j)
+    if (!await this.authorized(participants)) return this.deferLaunch(j)
     // WO-212: the Item is in the session now (its Call reads running); the messages merged into this run with it
     for (const x of participants) if (x.item_id) this.items.report(x.item_id, 'in_session', { session_id: 'main' })
     this.openSpan(j)
@@ -2936,7 +2951,7 @@ export class CodexRunner {
         } else this.changed(j)
         if (this.stopped) return abort()
         // The journal fsync may have used up a short lease.
-        if (!valid() || !ownsProcess(j)) {
+        if (!valid() || !ownsProcess(j) || this.walled()) {
           this.procs.delete(j.id)
           this.deferLaunch(j)
           child.stdin.destroy()
