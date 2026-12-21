@@ -164,10 +164,10 @@ export type Cfg = {
    *  moment it comes (no slot limit), and the Calls of one session still queued when its next run starts run in that run together (a Claude
    *  agent reads every message of its turn at once); its last message is each one's result and reply. Unset or 0: one run per Call */
   mergeCalls?: boolean
-  /** CODEX_RUNNER_WALL_FORWARD=<member> (12-20, Nestor mesh 55423): while the account's usage limit holds, a Call or an alert sent to this
-   *  member is taken and forwarded to that member as a Call (the original recipient, sender and Call named); the original Call's result
-   *  says where it went. The first run after the limit lifts starts with the list of what was forwarded. Unset: they wait in Onsen */
+  /** CODEX_RUNNER_WALL_FORWARD=<member>: forward refused Calls and critical alerts. A new Call gets one local try first. */
   wallForward?: string | null
+  /** CODEX_RUNNER_WALL_PROBE_S: retry one waiting job this long after the last usage refusal. */
+  wallProbeMs: number
   /** how often the registrations are looked at (CODEX_RUNNER_WAKE_POLL_S, default 3 s) */
   wakePollMs?: number
   log?:(level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
@@ -245,6 +245,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     wake: (env.CODEX_RUNNER_WAKE ?? '').trim() === '1',
     mergeCalls: (env.CODEX_RUNNER_MERGE_CALLS ?? '').trim() === '1',
     wallForward: MEMBER_NAME_RE.test((env.CODEX_RUNNER_WALL_FORWARD ?? '').trim()) ? env.CODEX_RUNNER_WALL_FORWARD!.trim() : null,
+    wallProbeMs: num(env.CODEX_RUNNER_WALL_PROBE_S, 1800) * 1000,
     wakeBad: /^(0|1)?$/.test((env.CODEX_RUNNER_WAKE ?? '').trim()) ? null : env.CODEX_RUNNER_WAKE!.trim().slice(0, 60),
     wakePollMs: Math.max(1, Math.min(60, Number(env.CODEX_RUNNER_WAKE_POLL_S) || 3)) * 1000,
     priorityBad: /^(0|1)?$/.test((env.CODEX_RUNNER_PRIORITY ?? '').trim()) ? null : env.CODEX_RUNNER_PRIORITY!.trim().slice(0, 60),
@@ -461,6 +462,7 @@ export class Onsen {
 // ------------------------------------------------------------------ state
 export type Att = { name: string | null; mime: string | null; kind: string | null; url: string | null }
 export type JobState = 'lookup' | 'queued' | 'starting' | 'running' | 'finishing' | 'done' | 'failed' | 'skipped'
+type WallProbe = 'probe_after_switch' | 'probe_after_reset' | 'probe_retry'
 /** a person_message's delivery-fact key: the message's own numbers on its client (POST /deliveries/batch client, chat, client_msg_id) */
 export type FactRef = { client: string; chat: string; client_msg_id: string }
 export type Job = {
@@ -487,8 +489,10 @@ export type Job = {
   parts?: Array<{ id: string; mid: string; at: string; text: string; context?: string[] }>
   /** the job's own prompt before other jobs were merged into its run (restored when the run is stopped by the usage limit) */
   own_text?: string
-  /** this run carries the list of what was forwarded during the usage limit (cleared when it completes) */
-  wall_list?: boolean
+  /** Queued: a fresh item gets one attempt. Starting/running: only this job can clear the wall, even after restart. */
+  wall_probe?: WallProbe
+  /** Number of forwards shown in this run (older state used true). Later forwards stay for the next run. */
+  wall_list?: number | true
   /** WO-237: this job reads the answer to a Call this member made (that Call's id); its reaction goes where that Call was made for */
   answer_to?: string
   /** a schedule's run: the conversation its answer is also written into (CODEX_RUNNER_REPORT_CONVERSATION, set at intake) */
@@ -520,11 +524,11 @@ export type Job = {
  *  person_message items alike, one conversation; conv:<conversation id> for a person_message with no client chat) */
 export type Sess = { dir: string; conversation_id: string | null; session_id: string | null; runs: number; thread: string | null; first_number: number | null }
 export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, Sess>; says: string[]
-  span: { id: string; started_at: string; trigger: any } | null; last_turn: { id: string; outcome: 'done' | 'failed'; ended_at: string } | null
+  span: { id: string; started_at: string; trigger: any } | null; last_turn: { id: string; outcome: 'done' | 'failed' | 'interrupted'; ended_at: string } | null
   idle_since: string | null; last_activity_at: string | null
-  /** the account's usage limit (12-20 22:59Z: 「You've hit your usage limit … try again at Dec 27th, 2026 8:41 AM」): nothing starts before
-   *  walled_until; nothing new is taken; the jobs it stopped wait, not failed */
+  /** The reset time is a probe deadline. Keep the episode (and the bridge's blocker) until a probe gets through. */
   walled_until?: string | null; walled_since?: string | null; walled_note?: string | null
+  wall_last_at?: string | null; wall_auth?: string | null
   /** CODEX_RUNNER_WALL_FORWARD: what was forwarded while walled (listed at the start of the first run after) */
   wall_forwarded?: Array<{ at: string; from: string; kind: string; call_id: string | null; line: string; to: string; until: string }> } & ItemsState
 const BUSY: ReadonlySet<JobState> = new Set(['starting', 'running', 'finishing'])
@@ -912,6 +916,7 @@ export class CodexRunner {
   private keptNamed = new Set<string>()
   private sweeping = false
   private timers = new Set<ReturnType<typeof setTimeout>>()
+  private wallTimer?: ReturnType<typeof setTimeout>
   private reporting = new Set<string>()
   private stopped = false
   private formsLoop: Promise<void> | null = null
@@ -1017,7 +1022,7 @@ export class CodexRunner {
     else if (this.cfg.mailBad) this.log('warn', `CODEX_RUNNER_MAIL=${JSON.stringify(this.cfg.mailBad)} is not 1: ignored, a mail is left waiting`)
     if (this.cfg.priority) this.log('info', `priority: a person's message, a Call and a mail run before alerts and schedules (${this.reserved()} slot kept for them); queued alerts of one monitor are merged into the newest (CODEX_RUNNER_PRIORITY=1)`)
     else if (this.cfg.priorityBad) this.log('warn', `CODEX_RUNNER_PRIORITY=${JSON.stringify(this.cfg.priorityBad)} is not 1: ignored, first in, first out`)
-    if (this.cfg.wallForward) this.log('info', `wall forward: while the account's usage limit holds, a Call or an alert sent here goes to ${this.cfg.wallForward} (CODEX_RUNNER_WALL_FORWARD)`)
+    if (this.cfg.wallForward) this.log('info', `wall forward: refused Calls and critical alerts go to ${this.cfg.wallForward} (CODEX_RUNNER_WALL_FORWARD)`)
     if (this.cfg.mergeCalls) this.log('info', `merge calls: a Call is taken the moment it comes; a session's queued Calls run together in its next run, its last message each one's result and reply (CODEX_RUNNER_MERGE_CALLS=1)`)
     if (this.cfg.wake) this.log('info', `wake: codex-wake on every run's PATH; a registered background job wakes its session when it ends, and once at its timeout (CODEX_RUNNER_WAKE=1, looked at every ${(this.cfg.wakePollMs ?? 3000) / 1000} s)`)
     else if (this.cfg.wakeBad) this.log('warn', `CODEX_RUNNER_WAKE=${JSON.stringify(this.cfg.wakeBad)} is not 1: ignored, no codex-wake`)
@@ -1043,10 +1048,7 @@ export class CodexRunner {
     if (this.cfg.keepMs > 0) this.later(60_000, () => void this.sweepLoop())
     if (this.cfg.wake) this.later(this.cfg.wakePollMs ?? 3000, () => this.wakeLoop())
     this.later(2_000, () => this.controlLoop())
-    if (this.walled()) {                                            // the usage limit from before the restart: still waiting for it to lift
-      this.log('warn', `the account's usage limit: nothing starts or is taken until ${this.state.walled_until}`)
-      this.later(Date.parse(this.state.walled_until!) - this.now() + 1_000, () => this.pump())
-    }
+    if (this.walled()) this.armWallCheck()
   }
   // ---------------------------------------------------------------- the operator's cancel (--cancel-queued)
   /** <stateDir>/control/cancel-*.json, written by `--cancel-queued <sender>` (12-20, Nestor mesh 55222: his queued Calls carried orders he
@@ -1191,7 +1193,7 @@ export class CodexRunner {
   private reapStrays(j: Job): void {
     const d = j.dir
     if (!d) return
-    const next = (): boolean => this.state.jobs.some(o => o !== j && o.dir === d && o.state === 'running')
+    const next = (): boolean => this.state.jobs.some(o => o.dir === d && o.state === 'running') // includes a retry of j itself
     if (next()) return
     const keep = this.wakeGroups()                                // CODEX_RUNNER_WAKE: codex-wake run's groups are waited for, not strays
     const free = (ps: number[]): number[] => {
@@ -1228,6 +1230,7 @@ export class CodexRunner {
     this.take?.stop()
     this.peek?.stop()
     this.items.stop()
+    clearTimeout(this.wallTimer)
     for (const t of this.timers) clearTimeout(t)
     this.timers.clear()
     this.formsOn = false
@@ -1805,28 +1808,68 @@ export class CodexRunner {
     }
   }
 
-  /** the account hit its usage limit in this run: the run and the jobs merged into it go back to waiting (not failed: nothing was done for
-   *  them, and their callers would be told a failure); nothing starts and nothing new is taken until it lifts, when one run tries again;
-   *  the member shows the usage_limit blocker until then */
+  // -------------------------------------------------------------- account usage limit
+  walled(): boolean { return !!this.state.walled_until }
+
+  /** stat follows the runner home's symlink. Never open the login or include it in the logs. */
+  private loginIdentity(): string | null {
+    const home = this.cfg.codexHome ?? (process.env.CODEX_HOME || join(homedir(), '.codex'))
+    try {
+      const s = statSync(join(home, 'auth.json'), { bigint: true })
+      return `${s.ino}:${s.mtimeNs}:${s.size}`
+    } catch { return null }
+  }
+  private nextWallProbe(): number {
+    const s = this.state
+    // Before probes existed the saved wall had only a reset. Give it one attempt on upgrade.
+    return Math.min(Date.parse(s.walled_until!) || 0, (Date.parse(s.wall_last_at ?? '') || 0) + this.cfg.wallProbeMs)
+  }
+  private wallDue(): WallProbe | null {
+    const auth = this.loginIdentity()
+    if (auth && this.state.wall_auth !== undefined && auth !== this.state.wall_auth) return 'probe_after_switch'
+    if (this.now() >= Date.parse(this.state.walled_until!)) return 'probe_after_reset'
+    return this.now() >= this.nextWallProbe() ? 'probe_retry' : null
+  }
+  /** One timer even after many refusals. Once due, an empty queue stays eligible for the next real item. */
+  private armWallCheck(): void {
+    clearTimeout(this.wallTimer)
+    const left = this.nextWallProbe() - this.now()
+    this.wallTimer = setTimeout(() => {
+      if (this.stopped || !this.walled()) return
+      this.pump()
+      this.armWallCheck()
+    }, left > 0 ? Math.min(left, 30_000) : 30_000)
+  }
+  /** The refused jobs keep their claims. Restore each part of a merged run before saving the episode. */
   private hitWall(j: Job, until: number, error: string): void {
     const iso = new Date(until).toISOString()
     const back = [j, ...(j.merged ?? []).map(id => this.state.jobs.find(y => y.id === id)).filter((x): x is Job => !!x)]
     for (const x of back) {
       x.state = 'queued'; x.merged_into = undefined; x.why = undefined; x.outcome = undefined; x.timed_out = undefined
       if (x.own_text !== undefined) { x.text = x.own_text; x.own_text = undefined }
-      this.changed(x)
+      x.wall_probe = undefined; x.wall_list = undefined; x.updated_at = this.iso()
     }
     j.merged = undefined; j.parts = undefined
     this.state.walled_since ??= this.iso()
     this.state.walled_until = iso
     this.state.walled_note = cut(error, 300)
-    this.closeSpanIfIdle('failed')
-    this.log('warn', `${j.id}: the account's usage limit (${cut(error, 200)}): ${back.length} job(s) wait; nothing starts or is taken until ${iso}`)
-    this.save()
-    this.obs.update(this.observation())
-    this.later(Math.max(1_000, until - this.now() + 1_000), () => this.pump())
+    this.state.wall_last_at = this.iso()
+    this.state.wall_auth = this.loginIdentity()
+    this.closeSpanIfIdle('interrupted')
+    this.log('warn', `${j.id}: usage limit: ${back.length} job(s) wait, reset ${iso}, next timed probe ${this.iso(this.nextWallProbe())}`)
+    this.changed()
+    this.armWallCheck()
     if (this.cfg.wallForward) void this.forwardQueued()
+    queueMicrotask(() => this.pump())                              // recover() may still be walking the jobs
     if (this.take?.canReceive) this.peek?.reset()                  // what waits in Onsen is looked at again (WALL_FORWARD takes it on)
+  }
+  private clearWall(j: Job): void {
+    this.log('info', `${j.id}: the usage limit has lifted (${j.wall_probe})`)
+    clearTimeout(this.wallTimer)
+    const s = this.state
+    s.walled_until = s.walled_since = s.walled_note = s.wall_last_at = s.wall_auth = null
+    for (const x of s.jobs) x.wall_probe = undefined
+    if (this.take?.canReceive) this.peek!.reset()
   }
   /** CODEX_RUNNER_WALL_FORWARD: one Call or alert, sent to this member while walled, goes to the forward member as a Call; the original's
    *  result says so and its Item is completed. Not sent (no answer, a refusal): the row goes back to waiting */
@@ -1861,18 +1904,15 @@ export class CodexRunner {
       x.state = 'skipped'; x.why = `用量上限期間轉給 ${this.cfg.wallForward}`; this.changed(x)
     }
   }
-  /** before walled_until nothing starts and nothing new is taken */
-  walled(): boolean {
-    const u = this.state.walled_until ? Date.parse(this.state.walled_until) : NaN
-    return Number.isFinite(u) && u > this.now()
-  }
-
   // ---------------------------------------------------------------- at most N at once, one per conversation
   busy(): Job[] { return this.state.jobs.filter(j => BUSY.has(j.state)) }
   pump(): void {
-    if (this.stopped || this.walled()) return
-    if (this.cfg.priority) this.collapseQueuedAlerts()
+    if (this.stopped) return
+    const wall = this.walled()
+    if (!wall && this.cfg.priority) this.collapseQueuedAlerts()
     const busy = this.busy()
+    if (wall && (busy.some(j => j.wall_probe) || codexHomeReady(this.cfg))) return
+    const due = wall ? this.wallDue() : null
     const keys = new Set(busy.map(j => j.key))
     let free = this.cfg.max - busy.length
     // PRIORITY: a person's message, a Call, a mail before alerts and schedules (each group in the order it came; a schedule is not starved by
@@ -1883,10 +1923,19 @@ export class CodexRunner {
     for (const j of order) {
       if (free <= 0) break
       if (j.state !== 'queued' || keys.has(j.key)) continue
+      if (wall) {
+        if (!due && !j.wall_probe) continue
+        j.wall_probe = due ?? j.wall_probe
+        this.log('info', `${j.id}: usage limit: ${j.wall_probe}`)
+        void this.begin(j)
+        return
+      }
       keys.add(j.key)
       free--
       void this.begin(j)
     }
+    // A forwarded Call may have left no work here. Revisit the Items held back in Onsen.
+    if (due && free > 0 && this.take?.canReceive) this.peek!.reset()
   }
   private openSpan(j: Job): void {
     if (this.state.span) return
@@ -1895,7 +1944,7 @@ export class CodexRunner {
       trigger: j.source !== 'call' && j.message_id ? { kind: 'message', conversation_id: j.conversation_id ?? c?.conversation_id ?? null, message_id: j.message_id }
         : { kind: 'other' } }
   }
-  private closeSpanIfIdle(outcome: 'done' | 'failed'): void {
+  private closeSpanIfIdle(outcome: 'done' | 'failed' | 'interrupted'): void {
     if (this.busy().length || !this.state.span) return
     this.state.last_turn = { id: this.state.span.id, outcome, ended_at: this.iso() }
     this.state.span = null
@@ -2003,16 +2052,17 @@ export class CodexRunner {
   /** accept → folder and attachments → running → codex */
   private async begin(j: Job): Promise<void> {
     j.state = 'starting'
-    if (j.source === 'person') this.mergeQueued(j)
-    if (this.cfg.mergeCalls && this.turnKind(j)) await this.mergeTurn(j)   // one run reads everything queued for its session
-    if (this.state.wall_forwarded?.length && !this.walled()) {        // WALL_FORWARD: the first run after the limit lifts reads what went elsewhere
+    // A probe spends one attempt on exactly one job, even on a shared session.
+    if (!j.wall_probe && j.source === 'person') this.mergeQueued(j)
+    if (!j.wall_probe && this.cfg.mergeCalls && this.turnKind(j)) await this.mergeTurn(j)
+    if (this.state.wall_forwarded?.length && (!this.walled() || j.wall_probe)) {
       const w = this.state.wall_forwarded
       j.own_text ??= j.text
       j.text = [`〔你的 Codex 用量到上限那段時間（到 ${w[0]!.until}），runner 把 ${w.length} 件轉給 ${w[0]!.to} 處理〕`,
         ...w.map(f => `- ${f.at.slice(0, 16).replace('T', ' ')}Z ${f.from} 的${f.kind === 'alert' ? '警報' : '呼叫'}${f.call_id ? ` Call ${f.call_id}` : ''}：${f.line}`), '', j.text].join('\n')
-      j.wall_list = true
+      j.wall_list = w.length
     }
-    else if (j.wake) this.mergeWakes(j)
+    else if (j.wake && !j.wall_probe) this.mergeWakes(j)
     // WO-212: the Item is in the session now (its Call reads running); the messages merged into this run with it
     for (const x of [j, ...(j.merged ?? []).map(id => this.state.jobs.find(y => y.id === id))]) if (x?.item_id) this.items.report(x.item_id, 'in_session', { session_id: 'main' })
     this.openSpan(j)
@@ -2038,7 +2088,7 @@ export class CodexRunner {
         try { if (existsSync(rules) && !existsSync(here)) symlinkSync(relative(conv.dir, rules), here) } catch (e) { this.log('warn', `${j.id}: GEMINI.md not linked into ${conv.dir}: ${e}`) }
       }
       await this.fetchAttachments(j)
-      const ask = devAsk(j.text)
+      const ask = devAsk(j.own_text ?? j.text)
       if (ask) this.prepareDev(j, ask)                              // the clone and its branch, before Codex starts (it never pushes)
       conv.runs++
       j.n = conv.runs
@@ -2384,9 +2434,10 @@ export class CodexRunner {
   }
   private limit(j: Job): number { return j.dev ? this.cfg.devTimeoutMs : this.cfg.timeoutMs }
   private armTimeout(j: Job): void {
+    const run = j.n
     const left = Date.parse(j.started_at!) + this.limit(j) - this.now()
     this.later(left, () => {
-      if (j.state !== 'running' || !j.pid) return
+      if (j.state !== 'running' || j.n !== run || !j.pid) return
       j.timed_out = true
       this.log('warn', `${j.id}: ${Math.round(this.limit(j) / 1000)} s without finishing: SIGTERM to its process group, SIGKILL in ${this.cfg.killGraceMs / 1000} s`)
       this.save()
@@ -2442,9 +2493,11 @@ export class CodexRunner {
     const adopted = code === null && signal === null && !j.why
     const noLast = !!j.mail && !last                                // WO-240: a mail run that left no last message has nothing to reply: failed
     const ok = !j.timed_out && !j.why && !noLast && (!agy || agy.completed) && (adopted ? ev.completed && !!last : code === 0)
+    // A pre-wall run finishing late says nothing about the account now. A real non-limit reply
+    // releases the queue, even if this particular job failed. A spawn error or lost process cannot.
+    if (j.wall_probe && (ok || ev.error)) this.clearWall(j)
     if (ok) {
-      if (this.state.walled_until) { this.log('info', `${j.id}: completed: the usage limit has lifted`); this.state.walled_until = this.state.walled_since = this.state.walled_note = null }
-      if (j.wall_list) this.state.wall_forwarded = []
+      if (j.wall_list) this.state.wall_forwarded = j.wall_list === true ? [] : this.state.wall_forwarded?.slice(j.wall_list)
       j.outcome = 'completed'
       j.result_text = last || '（Codex 沒有留下最後一則訊息）'
       const made = madeBy(j.dir!, j.before ?? {}, j.dev ? 'repo' : undefined)
@@ -3027,7 +3080,7 @@ export class CodexRunner {
         turn: run ? { id: s.span!.id, started_at: s.span!.started_at, trigger: s.span!.trigger } : null,
         doing: run ? { kind: 'tool', tool: this.cfg.engine === 'agy' ? 'agy -p' : TOOL, since: s.span!.started_at } : null,
         blockers: this.walled() ? [{ id: 'usage_limit', reason: 'usage_limit', since: s.walled_since ?? reported, until: s.walled_until!, menu_kind: null, assignee: null, action_id: null,
-          summary: `用量到上限，等到 ${s.walled_until!.slice(0, 16).replace('T', ' ')}Z` }] : [], last_turn: s.last_turn }],
+          summary: '用量到上限，換登入、新訊息或定時重試' }] : [], last_turn: s.last_turn }],
       background: { agents: 0, shells: 0, tasks: busy.length, monitors: 0, ...(sendJobs ? { agent_details: jobRows(s.jobs, this.now(), detail) } : {}) },
       ...(this.accepts.has('capabilities') ? { capabilities: [] } : {}), // this runner has no peek responder
       queue: { pending: queued, unread_by_member: 0 },
