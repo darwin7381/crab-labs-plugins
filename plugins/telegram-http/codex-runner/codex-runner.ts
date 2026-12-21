@@ -4016,9 +4016,11 @@ export class CodexRunner {
       sessions: [{ id: 'main', kind: 'main', thread_id: null, activity: run ? 'running' : 'idle', activity_since: run ? s.span!.started_at : (s.idle_since ?? reported),
         turn: run ? { id: s.span!.id, started_at: s.span!.started_at, trigger: s.span!.trigger } : null,
         doing: run ? { kind: 'tool', tool: this.cfg.engine === 'agy' ? 'agy -p' : TOOL, since: s.span!.started_at } : null,
-        blockers: [...held.map(j => ({ id:'review-' + j.id, reason:'other', since:j.updated_at ?? j.received_at,
+        // A running session cannot also advertise blockers in Onsen v1.
+        // Keep review jobs in the pending count while another CLI runs.
+        blockers: run ? [] : [...held.map(j => ({ id:'review-' + j.id, reason:'input_required', since:j.updated_at ?? j.received_at,
           until:null,menu_kind:null,assignee:null,action_id:null,summary:j.id + ' 等待主人核對' })),
-          ...(s.login_check ? [{ id:'login', reason:'other', since:s.login_check.since, until:null,menu_kind:null,assignee:null,
+          ...(s.login_check ? [{ id:'login', reason:s.login_check.failed ? 'input_required' : 'dependency', since:s.login_check.since, until:null,menu_kind:null,assignee:null,
             action_id:null,summary:s.login_check.failed ? '登入失效，等待核對' : '等待新登入試探' }] : []),
           ...(this.walled() ? [{ id: 'usage_limit', reason: 'usage_limit', since: s.walled_since ?? reported, until: s.walled_until!, menu_kind: null, assignee: null, action_id: null,
           summary: '用量到上限，換登入、新訊息或定時重試' }] : [])], last_turn: s.last_turn }],
