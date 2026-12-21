@@ -3205,3 +3205,63 @@ print(json.dumps({'status': status, 'private': 'PRIVATE_DETAIL'}))
     expect(records(onsen).filter(x => x.body.includes('恢復'))).toHaveLength(2)
   }, 8000)
 })
+
+// Optional cross-repository test. Only the checkout's fake profiles and two
+// loopback Onsen instances are used. Both children must start on the old login.
+const accountsRepo = process.env.CODEX_ACCOUNTS_TEST_REPO
+if (accountsRepo) test('two real runners and codex-swap share one local rotation and recover both original jobs', async () => {
+  const a = setup({ agent: 'alpha', owner: 'ops' }), b = setup({ agent: 'beta', owner: 'ops' })
+  const home = a.dir
+  const local = join(home, '.codex', 'auth.json')
+  const launcher = join(home, 'test-codex')
+  const fixture = spawnSync('python3', ['-B', '-c', `
+import sys
+from pathlib import Path
+from fleet import ALICE, BOB, auth
+root = Path(sys.argv[1])
+for directory, name in [(root / '.codex', ALICE), (root / '.codex-accounts' / BOB, BOB)]:
+    directory.mkdir(parents=True)
+    (directory / 'auth.json').write_bytes(auth(name))
+`, home], { cwd: join(accountsRepo, 'tests') })
+  expect(fixture.status).toBe(0)
+  writeFileSync(launcher, `#!/usr/bin/env python3
+from pathlib import Path
+import json, os, sys, time
+root = Path(__file__).parent
+if sys.argv[1:] == ['app-server']:
+    profile = Path(os.environ['CODEX_HOME'])
+    assert profile == root / '.codex' or profile == root / '.codex-accounts/bob@example.test'
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if 'id' not in msg: continue
+        result = {}
+        if msg['method'] == 'account/read':
+            result = {'account':{'email':'alice@example.test' if profile.name == '.codex' else profile.name}}
+        if msg['method'] == 'account/rateLimits/read':
+            result = {'rateLimits':{'primary':{'usedPercent':15}, 'secondary':{'usedPercent':30}}}
+        print(json.dumps({'id':msg['id'], 'result':result}), flush=True)
+    sys.exit(0)
+if 'resume' not in sys.argv:
+    (root / ('ready-' + str(os.getpid()))).touch()
+    for _ in range(200):
+        if len(list(root.glob('ready-*'))) == 2: break
+        time.sleep(0.01)
+    else: sys.exit(2)
+os.execv(${JSON.stringify(FAKE)}, [${JSON.stringify(FAKE)}] + sys.argv[1:])
+`, { mode: 0o700 })
+  for (const { cfg, onsen } of [a, b]) {
+    cfg.runnerHome = home
+    cfg.swapTool = join(accountsRepo, 'tools', 'codex-swap.py')
+    cfg.codexBin = launcher
+    const login = join(cfg.codexHome!, 'auth.json')
+    rmSync(login)
+    symlinkSync(local, login)
+    onsen.pushPerson(pm(9490, { text: 'LIMIT_ONCE' }))
+  }
+  const runners = [runner(a.cfg), runner(b.cfg)]
+  await Promise.all(runners.map(r => r.start()))
+  await until(() => runners.every(r => r.stats.completed === 1), 6000, 'both members back')
+  expect(runners.map(r => r.stats.runs)).toEqual([2, 2])
+  expect(runners.map(r => r.walled())).toEqual([false, false])
+  expect(readFileSync(join(home, '.codex-accounts', 'swap-log.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1)
+}, 12_000)
