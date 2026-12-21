@@ -121,3 +121,16 @@ describe('lanes-off daemon delivery', () => {
     rmSync(join(wallDir, 'OFF'))
   }, 15000)
 })
+
+test('N21 daemon with its normal transcript directories follows a runner in the subdirectory', async () => {
+  rmSync(statePath, { force: true })
+  mkdirSync(join(wallDir, 'runners'), { recursive: true })
+  const path = join(wallDir, 'runners', 'runner-wallbot.json')
+  for (const in_wall of [true, false]) {
+    const now = new Date().toISOString()
+    writeFileSync(path, JSON.stringify({ writer:'codex-runner', agent:'wallbot', engine:'agy', tmux:'runner-wallbot',
+      episode:'runner-1', since:now, updated_at:now, in_wall, cleared_at:in_wall ? null : now,
+      cleared_by:in_wall ? null : 'probe_retry' }))
+    expect(await until(async () => (await health())?.usage_wall?.walled === in_wall)).toBe(true)
+  }
+}, 15000)
