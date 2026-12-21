@@ -562,3 +562,19 @@ if 'truncate' in text:`))
   }
   expect(f.effects()).toEqual(['act once'])
 })
+
+test('D6 a misleading OK followed by another 401 cannot loop the restore or replay the job',async()=>{
+  const f=fixture()
+  accounts(f)
+  useCLI(f,cli.replace("if text.startswith('act'):",`if True:
+    emit(type='turn.failed',error={'status':401})
+    sys.exit(1)
+if text.startswith('act'):`))
+  const r=f.open(),j=f.queue(r,'check login')
+  r.pump()
+  await until(()=>f.runs().length>=2)
+  await Bun.sleep(450)
+  expect(j.state).toBe('held')
+  expect(f.runs()).toHaveLength(2)
+  expect(f.notice.filter(m=>m.body.includes('登入失效'))).toHaveLength(1)
+})
