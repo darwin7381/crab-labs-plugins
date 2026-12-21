@@ -1656,6 +1656,10 @@ export class OnsenClient {
   private headers(cred: string, extra: Record<string, string> = {}): Record<string, string> {
     return { 'Content-Type': 'application/json', Authorization: `Bearer ${cred}`, 'User-Agent': `onsen-telegram/${this.cfg.agent}`, ...extra }
   }
+  private requestSignal(timeoutMs = this.cfg.postTimeoutMs ?? 15_000, cancel?: AbortSignal) {
+    const timeout = AbortSignal.timeout(timeoutMs)
+    return cancel ? AbortSignal.any([cancel, timeout]) : timeout
+  }
   /** WO-145: one call to Onsen with this agent's credential (null: no credential); throws on a network error or the timeout. `headers` (WO-176): extra
    *  request headers (an Idempotency-Key) */
   async request(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown, timeoutMs = 15_000, headers?: Record<string, string>, cancel?: AbortSignal): Promise<{ status: number; json: any } | null> {
@@ -1664,10 +1668,9 @@ export class OnsenClient {
       if (method !== 'GET') warnWrite(this.cfg.log, method, path, body, 'no mesh credential')
       return null
     }
-    if (method === 'POST') return this.post(path, body ?? {}, cred, timeoutMs, headers)
-    if (method === 'PUT') return this.put(path, body ?? {}, cred, timeoutMs, headers)      // WO-197: the connector's edit (PUT /v1/messages/<id>)
-    const timeout = AbortSignal.timeout(timeoutMs)
-    const signal = cancel ? AbortSignal.any([cancel, timeout]) : timeout
+    if (method === 'POST') return this.post(path, body ?? {}, cred, timeoutMs, headers, { cancel })
+    if (method === 'PUT') return this.put(path, body ?? {}, cred, timeoutMs, headers, 'follow', cancel)      // WO-197: the connector's edit (PUT /v1/messages/<id>)
+    const signal = this.requestSignal(timeoutMs, cancel)
     return this.jsonCall(`${this.cfg.base}${path}`, { method, headers: this.headers(cred, headers), body: method === 'DELETE' ? JSON.stringify(body) : undefined, signal }, body)
   }
   /** WO-172: a PUT whose body is bytes (an avatar), with this agent's credential; null: no credential; throws on a network error or the timeout */
@@ -1696,7 +1699,7 @@ export class OnsenClient {
     return { status: r.status, bytes, mime }
   }
   /** WO-175: a JSON PUT with this agent's credential (a Call's state) */
-  private async put(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>, redirect: RequestRedirect = 'follow'): Promise<{ status: number; json: any }> {
+  private async put(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>, redirect: RequestRedirect = 'follow', cancel?: AbortSignal): Promise<{ status: number; json: any }> {
     // A plain-text refusal stays on one connector error line ({ error: <text> }); a manual redirect is the caller's answer, not a failed write.
     let raw = ''
     const began = performance.now()
@@ -1706,7 +1709,7 @@ export class OnsenClient {
       return new Response([101, 204, 205, 304].includes(r.status) ? null : raw, { status: r.status, headers: r.headers })
     }
     const url = `${this.cfg.base}${path}`
-    const init: RequestInit = { method: 'PUT', redirect, headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) }
+    const init: RequestInit = { method: 'PUT', redirect, headers: this.headers(cred, headers), body: JSON.stringify(body), signal: this.requestSignal(timeoutMs, cancel) }
     const blocked = this.gated(url, init.method)
     if (blocked) throw blocked
     const answer = await serviceJson(send, this.cfg.log, url, init, body, 'onsen', a => redirect === 'manual' && a.status >= 300 && a.status < 400)
@@ -1714,9 +1717,9 @@ export class OnsenClient {
     return answer
   }
   private async post(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>,
-    o: { livePeerQuote?: boolean; retryWithoutFiles?: boolean } = {}): Promise<{ status: number; json: any }> {
+    o: { livePeerQuote?: boolean; retryWithoutFiles?: boolean; cancel?: AbortSignal } = {}): Promise<{ status: number; json: any }> {
     const r = await this.jsonCall(`${this.cfg.base}${path}`, { method: 'POST', headers: this.headers(cred, headers),
-      body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) }, body, o.livePeerQuote)
+      body: JSON.stringify(body), signal: this.requestSignal(timeoutMs, o.cancel) }, body, o.livePeerQuote)
     // Batch writes can refuse individual records inside HTTP 200, including on the fast status path.
     if (r.status >= 200 && r.status < 300 && (path === '/messages/batch' || Object.values(BATCH_PATH).includes(path))) {
       const items = (body as { items: OnsenItem[] }).items, results = r.json?.results

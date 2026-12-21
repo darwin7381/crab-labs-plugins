@@ -45,20 +45,25 @@ export function agentOptions(origin: string) {
   return { ...KEEP_ALIVE, autoSelectFamily: false, connect }
 }
 
-type DialOptions = { resolve?: (host: string) => Promise<LookupAddress[]>; ca?: string }
+type DialOptions = { resolve?: (host: string) => Promise<LookupAddress[]>; ca?: string; poolIdleMs?: number }
 const CONNECT_MS = 10_000 // includes DNS, CONNECT and TLS, never the response
 const DNS_CACHE_MS = 5000
+const TCP_CONNECT_MS = 1000 // only while another address or family may still be tried
 const RETRY_CONNECT = /^(?:E(?:HOSTUNREACH|HOSTDOWN|NETUNREACH|NETDOWN|ADDRNOTAVAIL|CONNREFUSED|CONNRESET|TIMEDOUT)|UND_ERR_CONNECT_TIMEOUT)$/
 
-// Bun can return only one /etc/hosts entry with all:true. Share a short-lived
-// pair of lookups within this pool, including while either is still pending.
-// Consume the first usable answer, preferring A when both are ready.
+// Bun can return only one /etc/hosts entry with all:true. Share lookups
+// (including pending ones) within this pool, starting AAAA only on demand.
 function resolveHost(host: string, resolve?: DialOptions['resolve']) {
-  const queries = resolve ? [resolve(host)] : [4, 6].map(family => lookup(host, { all: true, family }))
-  const answers = queries.map((q, index) => q.then(
-    addresses => ({ index, addresses, error: undefined }), error => ({ index, addresses: [], error }),
-  ))
-  return { answers, expires: performance.now() + DNS_CACHE_MS }
+  const combined = resolve?.(host)
+  const queries: Partial<Record<4 | 6, Promise<LookupAddress[]>>> = {}
+  return {
+    expires: performance.now() + DNS_CACHE_MS,
+    addresses(family: 4 | 6) {
+      return queries[family] ??= combined
+        ? combined.then(all => all.filter(ip => ip.family === family))
+        : lookup(host, { all: true, family })
+    },
+  }
 }
 
 type DialParams = buildConnector.Options & { signal: AbortSignal }
@@ -68,39 +73,48 @@ function directConnector(origin: string, { resolve, ca }: DialOptions): buildCon
   const host = tls.servername
   let cached: ReturnType<typeof resolveHost> | undefined
 
-  // Do not race TLS handshakes. A working address gets the whole remaining
-  // budget. Only a connection failure before HTTP can advance to the next one.
+  // The socket stays private to the connector until the handshake succeeds.
+  // Once handed to undici it is too late to fall back to another address.
   async function dial(params: DialParams) {
     const { signal } = params
-    const attempt = (ip?: LookupAddress) => new Promise<Socket>((accept, reject) => {
+    const attempt = (ip?: LookupAddress, hasMore = false) => new Promise<Socket>((accept, reject) => {
       signal.throwIfAborted()
       const connect = buildConnector({
         ...tls, lookup: ip ? (_name, _options, done) => done(null, ip.address, ip.family) : undefined,
       })
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const connected = () => clearTimeout(timer)
       const cancel = () => socket.destroy(signal.reason)
       // undici 6 returns the connecting Socket but declares the return type void.
-      const socket = connect({ ...params, servername: host }, (err, connected) => {
+      const socket = connect({ ...params, servername: host }, (err, ready) => {
+        clearTimeout(timer)
+        socket.off('connect', connected)
         signal.removeEventListener('abort', cancel)
         if (err) reject(err)
-        else accept(connected)
+        else accept(ready)
       }) as unknown as Socket
       signal.addEventListener('abort', cancel, { once: true })
+      if (hasMore) {
+        // TCP connect precedes secureConnect. TLS gets all remaining time.
+        timer = setTimeout(() => socket.destroy(new errors.ConnectTimeoutError()), TCP_CONNECT_MS)
+        socket.once('connect', connected)
+      }
     })
     if (!host) return attempt()
     if (!cached || performance.now() >= cached.expires) cached = resolveHost(host, resolve)
     const batch = cached
-    const pending = new Map(batch.answers.entries())
-    const tried = new Set<string>()
     let failure: unknown
-    while (pending.size) {
-      const { index, addresses, error } = await Promise.race(pending.values())
+    for (const family of [4, 6] as const) {
       signal.throwIfAborted()
-      pending.delete(index)
-      failure ??= error
-      for (const ip of [...addresses].sort((a, b) => a.family - b.family)) {
+      let addresses: LookupAddress[]
+      try { addresses = await batch.addresses(family) }
+      catch (err) { failure ??= err; continue }
+      signal.throwIfAborted()
+      const tried = new Set<string>()
+      for (const [i, ip] of addresses.entries()) {
         if (tried.has(ip.address)) continue
         tried.add(ip.address)
-        try { return await attempt(ip) }
+        try { return await attempt(ip, family === 4 || i + 1 < addresses.length) }
         catch (err) {
           signal.throwIfAborted()
           if (!RETRY_CONNECT.test((err as NodeJS.ErrnoException).code ?? '')) throw err
@@ -108,7 +122,7 @@ function directConnector(origin: string, { resolve, ca }: DialOptions): buildCon
         }
       }
     }
-    if (!tried.size && cached === batch) cached = undefined
+    if (cached === batch) cached = undefined
     throw failure ?? Object.assign(new Error('No addresses for ' + host), { code: 'ENOTFOUND' })
   }
   return (params, callback) => {
@@ -122,7 +136,7 @@ function openSocket(connect: buildConnector.connector, params: buildConnector.Op
   caller: AbortSignal | undefined, callback: buildConnector.Callback) {
   const controller = new AbortController()
   const { signal } = controller
-  const abort = () => controller.abort(caller?.reason ?? new errors.RequestAbortedError())
+  const abort = () => controller.abort(caller?.reason || new errors.RequestAbortedError())
   const timeout = setTimeout(() => controller.abort(new errors.ConnectTimeoutError()), CONNECT_MS)
   let finished = false
   const done: buildConnector.Callback = (error, socket) => {
@@ -131,7 +145,8 @@ function openSocket(connect: buildConnector.connector, params: buildConnector.Op
     clearTimeout(timeout)
     caller?.removeEventListener('abort', abort)
     signal.removeEventListener('abort', cancelled)
-    if (!error) return callback(null, socket!)
+    if (!error && socket) return callback(null, socket)
+    if (!error) error = new errors.RequestAbortedError()
     // Undici treats UND_ERR_SOCKET from a dropped CONNECT as a recoverable
     // idle disconnect and otherwise resends CONNECT indefinitely.
     if ((error as NodeJS.ErrnoException).code === 'UND_ERR_SOCKET') {
@@ -152,22 +167,24 @@ function openSocket(connect: buildConnector.connector, params: buildConnector.Op
 // set to one the pool sends each Client a single request at a time. Forward
 // that request's signal to its connector, including ProxyAgent's CONNECT.
 class SignalClient extends Client {
-  private signal?: AbortSignal
+  // The active undici handler owns the signal. Keep it available through
+  // CONNECT cancellation without pinning the last caller on an idle client.
+  private signal?: WeakRef<AbortSignal>
 
   constructor(origin: NodeURL, options: Client.Options) {
     const connect = options.connect as buildConnector.connector
     super(origin, { ...options, pipelining: 1,
-      connect: (params, callback) => openSocket(connect, params, this.signal, callback),
+      connect: (params, callback) => openSocket(connect, params, this.signal?.deref(), callback),
     })
   }
 
   override dispatch(opts: Dispatcher.DispatchOptions & { signal?: AbortSignal }, handler: Dispatcher.DispatchHandlers) {
     const { signal } = opts
-    this.signal = signal
+    this.signal = signal ? new WeakRef(signal) : undefined
     if (opts.method === 'CONNECT' && signal) {
+      const observed: Dispatcher.DispatchHandlers = new DecoratorHandler(handler)
       // After the tunnel opens, cancellation must still close the socket
       // during the TLS handshake to the destination.
-      const observed: Dispatcher.DispatchHandlers = new DecoratorHandler(handler)
       observed.onUpgrade = (status, headers, socket) => {
         signal.addEventListener('abort', () => socket.destroy(), { once: true })
         handler.onUpgrade?.(status, headers, socket)
@@ -186,27 +203,58 @@ function newAgent(origin: string, options: DialOptions): Dispatcher {
   const opts = { ...KEEP_ALIVE, connect: directConnector(origin, options), factory: signalPool }
   const env = process.env
   if (!(env.https_proxy || env.HTTPS_PROXY || env.http_proxy || env.HTTP_PROXY)) return signalPool(origin, opts)
-  // ProxyAgent replaces connect for tunnels. Only resolve the proxy locally.
+  // EnvHttpProxyAgent selects the proxy (including NO_PROXY). In undici 6
+  // only ProxyAgent passes uri to its pool factory. HTTPS still uses CONNECT.
+  const proxyPool = (proxy: URL | NodeURL) =>
+    signalPool(proxy.origin, { ...KEEP_ALIVE, connect: directConnector(proxy.origin, options) })
   const proxyOpts = {
     ...opts, requestTls: { ...agentOptions(origin).connect, ca: options.ca },
-    clientFactory: (proxy: NodeURL) => signalPool(proxy, { ...KEEP_ALIVE, connect: directConnector(proxy.origin, options) }),
+    clientFactory: proxyPool,
+    factory(url: string | NodeURL, pool: Pool.Options & { uri?: string }) {
+      if (!pool.uri || !origin.startsWith('http:')) return signalPool(url, pool)
+      // Plain HTTP uses absolute-form. ProxyAgent already set the destination
+      // Host and rejected any caller-supplied proxy authorization.
+      const proxy = new URL(pool.uri)
+      const auth = proxy.username || proxy.password
+        ? 'Basic ' + Buffer.from(decodeURIComponent(proxy.username) + ':' + decodeURIComponent(proxy.password)).toString('base64')
+        : undefined
+      return proxyPool(proxy).compose(dispatch => (request, handler) => dispatch({
+        ...request, origin: proxy.origin, path: origin + request.path,
+        headers: auth ? { ...request.headers, 'proxy-authorization': auth } : request.headers,
+      }, handler))
+    },
   }
   return new EnvHttpProxyAgent(proxyOpts)
 }
 
 // Count completed exchanges, including a disconnect in the response body. Any HTTP
 // answer establishes reachability. Deliberately cancelling a poll does neither.
+type OriginPool = { agent: Dispatcher; failures: number; active: number; idle?: ReturnType<typeof setTimeout> }
 class OriginPools extends Dispatcher {
-  private readonly pools = new Map<string, { agent: Dispatcher; failures: number }>()
+  private readonly pools = new Map<string, OriginPool>()
   constructor(private readonly log: HttpLog, private readonly options: DialOptions) { super() }
+
+  private finished(origin: string, pool: OriginPool) {
+    if (--pool.active || this.pools.get(origin) !== pool) return
+    // An idle socket expires on its own, but undici retains the pool itself.
+    pool.idle = setTimeout(() => {
+      if (this.pools.get(origin) !== pool || pool.active) return
+      this.pools.delete(origin)
+      void pool.agent.close().catch(() => {})
+    }, this.options.poolIdleMs ?? KEEP_ALIVE.keepAliveTimeout)
+    pool.idle.unref()
+  }
 
   override dispatch(opts: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandlers): boolean {
     const origin = String(opts.origin)
-    const pool = this.pools.get(origin) ?? { agent: newAgent(origin, this.options), failures: 0 }
+    const pool: OriginPool = this.pools.get(origin) ?? { agent: newAgent(origin, this.options), failures: 0, active: 0 }
     this.pools.set(origin, pool)
+    clearTimeout(pool.idle)
+    pool.active++
     const observed: Dispatcher.DispatchHandlers = new DecoratorHandler(handler)
     observed.onComplete = trailers => {
       pool.failures = 0
+      this.finished(origin, pool)
       handler.onComplete?.(trailers)
     }
     observed.onError = error => {
@@ -218,6 +266,7 @@ class OriginPools extends Dispatcher {
         void pool.agent.close().catch(() => {})
         this.log('info', `http pool reset origin=${origin} failures=${RESET_AFTER} error=${code}`)
       }
+      this.finished(origin, pool)
       handler.onError?.(error)
     }
     return pool.agent.dispatch(opts, observed)
@@ -228,6 +277,7 @@ class OriginPools extends Dispatcher {
   retire(origin: string, why: string): void {
     const pool = this.pools.get(origin)
     if (!pool) return
+    clearTimeout(pool.idle)
     this.pools.delete(origin)
     void pool.agent.close().catch(() => {})
     this.log('info', `http pool reset origin=${origin} failures=${pool.failures} error=${why}`)
@@ -243,6 +293,8 @@ async function exchange(dispatcher: Dispatcher, input: string | URL, init: Reque
   const headers = new Headers(init.headers)
   if (!headers.has('accept-encoding')) headers.set('accept-encoding', 'gzip, deflate, br')
   for (let hops = 0; ; hops++) {
+    // undici 6 tests the truthiness of reason, even on a warm socket.
+    if (init.signal?.aborted) throw init.signal.reason || new errors.RequestAbortedError()
     const r = await request(url, { dispatcher, method, headers: Object.fromEntries(headers), signal: init.signal, body: payload })
     const location = r.headers.location
     if (!location || ![301, 302, 303, 307, 308].includes(r.statusCode)) return r

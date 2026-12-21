@@ -1,10 +1,11 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { connect, createServer, type AddressInfo, type Server, type Socket } from 'node:net'
+import { connect, createServer, type AddressInfo, type Server, Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer as createTlsServer } from 'node:tls'
+import { mockLookup } from './test-fixtures/service-dns.ts'
 import { agentOptions, serviceFetch } from './service-http.ts'
 
 test('pools never race address families and pin the TLS server name to the host (Epeius #209020)', () => {
@@ -83,7 +84,6 @@ async function post(port: number, answers: typeof v4[]) {
 for (const [title, bind, answers] of [
   ['unreachable IPv6 first in DNS, only IPv4 listening', v4.address, [{ address: '100::', family: 6 }, v4]],
   ['IPv4 refused, only IPv6 listening', v6.address, [v4, v6]],
-  ['first A refused, next A listening', v4.address, [{ address: '127.0.0.2', family: 4 }, v4]],
 ] as const) {
   test(`${title} keeps the DNS name for SNI, certificate verification and Host`, async () => {
     const { server, names, received, port } = await endpoint(bind)
@@ -95,6 +95,62 @@ for (const [title, bind, answers] of [
     } finally { server.close() }
   })
 }
+
+// A second loopback alias is optional on macOS. Inject only the first TCP
+// failure through the same TLS module as undici, then verify a real handshake.
+for (const mode of ['refused', 'stalled']) test(`first A ${mode} before TCP connect, second A gets one verified POST`, async () => {
+  const { server, names, received, port } = await endpoint(v4.address)
+  const first = { address: '192.0.2.1', family: 4 }
+  const attempts: string[] = []
+  const tls = require('node:tls')
+  const dial = tls.connect
+  const stub = spyOn(tls, 'connect').mockImplementation((opts: any, ...rest: any[]) => {
+    if (opts.servername !== host || +opts.port !== port) return dial(opts, ...rest)
+    let answer = ''
+    opts.lookup(host, {}, (_err: unknown, ip: string) => { answer = ip })
+    attempts.push(answer)
+    if (answer !== first.address) return dial(opts, ...rest)
+    const socket = new Socket()
+    if (mode === 'refused') queueMicrotask(() => socket.destroy(Object.assign(Error('refused'), { code: 'ECONNREFUSED' })))
+    return socket
+  })
+  try {
+    await post(port, [first, v4])
+    expect(attempts).toEqual([first.address, v4.address])
+    expect(names).toEqual([host])
+    expect(received).toHaveLength(1)
+    expect(received[0].toLowerCase()).toContain(`\r\nhost: ${host}:${port}\r\n`)
+  } finally { stub.mockRestore(); server.close() }
+}, 6000)
+
+test('a late A beats a ready AAAA whose TLS would stall, even on concurrent cold requests', async () => {
+  const { server, received, port } = await endpoint(v4.address)
+  const sockets: Socket[] = []
+  const stalled = createServer(s => { sockets.push(s); s.on('error', () => {}) })
+  const queries: number[] = []
+  const lookup = mockLookup(async family => {
+    queries.push(family)
+    if (family === 6) return [v6]
+    await Bun.sleep(45)
+    return [v4]
+  })
+  try {
+    await listen(stalled, v6.address, port)
+    await Promise.all(Array.from({ length: 4 }, async () => {
+      const send = serviceFetch(undefined, { ca: cert })
+      const res = await send(`https://${host}:${port}/write`, { method: 'POST', body: 'once', signal: AbortSignal.timeout(1200) })
+      expect(await res.text()).toBe('ok')
+    }))
+    expect(queries).toEqual([4, 4, 4, 4])
+    expect(sockets).toHaveLength(0)
+    expect(received).toHaveLength(4)
+  } finally {
+    lookup.mockRestore()
+    for (const s of sockets) s.destroy()
+    stalled.close()
+    server.close()
+  }
+})
 
 test('IPv4 goes first even with AAAA first in DNS and a reset during TLS falls back before writing', async () => {
   const { server, names, port } = await endpoint(v6.address)

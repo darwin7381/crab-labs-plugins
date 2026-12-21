@@ -1,4 +1,8 @@
 import { expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { OnsenClient } from './onsen-client.ts'
 
 // Run in children so a late uncaught ERR_INVALID_STATE fails the test even
 // when telegramFile itself has already returned the correct refusal.
@@ -31,3 +35,18 @@ for (const via of ['default', 'bridge']) for (const status of [404, 200]) {
     expect(child.exitCode).toBe(0)
   })
 }
+
+for (const method of ['POST', 'PUT'] as const) test(`Onsen ${method} observes caller cancellation during the request`, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'onsen-cancel-'))
+  const ac = new AbortController()
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch() {
+    ac.abort(new Error('stop write'))
+    await Bun.sleep(200)
+    return Response.json({ ok: true })
+  } })
+  try {
+    const client = new OnsenClient({ base: 'http://127.0.0.1:' + server.port, credential: () => crypto.randomUUID(),
+      dir, log: () => {}, agent: 'lab', record: false })
+    await expect(client.request(method, '/late', {}, 1500, undefined, ac.signal)).rejects.toThrow('stop write')
+  } finally { await server.stop(true); rmSync(dir, { recursive: true, force: true }) }
+})

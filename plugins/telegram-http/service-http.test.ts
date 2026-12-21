@@ -155,3 +155,99 @@ test('ETIMEOUT from the DNS resolver counts toward the three-error pool reset', 
   expect(resets).toHaveLength(1)
   expect(resets[0]).toContain('failures=3 error=ETIMEOUT')
 })
+
+test('HTTP uses absolute-form through a forward proxy, including Host, query and NO_PROXY bypass', async () => {
+  const before = { http_proxy: process.env.http_proxy, no_proxy: process.env.no_proxy }
+  const requests: string[] = []
+  const proxy = createServer(socket => {
+    socket.on('error', () => {}).once('data', data => {
+      const headers = data.toString().split('\r\n')
+      requests.push(headers[0]!, headers.find(h => /^host:/i.test(h))?.toLowerCase() ?? '')
+      socket.end('HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok')
+    })
+  })
+  await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve))
+  const direct = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('direct') })
+  try {
+    process.env.http_proxy = 'http://127.0.0.1:' + (proxy.address() as AddressInfo).port
+    process.env.no_proxy = '127.0.0.1'
+    const send = serviceFetch()
+    const url = 'http://mock.test:8080/v1/systemone?q=1'
+    expect(await (await send(url, { method: 'POST', body: 'once', signal: AbortSignal.timeout(1500) })).text()).toBe('ok')
+    expect(await (await send('http://127.0.0.1:' + direct.port)).text()).toBe('direct')
+    expect(requests).toEqual(['POST ' + url + ' HTTP/1.1', 'host: mock.test:8080'])
+  } finally {
+    for (const [k, v] of Object.entries(before)) {
+      if (v == null) delete process.env[k]
+      else process.env[k] = v
+    }
+    proxy.close()
+    await direct.stop(true)
+  }
+})
+
+for (const warm of [false, true]) test(`falsy abort reasons stop a ${warm ? 'warm' : 'cold'} POST before dispatch`, async () => {
+  let posts = 0
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
+    if (req.method === 'POST') posts++
+    return new Response('ok')
+  } })
+  const url = 'http://127.0.0.1:' + server.port
+  try {
+    const send = serviceFetch()
+    if (warm) { await (await send(url)).text(); await Bun.sleep(25) }
+    for (const reason of [false, 0, '']) {
+      const ac = new AbortController()
+      ac.abort(reason)
+      await expect(send(url, { method: 'POST', body: 'once', signal: ac.signal })).rejects.toMatchObject({ name: 'AbortError' })
+    }
+    expect(posts).toBe(0)
+  } finally { await server.stop(true) }
+})
+
+test('idle clients release caller signals across origins before pool retirement', async () => {
+  const send = serviceFetch(() => {})
+  const refs: WeakRef<AbortSignal>[] = []
+  const urls = new Set<string>()
+  async function visit() {
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('ok', { headers: { connection: 'close' } }) })
+    const url = 'http://127.0.0.1:' + server.port
+    const signal = new AbortController().signal
+    refs.push(new WeakRef(signal))
+    urls.add(url)
+    try { await (await send(url, { signal })).text() } finally { await server.stop(true) }
+  }
+  try {
+    for (let i = 0; i < 24; i++) await visit()
+    for (let i = 0; i < 5; i++) { await Bun.sleep(25); Bun.gc(true) }
+    expect(refs.filter(ref => ref.deref()).length).toBeLessThan(4)
+  } finally { for (const url of urls) send.retire(url, 'done') }
+})
+
+test('an idle origin expires without interrupting an active request on the same pool', async () => {
+  let resolutions = 0
+  const send = serviceFetch(() => {}, { poolIdleMs: 60, resolve: async () => {
+    resolutions++
+    return [{ address: '127.0.0.1', family: 4 }]
+  } })
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    if (new URL(req.url).pathname === '/hold') { started.resolve(); await finish.promise }
+    return new Response('ok', { headers: { connection: 'close' } })
+  } })
+  const url = 'http://idle.test:' + server.port
+  const get = async () => (await send(url)).text()
+  try {
+    const hold = send(url + '/hold').then(r => r.text())
+    await started.promise
+    expect(await get()).toBe('ok')
+    await Bun.sleep(150)
+    expect(await get()).toBe('ok')
+    expect(resolutions).toBe(1)
+    finish.resolve()
+    expect(await hold).toBe('ok')
+    await Bun.sleep(150)
+    expect(await get()).toBe('ok')
+    expect(resolutions).toBe(2)
+  } finally { finish.resolve(); await server.stop(true) }
+})

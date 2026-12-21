@@ -1,5 +1,5 @@
-import { expect, spyOn, test } from 'bun:test'
-import * as dns from 'node:dns/promises'
+import { expect, test } from 'bun:test'
+import { mockLookup } from './test-fixtures/service-dns.ts'
 import { createServer, type AddressInfo, type Socket } from 'node:net'
 import { serviceFetch } from './service-http.ts'
 import { apiHttp } from './api-http.ts'
@@ -74,9 +74,12 @@ test('aborting during DNS does not open a late socket or abort the next call on 
   } finally { server.close() }
 })
 
-for (const ready of [v4, v6]) test(`ready IPv${ready.family} does not wait for a stuck sibling DNS query`, async () => {
-  const lookup = spyOn(dns, 'lookup').mockImplementation(async (_host, opts) => {
-    if (opts.family !== ready.family) { await Bun.sleep(900); return [] }
+for (const ready of [v4, v6]) test(`IPv${ready.family} is reached with only the necessary DNS queries`, async () => {
+  const queries: number[] = []
+  const lookup = mockLookup(async family => {
+    queries.push(family)
+    if (family === 4 && ready === v6) return []
+    if (family === 6 && ready === v4) { await Bun.sleep(900); return [] }
     return [ready]
   })
   const server = Bun.serve({ hostname: ready.address, port: 0, fetch: () => new Response('ok') })
@@ -84,14 +87,15 @@ for (const ready of [v4, v6]) test(`ready IPv${ready.family} does not wait for a
     const send = serviceFetch()
     const res = await send('http://dual.test:' + server.port, { signal: AbortSignal.timeout(400) })
     expect(await res.text()).toBe('ok')
+    expect(queries).toEqual(ready === v4 ? [4] : [4, 6])
   } finally { lookup.mockRestore(); await server.stop(true) }
 })
 
-test('successive new sockets reuse both family lookups', async () => {
+test('successive new IPv4 sockets reuse one A lookup without asking for AAAA', async () => {
   const queries: number[] = []
-  const lookup = spyOn(dns, 'lookup').mockImplementation(async (_host, opts) => {
-    queries.push(opts.family)
-    return opts.family === 4 ? [v4] : [v6]
+  const lookup = mockLookup(async family => {
+    queries.push(family)
+    return family === 4 ? [v4] : [v6]
   })
   let opened = 0
   const server = createServer(socket => {
@@ -104,7 +108,7 @@ test('successive new sockets reuse both family lookups', async () => {
     const url = 'http://dual.test:' + (server.address() as AddressInfo).port
     for (let i = 0; i < 5; i++) expect(await (await send(url)).text()).toBe('ok')
     expect(opened).toBe(5)
-    expect(queries).toEqual([4, 6])
+    expect(queries).toEqual([4])
   } finally { lookup.mockRestore(); server.close() }
 })
 
@@ -120,4 +124,86 @@ test('a complete DNS failure is not cached across calls', async () => {
     await expect(send(url)).rejects.toMatchObject({ code: 'ETIMEOUT' })
     expect(await (await send(url)).text()).toBe('ok')
   } finally { await server.stop(true) }
+})
+
+test('a pending A stays first until the caller cancels and never opens a late connection', async () => {
+  const queries: number[] = []
+  const answers = Promise.withResolvers<typeof v4[]>()
+  const lookup = mockLookup(async family => {
+    queries.push(family)
+    return family === 4 ? answers.promise : [v6]
+  })
+  let writes = 0
+  const server = Bun.serve({ hostname: v6.address, port: 0, fetch() { writes++; return new Response('ok') } })
+  try {
+    const send = serviceFetch()
+    await expect(send('http://dual.test:' + server.port, { method: 'POST', signal: AbortSignal.timeout(120) }))
+      .rejects.toMatchObject({ name: 'TimeoutError' })
+    answers.resolve([])
+    await Bun.sleep(30)
+    expect(queries).toEqual([4])
+    expect(writes).toBe(0)
+  } finally { answers.resolve([]); lookup.mockRestore(); await server.stop(true) }
+})
+
+test('a failed A lookup can use AAAA, and exhausting a cached batch forces fresh DNS on the next request', async () => {
+  const queries: number[] = []
+  let moved = false
+  const lookup = mockLookup(async family => {
+    queries.push(family)
+    if (family === 4) {
+      if (!moved) throw Object.assign(Error('no A'), { code: 'ENOTFOUND' })
+      return [v4]
+    }
+    return [v6]
+  })
+  const old = Bun.serve({ hostname: v6.address, port: 0, fetch: () => new Response('old', { headers: { connection: 'close' } }) })
+  const next = Bun.serve({ hostname: v4.address, port: old.port, fetch: () => new Response('new') })
+  const url = 'http://move.test:' + old.port
+  const send = serviceFetch()
+  try {
+    expect(await (await send(url)).text()).toBe('old')
+    await old.stop(true)
+    moved = true
+    await expect(send(url)).rejects.toMatchObject({ code: 'ECONNREFUSED' })
+    expect(await (await send(url)).text()).toBe('new')
+    expect(queries).toEqual([4, 6, 4])
+  } finally { lookup.mockRestore(); await old.stop(true); await next.stop(true) }
+})
+
+test('abort(false) while DNS is pending closes the connector with an error', async () => {
+  const pending = Promise.withResolvers<typeof v4[]>()
+  const started = Promise.withResolvers<void>()
+  const send = serviceFetch(undefined, { resolve: () => { started.resolve(); return pending.promise } })
+  const ac = new AbortController()
+  const request = send('http://dual.test/', { method: 'POST', signal: ac.signal })
+  try {
+    await started.promise
+    ac.abort(false)
+    await expect(request).rejects.toMatchObject({ name: 'AbortError' })
+  } finally { pending.resolve([]) }
+})
+
+test('disconnect after the IPv4 POST body cannot start AAAA or replay the write', async () => {
+  const queries: number[] = []
+  const lookup = mockLookup(async family => {
+    queries.push(family)
+    return family === 4 ? [v4] : [v6]
+  })
+  let writes = 0
+  const server = createServer(socket => {
+    let request = ''
+    socket.on('error', () => {}).on('data', chunk => {
+      request += chunk
+      if (request.endsWith('\r\n\r\nonce')) { writes++; socket.destroy() }
+    })
+  })
+  try {
+    await new Promise<void>(resolve => server.listen(0, v4.address, resolve))
+    const url = 'http://dual.test:' + (server.address() as AddressInfo).port
+    const send = serviceFetch()
+    await expect(send(url, { method: 'POST', body: 'once', signal: AbortSignal.timeout(1500) })).rejects.toThrow()
+    expect(writes).toBe(1)
+    expect(queries).toEqual([4])
+  } finally { lookup.mockRestore(); server.close() }
 })
