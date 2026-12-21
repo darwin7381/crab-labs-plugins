@@ -673,6 +673,9 @@ export function usageWall(error: string | null | undefined, now: number): number
   const t = m ? Date.parse(m[1]!.replace(/(\d+)(st|nd|rd|th)\b/, '$1')) : NaN
   return Number.isFinite(t) && t > now ? t : now + 3_600_000
 }
+/** CODEX_RUNNER_WALL_FORWARD: an alert the forward member gets as a Call while the limit holds (Nestor #216700: a warning has its own copy
+ *  addressed to him already, a forwarded one only rang Joey twice for one event) */
+const critical = (text: unknown): boolean => /【警報\s*critical/i.test(String(text ?? ''))
 /** a key as a folder name */
 const folderOf = (s: string): string => s.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'conversation'
 const tail = (s: string, lines: number, chars: number): string => { const t = s.split('\n').slice(-lines).join('\n'); return t.length > chars ? '…' + t.slice(-chars) : t }
@@ -1668,7 +1671,7 @@ export class CodexRunner {
         return
     }
     if (this.walled()) {                                            // the usage limit: forwarded (WALL_FORWARD) or left waiting in Onsen until it lifts
-      if (this.cfg.wallForward && (row.kind === 'call' || row.kind === 'alert') && row.call_id) await this.forwardRow(row)
+      if (this.cfg.wallForward && row.call_id && (row.kind === 'call' || (row.kind === 'alert' && critical(row.payload?.text)))) await this.forwardRow(row)
       return
     }
     if ((row.kind === 'alert' || row.kind === 'schedule') && this.cfg.priority) {   // PRIORITY: an alert or a schedule's fire waits its turn (takeAlerts)
@@ -1839,19 +1842,10 @@ export class CodexRunner {
     const to = this.cfg.wallForward!, until = this.state.walled_until ?? ''
     const body = [`〔轉給你：原收件人 ${this.cfg.agent}，它的 Codex 用量到上限（到 ${until}），這段期間不領件〕`,
       `原寄件人 ${from}（${kind === 'alert' ? '警報' : '呼叫'}${callId ? ` Call ${callId}` : ''}，${at.slice(0, 16).replace('T', ' ')}Z）`, '', text].join('\n')
-    // a warning alert goes as a mail (its reader takes them in batches; a Call each would ring Joey through the forward member's lanes, Nestor
-    // mesh 55487: 07:33, 08:01, 08:05); a critical alert and a Call to this member go as a Call
-    const severity = /【警報\s*([^】\s]*)/.exec(text)?.[1] ?? ''
-    const asMail = kind === 'alert' && severity !== 'critical'
     let r: Answer = null
-    try {
-      r = asMail
-        ? await this.onsen.req('POST', '/mail/send', { to, title: cut(`轉給你：${this.cfg.agent} 停擺期間的${severity || ''}警報${callId ? ` Call ${callId}` : ''}`, 50),
-            ask: `${this.cfg.agent} 用量到上限期間收到的警報，看要不要處理`, body: cut(body, 3400), no_reply: true })
-        : await this.onsen.req('POST', '/send', { to, kind: 'peer_call', dedupe: `wall-forward:${itemId}`, payload: { text: cut(body, SEND_TEXT_MAX) } })
-    } catch (e) { this.stats.last_error = String(e) }
-    if (r?.status !== 200) { this.log('warn', `item ${itemId}: forward to ${to}${asMail ? ' (mail)' : ''}: ${r ? `HTTP ${r.status} ${JSON.stringify(r.json?.detail ?? '').slice(0, 160)}` : 'no answer'}; left waiting`); return false }
-    const seq = asMail ? `信 ${r.json?.id ?? ''}` : r.json?.results?.[0]?.seq ?? r.json?.results?.[0]?.call_id ?? ''
+    try { r = await this.onsen.req('POST', '/send', { to, kind: 'peer_call', dedupe: `wall-forward:${itemId}`, payload: { text: cut(body, SEND_TEXT_MAX) } }) } catch (e) { this.stats.last_error = String(e) }
+    if (r?.status !== 200) { this.log('warn', `item ${itemId}: forward to ${to}: ${r ? `HTTP ${r.status} ${JSON.stringify(r.json?.detail ?? '').slice(0, 160)}` : 'no answer'}; left waiting`); return false }
+    const seq = r.json?.results?.[0]?.seq ?? r.json?.results?.[0]?.call_id ?? ''
     await this.settleUnrun(itemId, callId, `（codex-runner）${this.cfg.agent} 的 Codex 用量到上限（到 ${until}），這一件轉給 ${to}${seq ? `（#${seq}）` : ''}處理。`,
       `codex-runner: forwarded to ${to} during the usage limit`)
     ;(this.state.wall_forwarded ??= []).push({ at: this.iso(), from, kind, call_id: callId, line: cut(text.split('\n').find(l => l.trim()) ?? '', 120), to, until })
@@ -1862,7 +1856,7 @@ export class CodexRunner {
   /** CODEX_RUNNER_WALL_FORWARD, when the limit is hit: the Calls and alerts already taken and waiting to start go on too (the member's own wakes,
    *  schedules and mail stay) */
   private async forwardQueued(): Promise<void> {
-    for (const x of this.state.jobs.filter(y => y.state === 'queued' && y.item_id && y.call_id && !y.wake && !y.mail && (this.turnKind(y) === 'call' || y.kind === 'alert'))) {
+    for (const x of this.state.jobs.filter(y => y.state === 'queued' && y.item_id && y.call_id && !y.wake && !y.mail && (this.turnKind(y) === 'call' || (y.kind === 'alert' && critical(y.own_text ?? y.text))))) {
       if (!(await this.forwardOne(x.item_id!, x.caller ?? '?', x.kind === 'alert' ? 'alert' : 'call', x.call_id ?? null, x.received_at, x.own_text ?? x.text))) continue
       x.state = 'skipped'; x.why = `用量上限期間轉給 ${this.cfg.wallForward}`; this.changed(x)
     }
