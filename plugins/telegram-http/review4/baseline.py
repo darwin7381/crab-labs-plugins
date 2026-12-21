@@ -1,0 +1,54 @@
+"""Only the fixture and test inputs are adapted. Never patch main's implementation."""
+from pathlib import Path
+import os, subprocess as sp, sys, runpy, json
+root = Path.cwd()
+assert root == Path(os.environ['TMPDIR']) and root.name.startswith('rel-')
+here = Path(__file__).parent
+p = root / 'plugins/telegram-http'
+review = Path(sys.argv[1])
+fixture = (here.parent / 'runner-review-fixture.ts').read_text()
+fixture = '\n'.join(x for x in fixture.splitlines() if 'runner-wall.ts' not in x and 'group-probe.ts' not in x)
+fixture = fixture.replace('...newEpisode(cfg.agent,iso())', "id:'test'").replace('loginIdentity(cfg)', 'null')
+(p / 'runner-review-fixture.ts').write_text(fixture)
+src = (review / 'runner.test.ts').read_text()
+def section(a,b):
+    start = src.index(a)
+    return src[start:src.index(b,start)]
+# Identical work, with assertions for old APIs and observations on main.
+tests = section('import {test','import {effectiveModel') + section('const patchCLI','const storeFor') + section('const fakeRow','for(const engine')
+tests += section("test('X03", "test('X06").replace('GreaterThanOrEqual(2)', 'GreaterThanOrEqual(1)').replace('expect(r.save()).toBe(true)', 'r.save()').replace('expect(r.storageFailed).toBe(true)', '')
+tests = tests.replace("attached only to A", "attached to A and B").replace("[['B-only.txt'],[]]", "[['B-only.txt'],['B-only.txt']]").replace("['/v1/calls/1/state']", "['/v1/calls/1/state','/v1/calls/2/state']")
+tests += section("test('X13", "test('X14").replace('const got=agyEvents(nd(', "const file=join(f.home,'agy');writeFileSync(file,nd(").replace('expect([got.answer', 'const got=readAgyEvents(file);expect([got.answer')
+tests += section('for(const mode', "test('X18").replace("expect(events.get('50')[0].kind).toBe('background')","expect(events.get('50')[0].kind).toBe('not_taken')").replace("expect(g.calls.some(([m,p])=>m==='GET' && p==='/v1/items/49')).toBe(true)", '')
+tests += section("test('X22", "test('X23")
+tests += section("test('X27", "test('X28").replace('if(ok && r.items', 'if(r.items')
+tests += section("test('X29", "test('X30")
+(p / 'baseline.test.ts').write_text(tests + (here/'prior.ts').read_text())
+sp.run(['bun','test','--timeout','15000','./baseline.test.ts'],cwd=p,check=True)
+
+# Use the actual pre-branch setup and installation clauses with the review's stubs.
+deploy = (review / 'deploy.py').read_text()
+schedule=(root/'tools/harness/install.sh').read_text().split('# usage-wall keeper (WO-120):',1)[1].split('\n',1)[1]
+subprocess = sp
+exec(deploy[deploy.index('def sched('):deploy.index('linux=home/')])
+assert sched(root/'linux','Linux',True) == 0
+assert 'enable --now usage-wall-keeper.timer' in (root/'linux/ops').read_text()
+assert sched(root/'mac','Darwin') == sched(root/'mac','Darwin') == 0
+assert (root/'mac/ops').read_text().count('bootstrap') == 1
+print('Z02 Linux keeper enabled despite relay failure injection. Darwin unchanged keeper is not reloaded.')
+for command in ['sync-runner','auto-runner','restore-runner']:
+    res=sp.run([sys.executable,'tools/codex-swap.py',command,str(root/'home'),'review'],capture_output=True)
+    assert res.returncode == 1 and 'usage:' in json.loads(res.stdout)['error']
+print('Z05–07 Z11 X07–09 X23 X31 helper rejected all three runner commands')
+os.environ['USAGE_WALL_DIR']=str(root/'wall')
+g=runpy.run_path('tools/harness/usage_wall.py')
+d=Path(g['DIR'])/'runners'
+d.mkdir(parents=True,exist_ok=True)
+for case,steps in [('Y01',12),('Y02',2),('Y03',10)]:
+    for tick in range(steps):
+        row=dict(agent='b',tmux='runner-b',episode='e2',in_wall=case=='Y01',updated_at=g['iso'](g['now_s']()),
+                 runner_events=[dict(episode='e1',in_wall=True,probe_blind=True)])
+        (d/'runner-b.json').write_text(json.dumps(row))
+        assert not list(g['state_files']())
+        sp.run([sys.executable,'tools/harness/usage_wall.py','--relay-runners'],input=b'{}',check=True)
+    print(case,steps,'ticks, no runner reader, no relay marks')

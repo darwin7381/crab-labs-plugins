@@ -1,0 +1,81 @@
+
+import {readAgyEvents} from './codex-runner/agy.ts'
+import {usageWall, setupCodexHome, codexHomeReady} from './codex-runner/codex-runner.ts'
+import {readWallState} from './usage-wall.ts'
+import {statSync,renameSync,symlinkSync} from 'node:fs'
+for(const engine of ['codex','agy']) test('X01 X02 X18 X28 '+engine+' structured rejection, takeover with same shared history',async()=>{
+  const events=new Map(),f=fixture(engine,events),r=f.open(),j=f.queue(r,'act refuse')
+  patchCLI(f,cli.replaceAll("_id='thread'","_id=('other' if again else 'thread')")
+    .replace("if text.startswith('act'):", "if again: log('effects','wrong-session')\nif text.startswith('act'):"))
+  r.pump();await until(()=>j.state==='failed' && !r.items.pending())
+  expect([r.walled(),r.items.rec('21').end,!!r.canContinue]).toEqual([false,'completed',false])
+  // Even discarding the terminal report and simulating the next claim:
+  events.set('21',[events.get('21')[0],{kind:'lease_expired'},{kind:'claimed',claim_id:'next-claim'}])
+  await r.stop({offline:false})
+  const g=fixture(engine,events),s=g.open(),row=fakeRow(s,j.text)
+  s.items.taken(row,{});await s.takeWork(row);await until(()=>s.stats.failed===1)
+  expect([...f.effects(),...g.effects()]).toEqual(['act refuse','act refuse'])
+})
+test('X06 X10 X11 X19 X20 X21 X24 X25 X31 actual legacy wall with simultaneous mail, projects, model and login changes',async()=>{
+  const f=fixture(),r=f.open(),req=r.onsen.req
+  let waits=0,t=Date.now();f.cfg.now=()=>t;f.cfg.retryMs=2;f.cfg.max=4
+  r.onsen.req=async(m:string,p:string,b:any)=>p==='/mail/123'?(waits++,{status:503}):req(m,p,b)
+  const m=f.queue(r,'mail','other');Object.assign(m,{kind:'mail',mail:{id:'123'},call_id:null})
+  patchCLI(f,cli.replace("error={'code':'usage_limit_reached'}","error={'message':'usage limit'}"))
+  const real=r.session.bind(r)
+  r.session=async(j:any)=>{
+    const s=await real(j)
+    mkdirSync(join(s.dir,'.codex'),{recursive:true})
+    writeFileSync(join(s.dir,'.codex/config.toml'),j.key==='c'?'[model_providers.local]\nname="test"':'model="'+j.key+'"')
+    return s
+  }
+  for(const k of ['blocked','free-other','c']) f.queue(r,k==='free-other'?'slow refuse':'refuse',k)
+  r.pump();await until(()=>waits>7 && r.walled() && !r.procs.size)
+  for(let i=0;i<12;i++) await r.routeItem({...fakeRow(r,'work'),id:String(100+i),call_id:String(100+i),state:'waiting'})
+  writeFileSync(f.login+'.new',mockLogin('first@example.test')+' ');renameSync(f.login+'.new',f.login)
+  writeFileSync(join(f.cfg.codexHome,'config.toml'),'model="different-model"')
+  for(let i=0;i<4;i++){t+=61000;r.pump()}
+  expect([r.walled(),probes(f).length,f.runs().length,f.notice.length,r.state.episode,!!r.checkGroup,!!r.publishWall]).toEqual([true,0,3,0,undefined,false,false])
+  const state={...r.state,wall_notices:[1,2].map(n=>({idem_key:'codex:wall:review:previous:'+n+':clear'}))}
+  writeFileSync(f.journal,str(state));const s=f.open();s.pump()
+  expect([!!s.flushWallNotices,f.notice.length]).toEqual([false,0])
+})
+test('X14 X16 truncated turn and 403, X12 X30 no tool-enabled probes',async()=>{
+  expect([usageWall('quota exceeded: local temp directory full',1),usageWall('unexpected status 429 Too Many Requests',1)]).toEqual([null,null])
+  const f=fixture(),r=f.open(),req=r.onsen.req
+  r.onsen.req=async(m:string,p:string,b:any)=>p==='/messages'?{status:403}:req(m,p,b)
+  const j=f.queue(r,'truncate');r.pump();await until(()=>j.state==='done')
+  const b=f.queue(r,'second');r.pump();await until(()=>b.state==='done')
+  expect([probes(f).length,f.notice.length]).toEqual([0,0])
+})
+test('X15 X20 expired Claude and fresh runner snapshot in runners/',()=>{
+  const f=fixture(),dir=join(f.home,'wall'),now=Date.now()
+  mkdirSync(join(dir,'runners'),{recursive:true})
+  for(const [file,age] of [['claude',181000],['runners/runner-review',0]] as const)
+    writeFileSync(join(dir,file+'.json'),str({agent:'review',tmux:file.split('/').at(-1),episode:'e1',in_wall:!age,updated_at:iso(now-age)}))
+  expect(readWallState({agent:'review',transcriptDirs:[join(f.home,'claude-projects')]},{dir,now,env:{}})).toBeNull()
+})
+test('Z09 Z10 Z11 legacy setup keeps abnormal file and accepts header-only rollout. New installs share the login.',()=>{
+  const f=fixture(),r=f.open(),c=f.cfg,home=c.codexHome,before=statSync(f.login).ino
+  chmodSync(f.login,0o644);chmodSync(home,0o777)
+  const meta=nd({type:'session_meta',payload:{id:'prior'}})
+  for(const d of [home,c.authFrom]){
+    mkdirSync(join(d,'sessions'),{recursive:true})
+    writeFileSync(join(d,'sessions/rollout-prior.jsonl'),d===home?meta:meta+nd({type:'response_item',payload:{type:'message',role:'user'}}))
+  }
+  r.state.sessions={s:{session_id:'prior'}};r.save();setupCodexHome(c)
+  expect([statSync(f.login).ino===before,codexHomeReady(c),lines(join(home,'sessions/rollout-prior.jsonl')).length]).toEqual([true,null,1])
+  for(const n of ['a','b']){
+    const dest=join(f.home,n);setupCodexHome({...c,codexHome:dest,childHome:join(dest,'home')})
+    expect(statSync(join(dest,'auth.json')).ino).toBe(statSync(join(c.authFrom,'auth.json')).ino)
+  }
+})
+test('C4 C5 C6 X07 X08 X09 X23 legacy CLI launches directly even with a short lease and pending machine file',async()=>{
+  const f=fixture(),r=f.open(),j=f.queue(r,'slow act')
+  mkdirSync(join(f.home,'.codex-accounts'))
+  writeFileSync(join(f.home,'.codex-accounts/.machine.json'),str({id:'new',email:'second@example.test'}))
+  patchCLI(f,cli.replace("if text.startswith('act'):", "os.closerange(3,2048)\nlog('pid',os.getpid())\nif text.startswith('act'):"))
+  r.pump();await until(()=>lines(join(f.home,'pid')).length)
+  expect([j.pid,!!r.syncProfile,existsSync(join(f.cfg.codexHome,'.jobs.lock'))]).toEqual([+lines(join(f.home,'pid'))[0],false,false])
+  await until(()=>j.state==='done')
+})
