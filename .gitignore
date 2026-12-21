@@ -16,6 +16,7 @@ node_modules
 # Plugin runtime state (created at run time)
 **/.in_use/
 **/bot.lock
+**/bot.lock.guard
 **/bot.pid
 **/server.log
 **/launchd.out.log

@@ -1,20 +1,45 @@
 // Telegram (including agent-inbox) and Discord ship independently. Keep both copies in sync.
-import { dlopen } from 'bun:ffi'
+import { dlopen, read } from 'bun:ffi'
+import { Database } from 'bun:sqlite'
 import { spawnSync } from 'node:child_process'
-import { closeSync, constants, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, linkSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { constants as os } from 'node:os'
 import { join } from 'node:path'
 
 const LOCK_EX = 2, LOCK_NB = 4
-const libc = dlopen(process.platform === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6', {
-  flock: { args: ['int', 'int'], returns: 'int' },
-})
+const errnoSymbol = process.platform === 'darwin' ? '__error' : '__errno_location'
+function libc() {
+  return dlopen(process.platform === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6', {
+    [errnoSymbol]: { args: [], returns: 'ptr' },
+    flock: { args: ['int', 'int'], returns: 'int' },
+  })
+}
+let library: ReturnType<typeof libc> | undefined
 
-function psField(pid: number, field: 'lstart' | 'command'): string | undefined {
-  const r = spawnSync('ps', ['-p', String(pid), '-o', `${field}=`], { encoding: 'utf8' })
-  if (r.error || r.signal) return undefined
-  // An empty selection or an out-of-range PID can produce diagnostics on macOS.
-  if (r.status === 1 || r.status === 2) return ''
-  return r.status === 0 ? r.stdout.trim() : undefined
+// Retain the directory lease where supported. Neither success nor failure
+// tells us whether a daemon using just the old bot.lock protocol is alive.
+function directoryLease(dir: string): number | undefined {
+  let fd: number | undefined, busy = false
+  try {
+    const symbols = (library ??= libc()).symbols
+    fd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY)
+    const errno = symbols[errnoSymbol]()
+    if (symbols.flock(fd, LOCK_EX | LOCK_NB) === 0) return fd
+    // A pre-guard starter may already be replacing a stale record.
+    busy = !!errno && read.i32(errno) === os.errno.EWOULDBLOCK
+  } catch {}
+  if (fd !== undefined) closeSync(fd)
+  if (busy) throw Error(`STATE_DIR ${dir} is busy — refusing to start`)
+}
+
+function psField(pid: number, field: 'lstart' | 'command', utc = false): string | undefined {
+  try {
+    const r = spawnSync('ps', ['-p', String(pid), '-o', `${field}=`], {
+      encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'],
+      env: utc ? { ...process.env, TZ: 'UTC', LC_ALL: 'C' } : process.env,
+    })
+    if (!r.error && !r.signal && r.status === 0) return r.stdout.trim() || undefined
+  } catch {}
 }
 
 function readLock(path: string) {
@@ -24,64 +49,79 @@ function readLock(path: string) {
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return
     throw e
   }
-  // A legacy bare PID is also a valid JSON number. An interrupted write can be empty.
+  // A legacy bare PID is also a valid JSON number. 1.59.62 opens bot.lock
+  // before running ps, so an unfinished record is never evidence of death.
   let record
   try { record = JSON.parse(raw) } catch {}
-  return { pid: Number(record?.pid ?? raw), start: typeof record?.start === 'string' ? record.start.trim() : '' }
+  const pid = Number(record?.pid ?? raw)
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw Error(`cannot verify ${path} — refusing to start`)
+  return { pid, start: typeof record?.start === 'string' ? record.start.trim() : '', raw }
 }
 
-function ownerState(pid: number, start: string): 'live' | 'stale' | 'unknown' {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return 'stale'
+function stale(path: string, { pid, start }: { pid: number; start: string }): boolean {
+  if (pid > 0x7fffffff) return true
+  try { process.kill(pid, 0) }
+  catch (e) { return (e as NodeJS.ErrnoException).code === 'ESRCH' }
   if (process.platform === 'linux') {
-    // kill(tid, 0) also succeeds for another process's thread. Only a group leader can own the lock.
-    let status: string
-    try { status = readFileSync(`/proc/${pid}/status`, 'utf8') }
-    catch (e) {
-      const code = (e as NodeJS.ErrnoException).code
-      if (code === 'ENOENT' || code === 'ESRCH') return 'stale'
-      throw e
-    }
-    if (Number(/^Tgid:\s+(\d+)/m.exec(status)?.[1]) !== pid || /^State:\s+Z/m.test(status)) return 'stale'
+    // kill(tid, 0) also succeeds for another process's thread.
+    const status = readFileSync(`/proc/${pid}/status`, 'utf8')
+    const leader = /^Tgid:\s+(\d+)/m.exec(status)?.[1]
+    if ((leader && Number(leader) !== pid) || /^State:\s+Z/m.test(status)) return true
   }
-  // Older locks without a start time have only the bot's command line to go by.
-  const field = psField(pid, start ? 'lstart' : 'command')
-  if (field === undefined) return 'unknown'
-  const matches = start ? field === start : /server\.ts|telegram-http|discord-http|agent-inbox/.test(field)
-  return matches ? 'live' : 'stale'
+  // Legacy lstart has neither a zone nor a locale. Compare instants instead:
+  // the process that wrote this record cannot have started after the write.
+  // Allow for ps rounding to seconds. Missing/failed ps proves nothing.
+  const current = psField(pid, 'lstart', true)
+  if (!current || current === start) return false
+  if (Date.parse(current + ' UTC') > statSync(path).mtimeMs + 2000) return true
+  if (start) return false
+  const command = psField(pid, 'command')
+  return !!command && !/server\.ts|telegram-http|discord-http|agent-inbox/.test(command)
 }
 
 export function acquireBotLock(stateDir: string, warn?: (message: string) => void): () => void {
   const path = join(stateDir, 'bot.lock')
-  // Lock the stable directory through shutdown. Two starters must never both remove a stale
-  // record or mistake an unfinished write for one. The kernel releases this on a crash.
-  const fd = openSync(stateDir, constants.O_RDONLY | constants.O_DIRECTORY)
+  // Every starter, including one with working flock, must take the same
+  // kernel-released lock before inspecting or replacing bot.lock. Use Bun's
+  // SQLite byte-range locks on a stable, empty file. Never unlink this inode.
+  const guard = new Database(path + '.guard')
+  let fd: number | undefined
+  const close = () => {
+    if (fd !== undefined) closeSync(fd)
+    guard.close()
+  }
   try {
-    const locked = libc.symbols.flock(fd, LOCK_EX | LOCK_NB) === 0
+    const busy = (pid?: number) => Error(`STATE_DIR ${stateDir} is ${pid ? 'locked by live pid=' + pid : 'busy'} — refusing to start`)
+    try { guard.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE') }
+    catch (e) {
+      if ((e as { code?: string }).code === 'SQLITE_BUSY') throw busy(readLock(path)?.pid)
+      throw e
+    }
+    fd = directoryLease(stateDir)
     const holder = readLock(path)
-    // Older daemons hold only bot.lock, so check their identity even when flock succeeded.
-    const state = holder && ownerState(holder.pid, holder.start)
-    if (holder && state === 'live') {
-      throw Error(`STATE_DIR ${stateDir} is locked by live pid=${holder.pid} — refusing to start (another bot owns this state dir)`)
-    }
-    // If ps could not run, flock is the only evidence that no current daemon owns the directory.
-    if (!locked) throw Error(`STATE_DIR ${stateDir} is busy or directory locking is unavailable — refusing to start`)
-
-    // With no self row, retain the old empty-start format. The directory lock still
-    // excludes a second daemon even if ps has no rows at all.
+    if (holder && !stale(path, holder)) throw busy(holder.pid)
+    // Keep the local start for old readers. Publish the completed record in
+    // one exclusive step, including when an old starter races us.
     const record = JSON.stringify({ pid: process.pid, start: psField(process.pid, 'lstart') ?? '' })
-    if (holder) {
-      warn?.(state === 'unknown'
-        ? `cannot verify pid=${holder.pid} with ps, reclaiming bot.lock under the directory lock`
-        : `reclaiming stale lock from pid=${holder.pid}`)
-      unlinkSync(path)
-    }
-    writeFileSync(path, record, { flag: 'wx' })
+    const temp = path + '.' + crypto.randomUUID()
+    writeFileSync(temp, record, { flag: 'wx' })
+    try {
+      if (holder) {
+        warn?.(`reclaiming stale lock from pid=${holder.pid}`)
+        if (readFileSync(path, 'utf8') !== holder.raw) throw busy()
+        unlinkSync(path)
+      }
+      linkSync(temp, path)
+    } finally { unlinkSync(temp) }
+    let released = false
     return () => {
+      if (released) return
+      released = true
       try { if (readFileSync(path, 'utf8') === record) unlinkSync(path) } catch {}
-      closeSync(fd)
+      close()
     }
   } catch (e) {
-    closeSync(fd)
+    close()
     throw e
   }
 }

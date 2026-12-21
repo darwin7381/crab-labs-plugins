@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { acquireBotLock as telegram } from './bot-lock.ts'
 import { acquireBotLock as discord } from '../discord-http/bot-lock.ts'
+import { snapshotLease } from './lanes-snapshot.ts'
 import { freePort, until } from './test-fixtures/tg-daemon.ts'
 
 const dirs: string[] = []
@@ -18,9 +19,10 @@ afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: tru
 const start = execFileSync('ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8' }).trim()
 
 for (const [name, acquire] of Object.entries({ telegram, discord })) describe(name, () => {
-  function reclaim(raw: string) {
+  function reclaim(raw: string, previousBoot = false) {
     const { dir, path } = fixture()
     writeFileSync(path, raw)
+    if (previousBoot) utimesSync(path, 1, 1)
     const release = acquire(dir)
     try { expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ pid: process.pid, start }) }
     finally { release() }
@@ -49,7 +51,7 @@ for (const [name, acquire] of Object.entries({ telegram, discord })) describe(na
     writeFileSync(path, raw)
     expect(() => acquire(dir)).toThrow(`locked by live pid=${process.pid}`)
     expect(readFileSync(path, 'utf8')).toBe(raw)
-    reclaim(JSON.stringify({ pid: process.pid, start: 'previous boot' }))
+    reclaim(JSON.stringify({ pid: process.pid, start: 'previous boot' }), true)
   })
 
   test('a legacy bare PID belonging to an unrelated process is stale', async () => {
@@ -58,36 +60,109 @@ for (const [name, acquire] of Object.entries({ telegram, discord })) describe(na
     finally { other.kill(); await other.exited }
   })
 
-  for (const [scenario, script, warning] of [
-    ['no ps row', 'exit 1', 'reclaiming stale lock'],
-    ['ps exits 1 with stderr', 'echo "ps: no such process" >&2\nexit 1', 'reclaiming stale lock'],
-    ['ps exits 2 with stderr', 'echo "ps: invalid pid: $2" >&2\nexit 2', 'reclaiming stale lock'],
-    ['ps is missing', undefined, 'cannot verify'],
-    ['ps is killed', 'kill -TERM $$', 'cannot verify'],
+  test('an empty start cannot pin a previous boot to another server with the same PID', async () => {
+    const other = Bun.spawn([process.execPath, '--no-env-file', '-e', 'setTimeout(() => {}, 30000)', 'server.ts'])
+    try { reclaim(JSON.stringify({ pid: other.pid, start: '' }), true) }
+    finally { other.kill(); await other.exited }
+  })
+
+  for (const [scenario, script] of [
+    ['no ps row', 'exit 1'],
+    ['ps exits 1 with stderr', 'echo diagnostic >&2\nexit 1'],
+    ['ps exits 2 with stderr', 'echo diagnostic >&2\nexit 2'],
+    ['ps is missing', undefined],
+    ['ps is killed', 'kill -TERM $$'],
+    ['ps returns an empty field', 'exit 0'],
+    ['different time zones', 'zone'],
   ] as const) {
-    test(`${scenario} allows reclamation only with the directory lock`, () => {
+    test(`${scenario} cannot evict a pre-flock owner`, () => {
       const { dir, path } = fixture()
-      // A real process leader passes Linux's /proc checks and reaches the same ps lookup as macOS.
+      const fd = openSync(path, 'wx') // 1.59.62 keeps this inode open, without flock
+      const raw = JSON.stringify({ pid: process.pid, start })
+      writeFileSync(path, raw)
+      const zone = script === 'zone'
+      if (script && !zone) writeFileSync(join(dir, 'ps'), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
+      try {
+        const result = execFileSync(process.execPath, ['--no-env-file', '-e', `
+          import { acquireBotLock } from './bot-lock.ts'
+          try {
+            const release = acquireBotLock(process.env.HOME)
+            release()
+            console.log('acquired')
+          } catch (e) { console.log(e.message) }
+        `], { cwd: join(import.meta.dir, `../${name}-http`), encoding: 'utf8',
+          env: { HOME: dir, TMPDIR: dir, PATH: zone ? process.env.PATH : dir, TZ: 'UTC+11' } })
+        expect(result).toContain('refusing to start')
+        expect(fstatSync(fd).nlink).toBe(1)
+        expect(readFileSync(path, 'utf8')).toBe(raw)
+      } finally { closeSync(fd) }
+    })
+  }
+
+  test('an empty 1.59.62 record can still be between exclusive create and write', () => {
+    const { dir, path } = fixture()
+    const fd = openSync(path, 'wx')
+    try {
+      expect(() => acquire(dir)).toThrow('refusing to start')
+      expect(fstatSync(fd).nlink).toBe(1)
+    } finally { closeSync(fd) }
+  })
+
+  for (const fault of ['dlopen', 'flock', 'throw']) {
+    test(`${fault} failure permits one owner, excludes mixed starters and recovers on exit`, async () => {
+      const { dir, path } = fixture()
+      const fake = fault === 'dlopen' ? 'throw Error("no library")'
+        : `return { symbols: { __error: () => null, __errno_location: () => null, flock: () => { ${fault === 'throw' ? 'throw Error("no flock")' : 'return -1'} } } }`
+      const src = readFileSync(join(import.meta.dir, `../${name}-http/bot-lock.ts`), 'utf8')
+      const file = join(dir, 'unavailable.ts')
+      const stub = `export let loads = 0
+        const dlopen = () => { loads++; ${fake} }`
+      writeFileSync(file, src.replace(/import { dlopen(?:, read)? } from 'bun:ffi'/, stub))
+      const mod = await import(file)
+      const fallback = mod.acquireBotLock
+      expect(mod.loads).toBe(0)
+      const release = fallback(dir)
+      expect(mod.loads).toBe(1)
+      try {
+        expect(() => fallback(dir)).toThrow('refusing to start')
+        expect(() => acquire(dir)).toThrow('refusing to start')
+        expect(JSON.parse(readFileSync(path, 'utf8')).pid).toBe(process.pid)
+      } finally { release() }
       writeFileSync(path, JSON.stringify({ pid: process.pid, start }))
-      if (script) writeFileSync(join(dir, 'ps'), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
-      const result = execFileSync(process.execPath, ['--no-env-file', '-e', `
-        import assert from 'node:assert/strict'
-        import { readFileSync } from 'node:fs'
-        import { acquireBotLock } from './bot-lock.ts'
-        const dir = process.env.HOME
-        const release = acquireBotLock(dir, message => console.log(message))
-        try {
-          const read = () => JSON.parse(readFileSync(dir + '/bot.lock', 'utf8'))
-          const owner = { pid: process.pid, start: '' }
-          assert.deepEqual(read(), owner)
-          assert.throws(() => acquireBotLock(dir), /refusing to start/)
-          assert.deepEqual(read(), owner)
-        } finally { release() }
-      `], { cwd: join(import.meta.dir, `../${name}-http`), env: { HOME: dir, TMPDIR: dir, PATH: dir }, encoding: 'utf8' })
-      expect(result).toContain(warning)
+      expect(() => fallback(dir)).toThrow('refusing to start')
+      expect(JSON.parse(readFileSync(path, 'utf8')).pid).toBe(process.pid)
+      unlinkSync(path)
+      const crashed = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `
+        import { acquireBotLock } from ${JSON.stringify(file)}
+        acquireBotLock(${JSON.stringify(dir)})
+        process.exit(42)
+      `], { stderr: 'ignore' })
+      expect(crashed.exitCode).toBe(42)
+      let competed = false
+      const recovered = acquire(dir, () => {
+        // Both processes see a dead PID. The child has no usable flock.
+        const second = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `
+          import { acquireBotLock } from ${JSON.stringify(file)}
+          try { acquireBotLock(${JSON.stringify(dir)}) }
+          catch (e) { if (e.message.includes('refusing to start')) process.exit(42); throw e }
+        `], { stderr: 'ignore' })
+        expect(second.exitCode).toBe(42)
+        competed = true
+      })
+      try {
+        expect(competed).toBe(true)
+        expect(() => fallback(dir)).toThrow('refusing to start')
+      } finally { recovered() }
       expect(existsSync(path)).toBe(false)
     })
   }
+
+  test('real directory contention is distinct from unsupported flock even before publication', () => {
+    const { dir, path } = fixture()
+    using lease = snapshotLease(path, true)
+    expect(() => acquire(dir)).toThrow('refusing to start')
+    expect(existsSync(path)).toBe(false)
+  })
 
   test('competing reclaimers cannot both take the same stale lock', () => {
     const { dir, path } = fixture()
