@@ -1,5 +1,6 @@
 import { PeerDeliveries } from './onsen-peer-deliveries.ts'
 import { afterEach, expect, spyOn, test } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -13,6 +14,8 @@ import { ItemReceiver, type Outcome } from './onsen-receive.ts'
 import { createMain, MAIN_IDLE_CONFIRM_MS, MAIN_STUCK_MS, toolSilenceMs, type MainApi, type MainEnv, type MainEvent, type MainWall } from './lanes-main.ts'
 import { Journal } from './lanes-state.ts'
 import { Registry, REGISTRY_SETTLE_MS } from './onsen-status.ts'
+
+const fixtures = fixtureProcesses(afterEach)
 
 const clean: Array<() => void> = []
 afterEach(() => { while (clean.length) clean.pop()!() })
@@ -2239,14 +2242,16 @@ test('a surviving pid unlocks hooks and a failed restart retries until the old p
 test('a restart retry sends TERM then KILL to the lingering PID and leaves the replacement tmux session alive', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'restart-retry-'))
   const signals = join(dir, 'signals'), pane = join(dir, 'pane-pid'), kills = join(dir, 'session-kills')
-  const old = Bun.spawn([process.execPath, '--no-env-file', '-e', `
+  const old = fixtures.spawn(['-e', `
     import { appendFileSync } from 'fs'
     const log = text => appendFileSync(process.env.SIGNAL_LOG, text + '\\n')
+    // This target deliberately ignores TERM until the retry escalates to KILL.
+    process.removeAllListeners('SIGTERM')
     for (const signal of ['SIGHUP', 'SIGTERM']) process.on(signal, () => log(signal))
     log('ready')
     setInterval(() => {}, 60_000)
   `], { env: { ...process.env, SIGNAL_LOG: signals } })
-  const fresh = Bun.spawn(['sleep', '60'])
+  const fresh = fixtures.idle(60)
   try {
     await until(() => existsSync(signals))
     writeFileSync(pane, old.pid + '\n')

@@ -2,7 +2,8 @@
 // joey, its Joey line handed to the main), never to a lane, whatever the router's rules would say; route row rule web-form. Through the Onsen tap it gets
 // the same facts as his message (seen by main at M1 bound, turn_end at the Stop), keyed form-<id>; the ✍ hook is told and leaves it (no Telegram message).
 // A real lanes instance in a temp dir; no model, no network.
-import { test, expect, afterAll } from 'bun:test'
+import { test, expect } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -30,13 +31,12 @@ const joeyOf: JoeyOf = m => m && m.user_id === JOEY && m.chat_id && (/^\d+$/.tes
   ? { chat: String(m.chat_id), id: String(m.message_id) } : null
 const tap = new LanesTap({ facts: F, joey: joeyOf, gen: () => L.mainGenRow(), changed: () => {} })
 L.observeLanes({ journal: (r, l) => tap.journal(r, l), mainEvent: b => tap.mainEvent(b) })
-const procs: any[] = []
-afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } })
+const fixtures = fixtureProcesses()
 const M = () => L.__main()
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 
 test('a page answer: to the main (rule web-form, M1 item kind joey), seen by main at bound, turn_end after the Stop; no ✍ (form-<n> is no Telegram message)', async () => {
-  const proc = Bun.spawn(['sleep', '600']); procs.push(proc)
+  const proc = fixtures.idle()
   const sid = randomUUID()
   writeFileSync(join(dir, 'main-expected'), sid)
   open.add(`mcp-${proc.pid}`); L.__noteMcpPid(`mcp-${proc.pid}`, proc.pid)
@@ -65,7 +65,7 @@ test('a page answer: to the main (rule web-form, M1 item kind joey), seen by mai
 })
 
 test('WO-159: a message Joey wrote in Onsen (via onsen): to the main (rule onsen), M1 item kind joey, seen by main; only via differs from his message', async () => {
-  const proc = Bun.spawn(['sleep', '600']); procs.push(proc)
+  const proc = fixtures.idle()
   const sid = randomUUID()
   writeFileSync(join(dir, 'main-expected'), sid)
   open.add(`mcp-${proc.pid}`); L.__noteMcpPid(`mcp-${proc.pid}`, proc.pid)

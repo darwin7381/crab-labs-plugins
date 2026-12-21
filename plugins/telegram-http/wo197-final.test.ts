@@ -28,9 +28,8 @@ const PROBE = join(PLUGIN, 'test-fixtures', 'no-telegram-probe.ts')
 const JOEY = 1828
 let root = ''
 const apis: BotApiMock[] = []
-const procs: Array<ReturnType<typeof Bun.spawn>> = []
 beforeAll(() => { root = mkdtempSync(join(tmpdir(), 'wo197-final-')) })
-afterAll(async () => { for (const p of procs) { try { p.kill() } catch {} } await Promise.all(procs.map(p => p.exited.catch(() => {}))); for (const a of apis) a.stop() })
+afterAll(() => { for (const a of apis) a.stop() })
 
 const health = (port: number) => fetch(`http://127.0.0.1:${port}/healthz`).then(r => r.json()).catch(() => null) as Promise<any>
 /** a daemon as launchd runs it (no fixture defaults): its env exactly `env` plus PATH and HOME */
@@ -146,7 +145,7 @@ test('(b) server.ts loads roamer-telegram.ts once, by a dynamic import behind RO
 
 test('(c) a roamer: polls the stand-in, an update reaches its target session only, the reply goes out; no target: told on Telegram', async () => {
   const api = startBotApiMock({}, { pollHoldMs: 200 }); apis.push(api)
-  const sleeper = Bun.spawn(['sleep', '600']); procs.push(sleeper)                 // the target's claude pid (alive)
+  const sleeper = fixtures.idle()                 // the target's claude pid (alive)
   const stateFile = join(root, 'c-roamer-state.json')
   writeFileSync(stateFile, JSON.stringify({ current_target: { tmux: 'wo197-final-no-such-tmux', claude_pid: sleeper.pid, session_id: 'x', cwd: root } }))
   const d = await startTgDaemon(api, join(root, 'c'), JOEY, { ROAMER_MODE: '1', ROAMER_BOT_NAME: 'lab_test_bot', ROAMER_STATE_FILE: stateFile, GENESIS_LANES: '0',

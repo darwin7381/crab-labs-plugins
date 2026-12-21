@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -10,6 +11,8 @@ import { osProcStart } from './onsen-status.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { tgDaemonFixture, until } from './test-fixtures/tg-daemon.ts'
 import { hhmmTaipei } from './usage-wall.ts'
+
+const fixtures = fixtureProcesses(afterEach)
 
 const startTgDaemon = tgDaemonFixture(afterEach)
 
@@ -36,7 +39,7 @@ function transcript(start: number, padding: boolean, offset = -10_000) {
 test('ps gives the same restart boundary to bun test and a daemon in another time zone', async () => {
   const root = mkdtempSync(join(tmpdir(), 'restart-ps-')), state = join(root, 'state.json')
   const before = Date.now()
-  const main = Bun.spawn(['sleep', '60'])
+  const main = fixtures.idle(60)
   try {
     // Exercise the Mac path even on Linux. bun test defaults to UTC, but
     // without TZ the system ps can still print the machine's local time.
@@ -63,7 +66,7 @@ const deliveries = [[true, 'startup', 'PostToolUse'], [false, 'startup', 'Sessio
 for (const [lanes, source, delivery] of deliveries) {
   test('three owner-ended descriptions once across registration and daemon restart, lanes ' + (lanes ? 'on' : 'off') + ', ' + source + ' to ' + delivery, async () => {
     const root = mkdtempSync(join(tmpdir(), 'restart-note-')), api = startBotApiMock(), sid = randomUUID()
-    const main = Bun.spawn(['sleep', '60'])
+    const main = fixtures.idle(60)
     const since = launchedAt(main.pid)!
     const env = { GENESIS_LANES: lanes ? '1' : '0', ONSEN_RECORD: '0', ONSEN_BASE: 'http://127.0.0.1:1', ONSEN_CREDENTIAL_FILE: join(root, 'unused') }
     let d: Awaited<ReturnType<typeof startTgDaemon>> | undefined

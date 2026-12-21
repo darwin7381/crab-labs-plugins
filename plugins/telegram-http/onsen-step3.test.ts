@@ -1,7 +1,8 @@
 // Onsen step 3 (WO-143): delivery facts (delivered / seen / turn_end of Joey's messages) and the main's status, recorded through the spool. Facts only:
 // nothing here sends to Telegram or changes a delivery. A stand-in Onsen (a fake fetch), a real lanes instance in a temp dir (no model, no network), a
 // transcript written by the test (lanes off).
-import { test, expect, describe, afterAll } from 'bun:test'
+import { test, expect, describe, afterEach } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -10,6 +11,8 @@ import { spawnSync } from 'child_process'
 import { OnsenClient, idemDelivery, idemStatus, inboundItem, type DeliveryFact, type StatusFact } from './onsen-client.ts'
 import { DeliveryFacts, HANDLED_HERE, StatusFacts, statusOf, LanesTap, TurnWatch, Registry, Streams, channelTags, compareRegistry, pickMain, regEntry, sameStart, osProcStart, SharedCli, runCli, pidAlive, REG_SETTLE_MS, type JoeyOf,
   type RegEntry, type StatusInputs, type StatusSource } from './onsen-status.ts'
+
+const fixtures = fixtureProcesses(afterEach)
 
 const CRED = 'mesh_STEP3************************************'
 const AGENT = 'adam'
@@ -489,7 +492,7 @@ describe('the registry: which session is the main, offline and why, files vs the
 
   test('1.48.3 runCli: a run still going at its timeout is killed (SIGKILL) and answers null; a normal run answers its stdout', async () => {
     const bin = join(mkdtempSync(join(tmpdir(), 'onsen-bin-')), 'slow.sh'), pidf = `${bin}.pid`
-    writeFileSync(bin, `#!/bin/sh\ntrap '' TERM\necho $$ > ${pidf}\nsleep 30\n`, { mode: 0o755 })              // ignores SIGTERM
+    writeFileSync(bin, `#!/bin/sh\ntrap '' TERM\necho $$ > ${pidf}\nexec sleep 30\n`, { mode: 0o755 })              // ignores SIGTERM
     const t0 = performance.now()
     expect(await runCli(bin, [], 400)).toBe(null)
     expect(performance.now() - t0).toBeLessThan(2_000)
@@ -528,9 +531,9 @@ describe('the registry: which session is the main, offline and why, files vs the
   })
 
   test('1.48.4 SharedCli: a holder that died mid-run: its run is killed (only that process), then the lock is taken over; a holder never frees a successor\'s lock', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'onsen-shared-crash-')), bin = join(dir, 'fake-claude')
-    writeFileSync(bin, `#!/usr/bin/perl\n$SIG{TERM} = 'IGNORE'; sleep 60;\n`, { mode: 0o755 })                // its command line keeps "agents --json"
-    const orphan = Bun.spawn([bin, 'agents', '--json'])                                              // the dead holder's run, still going
+    const dir = mkdtempSync(join(tmpdir(), 'onsen-shared-crash-')), bin = join(dir, 'fake-claude.ts')
+    writeFileSync(bin, `setTimeout(() => {}, 60_000)\n`)                // its command line keeps "agents --json"
+    const orphan = fixtures.spawn([bin, 'agents', '--json'], { env: {} })                                              // the dead holder's run, still going
     await sleep(100)
     writeFileSync(join(dir, 'agents-cli.lock'), JSON.stringify({ pid: 999_999, token: 'T', at: Date.now() - 30_000 }))
     writeFileSync(join(dir, 'agents-cli.run'), JSON.stringify({ token: 'T', pid: orphan.pid, at: Date.now() - 30_000 }))
@@ -547,7 +550,7 @@ describe('the registry: which session is the main, offline and why, files vs the
       expect(orphan.signalCode).toBe('SIGKILL')
     } finally { orphan.kill('SIGKILL') }
     // pids are reused: a recorded pid that is not a `claude agents --json` run is never killed
-    const bystander = Bun.spawn(['sleep', '60'])
+    const bystander = fixtures.idle(60)
     try {
       writeFileSync(join(dir, 'agents-cli.lock'), JSON.stringify({ pid: 999_999, token: 'U', at: Date.now() - 30_000 }))
       writeFileSync(join(dir, 'agents-cli.run'), JSON.stringify({ token: 'U', pid: bystander.pid, at: Date.now() - 30_000 }))
@@ -568,7 +571,7 @@ describe('the registry: which session is the main, offline and why, files vs the
       `import { writeFileSync } from 'fs'\n` +
       `void runCli(...withDeadline(${JSON.stringify(slow)}, [], 1), 60_000, { onSpawn: p => writeFileSync(${JSON.stringify(pidf)}, String(p)) })\n` +
       `setInterval(() => {}, 1000)\n`)
-    const holder = Bun.spawn(['bun', script])
+    const holder = fixtures.spawn([script], { env: { PATH: process.env.PATH, HOME: dir } })
     let run = 0
     try {
     const t0 = performance.now()
@@ -650,11 +653,9 @@ describe('lanes on: M1, M2 and the lane runs, read through the tap', async () =>
   let changes = 0
   const tap = new LanesTap({ facts: F, joey: joeyOf, gen: () => L.mainGenRow(), changed: () => { changes++ } })
   L.observeLanes({ journal: (r, l) => tap.journal(r, l), mainEvent: b => tap.mainEvent(b) })
-  const procs: any[] = []
-  afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } })
   const M = () => L.__main()
   async function startMain() {
-    const proc = Bun.spawn(['sleep', '600']); procs.push(proc)
+    const proc = fixtures.idle()
     const sid = randomUUID()
     writeFileSync(join(dir, 'main-expected'), sid)
     const g = { pid: proc.pid, sid, mcp: `mcp-${proc.pid}` }

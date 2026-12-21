@@ -8,6 +8,7 @@
 //              last_activity_at; the latency from a registry write to the status line in the spool, measured; /healthz (the registry read and its check)
 //   lanes on:  delivered; no main registered: offline no_registration (the journal tap is attached and quiet)
 import { test, expect, afterAll, beforeAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -26,7 +27,7 @@ let api: BotApiMock, off: TgDaemon, on: TgDaemon, onsenPort: number
 let up: ReturnType<typeof Bun.serve> | null = null
 const got: Array<{ path: string; item: any; at: number; seq: number }> = []
 let seq = 0, next = 1
-const procs: any[] = []
+const fixtures = fixtureProcesses()
 let sharedDir = ''
 
 function startOnsen(): void {
@@ -76,7 +77,7 @@ console.log(JSON.stringify(a.filter(e => !cwd || e.cwd === cwd || e.cwd.startsWi
   off = await startTgDaemon(api, join(root, 'off'), JOEY, { ...env, GENESIS_LANES: '0', ONSEN_PEER_LOOKUP: '0', ONSEN_CLAUDE_BIN: join(root, 'fake-claude'),
     ONSEN_REGISTRY_FIRST_CHECK_MS: '300', ONSEN_SHARED_DIR: (sharedDir = join(root, 'shared')) })
 }, 40000)
-afterAll(async () => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } await off?.stop(); await on?.stop(); api?.stop(); up?.stop(true) })
+afterAll(async () => { await off?.stop(); await on?.stop(); api?.stop(); up?.stop(true) })
 
 test('lanes off: delivered (after the message), in_session when written into the stream, seen and turn_end from the transcript; the status from the registry; /healthz', async () => {
   const sessions = join(off.home, '.claude', 'sessions')
@@ -95,7 +96,7 @@ test('lanes off: delivered (after the message), in_session when written into the
   expect(states(5001)).toEqual(['delivered'])
   expect(await until(() => statuses('adam').some(s => s.detail?.counts?.pending === 1))).toBe(true)
   // the main registers (Claude Code's registry file): it holds no stream here yet: offline not_connected
-  const main = Bun.spawn(['sleep', '600']); procs.push(main)
+  const main = fixtures.idle()
   const mainStart = osProcStart(main.pid)
   expect(mainStart).toMatch(process.platform === 'linux' ? /^\d+$/ : /\d{2}:\d{2}:\d{2}/)
   const sid = randomUUID()
@@ -157,7 +158,7 @@ test('lanes off: delivered (after the message), in_session when written into the
   main.kill('SIGKILL'); await main.exited
   expect(await until(() => last()?.detail?.reason === 'pid_gone', 10000)).toBe(true)
   rmSync(regFile(main.pid))
-  const other = Bun.spawn(['sleep', '600']); procs.push(other)
+  const other = fixtures.idle()
   reg({}, other.pid)   // the live PID now belongs to other, but the registry still holds main's start (Linux ticks or macOS UTC date)
   expect(await until(() => last()?.detail?.reason === 'pid_reused', 10000)).toBe(true)
   // a stranger's message (not on the allowlist) gets no facts

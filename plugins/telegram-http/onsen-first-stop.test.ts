@@ -2,9 +2,12 @@
 // mainReplied(tier, 'onsen:<id>', …). The turn's Joey line is met on the Onsen message and the Stop check does not hold the turn (no second answer).
 // Without the reply the same turn is held (the check is real).
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+
+const fixtures = fixtureProcesses()
 process.env.LANES_FLOOD_CONTROL = '0'
 const L = await import('./lanes.ts?onsen-first-stop') as typeof import('./lanes.ts')
 const dir = mkdtempSync(join(tmpdir(), 'onsen-first-stop-'))
@@ -19,7 +22,7 @@ async function turnWith(msgId: number, prompt: string, fn: () => void): Promise<
   const meta = { chat_id: '1', message_id: String(msgId), user: 'joey' }
   const id = `tg-1-${msgId}`
   await L.routeEvent({ id, source: 'telegram', from: 'joey', text: `問題 ${msgId}`, meta, verified: true, notif: { method: 'notifications/claude/channel', params: { content: `問題 ${msgId}`, meta } } } as any)
-  const proc = Bun.spawn(['sleep', '600'])
+  const proc = fixtures.idle()
   const sid = `00000000-0000-4000-8000-${String(proc.pid).padStart(12, '0')}`
   writeFileSync(join(dir, 'main-expected'), sid)
   await L.__mainEvent({ event: 'SessionStart', pid: proc.pid, session_id: sid })

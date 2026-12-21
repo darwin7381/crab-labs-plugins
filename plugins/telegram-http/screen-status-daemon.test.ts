@@ -10,6 +10,7 @@
 // on its pane a colleague's call is decided by the record (waiting: held) and its wake row carries member_state waiting. A third (cyd, SCREEN_JUDGE=
 // program): no judge, statusOf's view judged_by program, Jev never asked.
 import { test, expect, afterAll, beforeAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
 import { idlePane, defaultSocket, fixtureTmux } from './test-fixtures/fixture-tmux.ts'
 import { spawnSync } from 'child_process'
@@ -49,11 +50,11 @@ function onsenNow(agent: string): any {
   }
   return now
 }
-/** a main registered in Claude Code's session registry of a daemon's HOME (a `sleep` stands for its process): statusOf finds it (offline not_connected
+/** a main registered in Claude Code's session registry of a daemon's HOME (an idle fixture stands for its process): statusOf finds it (offline not_connected
  *  while no stream of it is open here), so the record is no longer "starting" (WO-169, Chiron 00:29Z: no_registration with Claude Code in the pane) */
-const procs: Array<ReturnType<typeof Bun.spawn>> = []
+const fixtures = fixtureProcesses()
 function register(dir: string): void {
-  const p = Bun.spawn(['sleep', '600']); procs.push(p)
+  const p = fixtures.idle()
   const lstart = String(spawnSync('ps', ['-o', 'lstart=', '-p', String(p.pid)], { encoding: 'utf8', env: { ...process.env, TZ: 'UTC' } }).stdout).trim()
   mkdirSync(join(dir, 'home', '.claude', 'sessions'), { recursive: true })
   writeFileSync(join(dir, 'home', '.claude', 'sessions', `${p.pid}.json`), JSON.stringify({ pid: p.pid, sessionId: crypto.randomUUID(), cwd: join(dir, 'ws'), startedAt: Date.now(),
@@ -97,7 +98,7 @@ beforeAll(async () => {
     ONSEN_PEER_LOOKUP: '0', ONSEN_REGISTRY_CLI: '0', CHANNEL_BOT_TMUX_SESSION: 'jevtest-adam', ...tmuxEnv, JEV_SCREEN: 'adam', JEV_SCREEN_QUESTIONS: join(root, 'questions.json'),
     TYPESAFE_API_KEY: 'test-key-not-real', TYPESAFE_KEY_FILE: '', TYPESAFE_BASE_URL: `http://127.0.0.1:${jevPort}` })
 }, 40000)
-afterAll(async () => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } await d?.stop(); api?.stop(); onsen?.stop(true); jev?.stop(true) })
+afterAll(async () => { await d?.stop(); api?.stop(); onsen?.stop(true); jev?.stop(true) })
 
 test.skipIf(!HAS_TMUX)("JEV_SCREEN on: Onsen gets Jev's reading of the pane, it follows the pane within the poll, and every call is logged", async () => {
   // no registration (no session file under the daemon's HOME): statusOf says offline no_registration, Claude Code runs in the pane → asked; WO-169

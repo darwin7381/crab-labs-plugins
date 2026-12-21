@@ -6,6 +6,7 @@
 //           a tap that throws changes nothing
 //   part 3: the spool (k 'w', POST /wake/batch): in order, resend = duplicates, Onsen down, a row refused, an Onsen without the route
 import { test, expect, describe, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -191,8 +192,8 @@ describe('part 1: one route record → one wake row', () => {
 // ================================================================== part 2: the router in this process
 process.env.LANES_FLOOD_CONTROL = '0'
 const ROUTER = process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json'
-const procs: any[] = []
-afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } delete process.env.LANES_FLOOD_CONTROL })
+const fixtures = fixtureProcesses()
+afterAll(() => { delete process.env.LANES_FLOOD_CONTROL })
 const FLEET_ROUTER = join(import.meta.dir, 'lanes-router.fleet.json')
 async function instance(tag: string) {
   const L = await import(`./lanes.ts?onsen-wake-${tag}`) as typeof import('./lanes.ts')
@@ -265,7 +266,7 @@ describe('part 2: the router (lanes.ts, role tg) with the tap', () => {
     const x = await instance('main')
     const seen: any[] = []
     x.L.observeRoutes((row, ctx) => { seen.push(W.wakeItem(row, { ...ctx, did: null }, o)) })
-    const sid = randomUUID(), proc = Bun.spawn(['sleep', '600']); procs.push(proc)
+    const sid = randomUUID(), proc = fixtures.idle()
     const mcp = `mcp-${proc.pid}`
     writeFileSync(join(x.dir, 'main-expected'), sid)
     x.open.add(mcp); x.L.__noteMcpPid(mcp, proc.pid)

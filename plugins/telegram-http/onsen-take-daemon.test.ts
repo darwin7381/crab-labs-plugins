@@ -331,8 +331,8 @@ test('the only live stream in the workspace must belong to the lanes main sessio
   const health = () => fetch(d.base + '/healthz').then(r => r.json())
   await waitFor(async () => (await health()).main_stream)
   await client.close()
-  const peer = Bun.spawn(['sleep', '45'])
-  clean.push(async () => { peer.kill(); await peer.exited })
+  const peer = fixtures.idle(45)
+  clean.push(() => fixtures.stop(peer))
   const other = join(d.root, 'home/.claude/sessions', peer.pid + '.json')
   await d.restart(() => {
     unlinkSync(registryFile)
@@ -1939,9 +1939,9 @@ test('/roam without a target creates one menu Action; a returned choice is handl
 }, 15000)
 
 async function target(d: Awaited<ReturnType<typeof daemon>>, resumed?: string) {
-  const child = Bun.spawn(['sleep', '300']), tmux = randomUUID()
+  const child = fixtures.idle(300), tmux = randomUUID()
   let sid = resumed ?? tmux
-  clean.push(async () => { child.kill(); await child.exited })
+  clean.push(() => fixtures.stop(child))
   const cwd = join(d.root, 'lab-project')
   const home = join(d.root, 'home', '.claude'), regs = join(home, 'sessions'), project = join(home, 'projects', cwd.replaceAll('/', '-'))
   for (const dir of [regs, project]) mkdirSync(dir, { recursive: true })

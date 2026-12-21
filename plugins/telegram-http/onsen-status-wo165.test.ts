@@ -11,6 +11,7 @@
 // Unit tests, the spool against an Onsen that does not list in_session yet, then a real daemon (server.ts, lanes off; a connector: Joey's messages come
 // as the bridge hands them over) against a stand-in Onsen, a registry and a transcript the test writes, and an MCP client standing in for the main session.
 import { test, expect, describe, afterAll, beforeAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'fs'
 import { spawnSync } from 'child_process'
 import { tmpdir } from 'os'
@@ -196,7 +197,7 @@ const CRED = 'mesh_WO165DAEMONsecretSECRETsecret0123456'
 let api: BotApiMock, d: TgDaemon, onsenPort: number
 let up: ReturnType<typeof Bun.serve> | null = null
 const facts: Array<DeliveryFact & { got_at: number }> = []
-const procs: any[] = []
+const fixtures = fixtureProcesses()
 beforeAll(async () => {
   api = startBotApiMock({}, { pollHoldMs: 300 })
   onsenPort = await freePort()
@@ -213,7 +214,7 @@ beforeAll(async () => {
   d = await startTgDaemon(api, root, JOEY, { ONSEN_BASE: `http://127.0.0.1:${onsenPort}/api/onsen`, ONSEN_CREDENTIAL_FILE: join(root, 'cred', 'mesh-credential'),
     GENESIS_LANES: '0', ONSEN_PEER_LOOKUP: '0', ONSEN_REGISTRY_CLI: '0' })
 }, 40000)
-afterAll(async () => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } await d?.stop(); api?.stop(); up?.stop(true) })
+afterAll(async () => { await d?.stop(); api?.stop(); up?.stop(true) })
 
 test('daemon, lanes off: two messages while the main runs a long tool: in_session at once, unseen (no seen, queued_joey 2) until the boundary that takes them in; seen ≥ it (1.59.0: the ✍ is the bridge\'s, from the receipt)', async () => {
   const sessions = join(d.home, '.claude', 'sessions'), tdir = join(d.home, '.claude', 'projects', d.ws.replace(/[^a-zA-Z0-9]/g, '-'))
@@ -221,7 +222,7 @@ test('daemon, lanes off: two messages while the main runs a long tool: in_sessio
   const spool = join(d.stateDir, 'onsen', 'spool.jsonl')
   const st = () => existsSync(spool) ? readFileSync(spool, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)).filter(l => l.k === 's').map(l => l.r) : []
   const of = (id: string) => facts.filter(x => x.client_msg_id === id).map(x => x.state)
-  const main = Bun.spawn(['sleep', '600']); procs.push(main)
+  const main = fixtures.idle()
   const lstart = String(spawnSync('ps', ['-o', 'lstart=', '-p', String(main.pid)], { encoding: 'utf8', env: { ...process.env, TZ: 'UTC' } }).stdout).trim()
   const sid = randomUUID(), tf = join(tdir, `${sid}.jsonl`)
   writeFileSync(tf, '')

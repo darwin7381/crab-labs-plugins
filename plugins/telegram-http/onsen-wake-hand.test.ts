@@ -4,6 +4,7 @@
 // answers through fleet-mail.ts) and a stand-in main (its hook events). Every test ends with: the rows = the state journal's event-keyed wake lines, each
 // joined by (event id, ts), and the item-keyed lines sent nowhere.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -46,9 +47,8 @@ const open = new Set<string>(), offers: any[] = []
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: ws, transcriptDir: join(tmp, 'tr'), httpPort: 0, log: () => {}, authOk: () => true, registryNames: () => ['eve'],
   notifySession: async (sid: string, notif: any) => { if (!open.has(sid)) return false; offers.push(notif); return true }, streamOpen: (sid: string) => open.has(sid), toolsChanged: () => {},
   sendBot: async () => 1, joeyChatId: () => '1' } as any)
-const procs: any[] = []
+const fixtures = fixtureProcesses()
 afterAll(() => { for (const f of Object.keys(L.__lanesState().lanes)) try { writeFileSync(join(tmp, `go-${f}`), 'ok') } catch {}
-  for (const p of procs) try { p.kill('SIGKILL') } catch {}
   L.observeWakes(null); L.__setClaudeBin(restore); L.__setMailTool(null); L.__setMeshSend(null)
   delete process.env.LANES_FLOOD_CONTROL
   rmSync(ws, { recursive: true, force: true }); rmSync(tmp, { recursive: true, force: true }) })
@@ -93,7 +93,7 @@ const call = (r: Run, name: string, a: object) => L.callLaneTool(r.tok, name, a)
 const CARD = { decide: '要不要把 api-gw 的 timeout 改成 30 秒', recommend: '改（p99 已 24 秒）', basis: 'Grafana p99', then: '改設定、回 Eve' }
 const RECEIPT = { outcome: 'done', happened: 'Eve 問', did: '交出去了', promised: '無', needs_main: '見交接' }
 /** the main: a stand-in process whose stream is open (idle → offered) and whose turns the test drives */
-const p = Bun.spawn(['sleep', '600']); procs.push(p)
+const p = fixtures.idle()
 const sid = randomUUID(); writeFileSync(join(dir, 'main-expected'), sid); open.add(`mcp-${p.pid}`); L.__noteMcpPid(`mcp-${p.pid}`, p.pid)
 const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: p.pid, session_id: sid, ...o } as any)
 await hook('SessionStart', { source: 'startup' })

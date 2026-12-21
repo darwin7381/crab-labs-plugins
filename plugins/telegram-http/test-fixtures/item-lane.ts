@@ -1,3 +1,4 @@
+import './fixture-guard.mjs'
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'

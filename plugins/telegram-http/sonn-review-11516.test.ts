@@ -5,6 +5,7 @@
 //      carrying message_id N, events whose record tg.message_id is N): a lane's hand-over of N and Joey's edit of N in one turn are both met.
 //  (3) server.ts: an edit's lanes event id carries a per-process counter. No test here: see the note at the end of this file.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -37,10 +38,9 @@ L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, 
     return ok
   },
   streamOpen: (sid: string) => open.has(sid), sendBot: async () => 1, joeyChatId: () => '1', createTopic: async () => 7001 } as any)
-const procs: any[] = []
+const fixtures = fixtureProcesses()
 afterAll(() => {
   try { writeFileSync(GO, 'ok') } catch {}
-  for (const p of procs) { try { p.kill('SIGKILL') } catch {} }
   L.__setClaudeBin(restore); delete process.env.LANES_FLOOD_CONTROL
 })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
@@ -56,7 +56,7 @@ const P = () => `p-11516-${++np}`
 type Gen = { pid: number; sid: string; proc: any; mcp: string }
 /** a process that stands in for the main (lanes-m1-delivery.test.ts startMain); `stream` false: no MCP stream, every offer fails and its items stay queued */
 async function startMain(stream = true): Promise<Gen> {
-  const proc = Bun.spawn(['sleep', '600']); procs.push(proc)
+  const proc = fixtures.idle()
   const sid = randomUUID()
   writeFileSync(join(dir, 'main-expected'), sid)
   const g = { pid: proc.pid, sid, proc, mcp: `mcp-${proc.pid}` }
