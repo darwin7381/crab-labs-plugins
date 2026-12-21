@@ -26,7 +26,7 @@ function directoryLease(dir: string): number | undefined {
     const errno = symbols[errnoSymbol]()
     if (symbols.flock(fd, LOCK_EX | LOCK_NB) === 0) return fd
     // A pre-guard starter may already be replacing a stale record.
-    busy = !!errno && read.i32(errno) === os.errno.EWOULDBLOCK
+    busy = !!errno && read.i32(errno as import('bun:ffi').Pointer) === os.errno.EWOULDBLOCK
   } catch {}
   if (fd !== undefined) closeSync(fd)
   if (busy) throw Error(`STATE_DIR ${dir} is busy — refusing to start`)

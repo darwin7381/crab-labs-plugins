@@ -5,6 +5,7 @@ import type { LookupAddress } from 'node:dns'
 import { lookup } from 'node:dns/promises'
 import { isIP, type Socket } from 'node:net'
 import type { Readable } from 'node:stream'
+import type { URL as NodeURL } from 'node:url'
 import { Client, buildConnector, DecoratorHandler, Dispatcher, EnvHttpProxyAgent, errors, Pool, request } from 'undici/index.js'
 
 export type HttpFetch = (url: string | URL, init?: RequestInit) => Promise<Response>
@@ -130,7 +131,7 @@ function openSocket(connect: buildConnector.connector, params: buildConnector.Op
     clearTimeout(timeout)
     caller?.removeEventListener('abort', abort)
     signal.removeEventListener('abort', cancelled)
-    if (!error) return callback(null, socket)
+    if (!error) return callback(null, socket!)
     // Undici treats UND_ERR_SOCKET from a dropped CONNECT as a recoverable
     // idle disconnect and otherwise resends CONNECT indefinitely.
     if ((error as NodeJS.ErrnoException).code === 'UND_ERR_SOCKET') {
@@ -153,7 +154,7 @@ function openSocket(connect: buildConnector.connector, params: buildConnector.Op
 class SignalClient extends Client {
   private signal?: AbortSignal
 
-  constructor(origin: URL, options: Client.Options) {
+  constructor(origin: NodeURL, options: Client.Options) {
     const connect = options.connect as buildConnector.connector
     super(origin, { ...options, pipelining: 1,
       connect: (params, callback) => openSocket(connect, params, this.signal, callback),
@@ -177,7 +178,7 @@ class SignalClient extends Client {
   }
 }
 
-function signalPool(origin: string | URL, options: Pool.Options) {
+function signalPool(origin: string | NodeURL, options: Pool.Options) {
   return new Pool(origin, { ...options, factory: (url, opts) => new SignalClient(url, opts) })
 }
 
@@ -188,7 +189,7 @@ function newAgent(origin: string, options: DialOptions): Dispatcher {
   // ProxyAgent replaces connect for tunnels. Only resolve the proxy locally.
   const proxyOpts = {
     ...opts, requestTls: { ...agentOptions(origin).connect, ca: options.ca },
-    clientFactory: (proxy: URL) => signalPool(proxy, { ...KEEP_ALIVE, connect: directConnector(proxy.origin, options) }),
+    clientFactory: (proxy: NodeURL) => signalPool(proxy, { ...KEEP_ALIVE, connect: directConnector(proxy.origin, options) }),
   }
   return new EnvHttpProxyAgent(proxyOpts)
 }
