@@ -1888,7 +1888,6 @@ export class CodexRunner {
     if (this.cfg.priority) this.collapseQueuedAlerts()
     const busy = this.busy()
     const keys = new Set(busy.filter(j => !j.fork).map(j => j.key))
-    const forked = new Set(busy.filter(j => j.fork).map(j => j.key))
     let free = this.cfg.max - busy.length
     // PRIORITY: a person's message, a Call, a mail before alerts and schedules (each group in the order it came; a schedule is not starved by
     // alerts, nor an alert by schedules)
@@ -1899,14 +1898,14 @@ export class CodexRunner {
       if (free <= 0) break
       if (j.state !== 'queued') continue
       if (keys.has(j.key)) {
-        // CODEX_RUNNER_FORK: the session is running; a Call or an alert starts now in a fork of it (one fork at a time per session)
-        if (!this.cfg.fork || this.cfg.engine === 'agy' || !this.forkable(j) || forked.has(j.key)) continue   // agy has no fork
+        // CODEX_RUNNER_FORK: the session is running; a Call or an alert starts now in a fork of it, beside any fork already going (12-21
+        // 21:40Z: an alert waited 5.5 minutes behind a fork that ran 28; the slots, CODEX_RUNNER_MAX, are the only bound)
+        if (!this.cfg.fork || this.cfg.engine === 'agy' || !this.forkable(j)) continue   // agy has no fork
         const main = busy.find(b => b.key === j.key && !b.fork)
         // the session's id: known after its first run, else from the running first run's own events (thread.started)
         const sid = this.state.sessions[j.key]?.session_id ?? (main?.dir && main.n ? readEvents(join(main.dir, '.codex-runner', `run-${main.n}.jsonl`)).session : null)
         if (!main || !sid) continue
         j.fork = { of: sid, main: main.id }
-        forked.add(j.key)
         free--
         void this.begin(j)
         continue
@@ -2058,7 +2057,7 @@ export class CodexRunner {
     if (j.fork) {                                                   // CODEX_RUNNER_FORK: what the other run of this session is doing
       const main = this.state.jobs.find(x => x.id === j.fork!.main)
       j.own_text ??= j.text
-      j.text = [`〔你同一段思路的另一跑（${j.fork.main}，${main?.started_at?.slice(11, 16) ?? '?'}Z 起）還在進行，這是另開的一段，先處理下面這件急的；不要去動另一跑正在做的事，要協調就寫在檔案或回覆裡〕`,
+      j.text = [`〔你同一段思路的另一跑（${j.fork.main}，${main?.started_at?.slice(11, 16) ?? '?'}Z 起）還在進行，這是另開的一段，只處理下面這件急的；不要去動另一跑正在做的事，要協調就寫在檔案或回覆裡。要跑久的交給背景工作（codex-wake run），處理完就結束這一段，下一件急事才進得來〕`,
         ...(this.runTail(main).length ? ['另一跑最近的步驟：', ...this.runTail(main)] : []), '', j.text].join('\n')
     } else if (this.state.sessions[j.key]?.fork_notes?.length) {    // CODEX_RUNNER_FORK: what the forks answered while this session ran
       const notes = this.state.sessions[j.key]!.fork_notes!

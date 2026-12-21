@@ -2421,6 +2421,27 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     expect(first.resume ?? null).toBeNull()
   }, 60_000)
 
+  test('CODEX_RUNNER_FORK: a fork already going does not hold the next urgent one back; it starts in a fork of its own while slots last (12-21 21:40Z)', async () => {
+    const H = 'codex#t-0a0b0c0d'
+    const { onsen, cfg, codexLog } = take({ max: 3, homeThread: H, priority: true, mergeCalls: true, fork: true })
+    onsen.mode = 'take'
+    for (const c of ['881', '882', '883']) onsen.call(c, 'nestor', Number(c) * 10)
+    onsen.addItem('call', { text: 'SLEEP:5 主跑', msg_id: 8810 }, { from: 'nestor', call_id: '881' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => codexLog().filter((x: any) => x.ev === 'start').length === 1, 10_000, 'the main run')
+    onsen.addItem('call', { text: 'SLEEP:4 第一件急的', msg_id: 8820 }, { from: 'nestor', call_id: '882' })
+    await until(() => codexLog().filter((x: any) => x.ev === 'start').length === 2, 5_000, 'the first fork')
+    const t0 = Date.now()
+    onsen.addItem('call', { text: '第二件急的', msg_id: 8830 }, { from: 'nestor', call_id: '883' })
+    await until(() => codexLog().filter((x: any) => x.ev === 'start').length === 3, 5_000, 'the second fork while the first fork still runs')
+    expect(Date.now() - t0).toBeLessThan(5_000)
+    const starts3 = codexLog().filter((x: any) => x.ev === 'start')
+    expect(starts3[1].fork).toBeTruthy(); expect(starts3[2].fork).toBeTruthy()
+    expect(starts3[2].text).toContain('第二件急的')
+    expect(starts3[2].text).toContain('處理完就結束這一段')
+  }, 60_000)
+
   test('alerts already queued when the switch came on: one monitor\'s older ones are merged, never run; unset keeps first in, first out', async () => {
     const H = 'codex#t-0a0b0c0d'
     const { onsen, cfg, codexLog } = take({ max: 1, homeThread: H })
