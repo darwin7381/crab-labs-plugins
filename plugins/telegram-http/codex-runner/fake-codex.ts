@@ -11,6 +11,7 @@
 //   TMUX:<a,b,…> run `tmux a b …` through PATH (the runner's shim; logged)   TMUXSOCK:<name>  leave a unix socket <TMUX_TMPDIR>/tmux-<uid>/<name>
 //   NOREPLY      the last message starts with the line 不回信…          NOREPLYBOLD  …with **不回信**：… (WO-240, a mail run)
 //   LIMIT        an error event and turn.failed with Codex's usage-limit text (try again at Dec 27th, 2099 8:41 AM), exit 1
+//   LIMIT_ONCE   the same refusal on a new session only, so the retry can complete
 //   WAKERUN:<s>  `codex-wake run --label bg -- "sleep <s>; echo done > <folder>/bg.out"` through PATH (CODEX_RUNNER_WAKE=1; logged)
 // FAKE_CODEX_LIVE: a folder holding one file per running fake (the test counts them).
 import { spawn, spawnSync } from 'node:child_process'
@@ -59,10 +60,10 @@ async function main(): Promise<void> {
     writeFileSync(join(dir, 'stray.js'), 'setInterval(() => {}, 1000)\n')
     const k = spawn(process.execPath, [join(dir, 'stray.js')], { stdio: 'ignore', detached: true }); k.unref(); log({ ev: 'stray', pid: process.pid, stray: k.pid })
   }
-  if (/\bLIMIT\b/.test(text)) {
+  if (/\bLIMIT\b/.test(text) || (!resume && /\bLIMIT_ONCE\b/.test(text))) {
     const m = "You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 27th, 2099 8:41 AM."
     console.log(JSON.stringify({ type: 'error', message: m })); console.log(JSON.stringify({ type: 'turn.failed', error: { message: m } }))
-    log({ ev: 'end', pid: process.pid, code: 1 }); process.exit(1)
+    done(1)
   }
   { const wr = /WAKERUN:(\d+(?:\.\d+)?)/.exec(text)
     if (wr) { const r = spawnSync('codex-wake', ['run', '--label', 'bg', '--', `sleep ${wr[1]}; echo done > ${dir}/bg.out`], { encoding: 'utf8' }); log({ ev: 'wakerun', status: r.status, out: r.stdout, err: r.stderr }) } }

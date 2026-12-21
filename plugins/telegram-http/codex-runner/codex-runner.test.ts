@@ -14,7 +14,7 @@
 // Every job's own tmux (Chiron mesh 14825): its TMUX_TMPDIR / TMPDIR / no TMUX, the shim's -L, the job's servers killed by socket path at its end.
 // No real tmux anywhere (a stand-in that logs). Run: bun test codex-runner/codex-runner.test.ts
 import { afterEach, describe, expect, test } from 'bun:test'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -2323,12 +2323,12 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     for (const c of ['844', '845', '846']) expect(onsen.resultPuts.find(p => p.call === c)).toBeTruthy()
   }, 40_000)
 
-  test('the account\'s usage limit: the run is not failed (no failure sent), it waits with what was merged into it; nothing new is taken or started until the time Codex gave; the member shows the blocker', async () => {
+  test('usage limit: a new Call probes alone even in the same session with MERGE_CALLS and no open slots. Both refusals wait, neither fails or loops', async () => {
     expect(usageWall("You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 27th, 2099 8:41 AM.", Date.now()))
       .toBe(Date.parse('Dec 27, 2099 8:41 AM'))
     expect(usageWall('the model said no', Date.now())).toBeNull()
     const H = 'codex#t-0a0b0c0d'
-    const { onsen, cfg, codexLog } = take({ max: 2, homeThread: H, priority: true, mergeCalls: true })
+    const { onsen, cfg, codexLog } = take({ max: 1, homeThread: H, priority: true, mergeCalls: true })
     onsen.mode = 'take'
     onsen.call('851', 'nestor', 8510); onsen.call('852', 'nestor', 8520)
     const c1 = onsen.addItem('call', { text: 'LIMIT 撞額度', msg_id: 8510 }, { from: 'nestor', call_id: '851' })
@@ -2340,16 +2340,25 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     expect(onsen.items.get(c1)?.state).toBe('claimed')                          // still held, not completed
     expect(onsen.sends).toHaveLength(0)                                         // no failure told to the caller
     expect(onsen.resultPuts).toHaveLength(0)
-    const c2 = onsen.addItem('call', { text: '新的呼叫', msg_id: 8520 }, { from: 'nestor', call_id: '852' })
-    await Bun.sleep(1_500)
-    expect(onsen.items.get(c2)?.state).toBe('waiting')                          // not taken while walled
-    expect(codexLog().filter(x => x.ev === 'start')).toHaveLength(1)            // nothing started again
+    const since = r.state.walled_since
+    const c2 = onsen.addItem('call', { text: '新的呼叫 LIMIT', msg_id: 8520 }, { from: 'nestor', call_id: '852' })
+    await until(() => r.stats.runs >= 2 && !r.busy().length, 3000, 'the new Call refused')
+    for (let i = 0; i < 5; i++) r.pump()
+    await Bun.sleep(350)
+    expect(starts(codexLog)).toHaveLength(2)
+    expect(starts(codexLog)[1].text).toContain('新的呼叫')
+    expect(starts(codexLog)[1].text).not.toContain('撞額度')
+    expect(r.state.walled_since).toBe(since)
+    expect(r.state.jobs.map(j => j.state)).toEqual(['queued', 'queued'])
+    expect(r.stats.failed).toBe(0)
+    expect(onsen.resultPuts).toHaveLength(0)
+    for (const id of [c1, c2]) expect(onsen.items.get(id)).toMatchObject({ state: 'claimed', failures: 0 })
     const ob = onsen.observations.at(-1)
     expect(ob.sessions[0].blockers[0]).toMatchObject({ reason: 'usage_limit', until: r.state.walled_until })
     expect(checkObservation(Object.fromEntries(Object.entries(ob).filter(([k]) => k !== 'connector' && k !== 'held_item_ids')) as any)).toEqual([])
   }, 30_000)
 
-  test('CODEX_RUNNER_WALL_FORWARD: while walled, a Call and an alert sent here go to the forward member (original recipient, sender, Call named), the originals settled; the first run after reads the list', async () => {
+  test('CODEX_RUNNER_WALL_FORWARD: a Call probes before forwarding, a critical alert goes directly, a warning waits. The successful probe reads the list', async () => {
     const H = 'codex#t-0a0b0c0d'
     const { onsen, cfg, codexLog } = take({ max: 2, homeThread: H, priority: true, mergeCalls: true, wallForward: 'nestor' })
     expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_WALL_FORWARD: 'nestor' }).wallForward).toBe('nestor')
@@ -2359,11 +2368,14 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     const r = runner(cfg)
     await r.start()
     await until(() => !!r.state.walled_until, 10_000, 'the wall')
-    const c2 = onsen.addItem('call', { text: '公爵的急事', msg_id: 8620 }, { from: 'sandwich-duke', call_id: '862' })
+    const c2 = onsen.addItem('call', { text: '公爵的急事\nLIMIT', msg_id: 8620 }, { from: 'sandwich-duke', call_id: '862' })
     const a1 = onsen.addItem('alert', { text: alert(601, 'gm', 'n', 'c') }, { from: 'alert-dispatcher', call_id: '863' })
     const a2 = onsen.addItem('alert', { text: alert(602, 'ledger', 'n', 'c').replace('warning', 'critical') }, { from: 'alert-dispatcher', call_id: '865' })
     await until(() => settled(onsen, c2)() && settled(onsen, a2)(), 10_000, 'the Call and the critical alert forwarded and settled')
     await Bun.sleep(500)
+    expect(starts(codexLog)).toHaveLength(2)
+    expect(starts(codexLog)[1].text).toContain('公爵的急事')
+    expect(r.stats.failed).toBe(0)
     expect(onsen.items.get(a1)?.state).toBe('waiting')                          // a warning is not forwarded (Nestor #216700: his own copy exists); it waits
     const fw = onsen.sends.filter(x => x.to === 'nestor')
     expect(fw).toHaveLength(3)                                                  // the Call, the critical alert, and the held Call
@@ -2376,15 +2388,16 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     expect(settled(onsen, c1)()).toBe(true)
     expect(r.state.wall_forwarded).toHaveLength(3)
     // the limit lifts: the next Call runs, starting with the list; the list is cleared after it completes
-    r.state.walled_until = new Date(Date.now() - 1000).toISOString()
     onsen.call('864', 'nestor', 8640)
     const c3 = onsen.addItem('call', { text: '額度回來了', msg_id: 8640 }, { from: 'nestor', call_id: '864' })
     await until(() => settled(onsen, c3)(), 15_000, 'the next Call done')
-    const last = codexLog().filter((x: any) => x.ev === 'start').at(-1)
+    const last = starts(codexLog).find(x => x.text.includes('額度回來了'))
     expect(last.text).toContain('runner 把 3 件轉給 nestor 處理')
     expect(last.text).toContain('sandwich-duke 的呼叫 Call 862')
     expect(r.state.wall_forwarded).toEqual([])
     expect(r.state.walled_until).toBeNull()
+    await until(settled(onsen, a1), 3000, 'the waiting warning released')
+    expect(onsen.sends.filter(x => x.to === 'nestor')).toHaveLength(3)
   }, 40_000)
 
   test('alerts already queued when the switch came on: one monitor\'s older ones are merged, never run; unset keeps first in, first out', async () => {
@@ -2402,6 +2415,162 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     expect(ran[0]).toContain('alert 301')                                        // off: first in, first out, as before
     expect(ran[1]).toContain('呼叫')
   }, 30_000)
+})
+
+describe('usage limit probes', () => {
+  const notices = (o: FakeOnsen) => o.records.filter(x => x.sender === 'system:alert')
+  const runs = (log: () => any[]) => log().filter(x => x.ev === 'start').map(x => x.text)
+  const boot = async (cfg: Cfg) => { const r = runner(cfg); await r.start(); return r }
+  const refused = (r: CodexRunner, n = 1) => until(() => r.stats.runs >= n && r.walled() && !r.busy().length, 3000, 'usage limit')
+  const again = (r: CodexRunner) => until(() => !r.walled() && !r.busy().length, 3000, 'usage restored')
+
+  test('stat follows the login symlink. Replacing its target with identical size and mtime wakes the job, updates the pin and notifies once across restart', async () => {
+    const { cfg, dir, onsen, codexLog } = setup({ reportConversation: '263' })
+    const link = join(cfg.codexHome!, 'auth.json'), target = join(dir, 'target'), replacement = join(dir, 'replacement')
+    rmSync(link)
+    symlinkSync(target, link)
+    for (const f of [target, replacement]) { writeFileSync(f, 'dummy'); utimesSync(f, 100, 100) }
+    onsen.pushPerson(pm(9101, { text: 'first LIMIT_ONCE' }))
+    const r = await boot(cfg)
+    await refused(r)
+    await until(() => onsen.observations.some(o => o.sessions[0].blockers[0]?.reason === 'usage_limit'), 3000)
+    renameSync(replacement, target)
+    r.pump()
+    await again(r)
+    await until(() => notices(onsen).length === 2 && onsen.observations.at(-1)?.sessions[0].blockers.length === 0, 3000, 'pin and notices')
+    expect(r.state.walled_until).toBeNull()
+    expect(r.state.walled_since).toBeNull()
+    expect(r.state.walled_note).toBeNull()
+    expect(r.state.jobs[0].state).toBe('done')
+    expect(runs(codexLog)).toHaveLength(2)
+    expect(notices(onsen)[0].body).toContain('上限')
+    expect(notices(onsen)[1]).toMatchObject({ conversation_id: '263', body: expect.stringContaining('恢復') })
+    await r.stop({ offline: false })
+    const next = await boot(cfg)
+    next.pump()
+    await Bun.sleep(200)
+    expect(notices(onsen)).toHaveLength(2)
+    expect(runs(codexLog)).toHaveLength(2)
+  }, 15_000)
+
+  test('a changed mtime and a changed size each grant one retry. A missing file and a restart on the same login grant none', async () => {
+    const { cfg, onsen, codexLog } = setup({ reportConversation: '263' })
+    const f = join(cfg.codexHome!, 'auth.json')
+    onsen.pushPerson(pm(9102, { text: 'LIMIT' }))
+    const r = await boot(cfg)
+    await refused(r)
+    renameSync(f, f + '.old')
+    r.pump()
+    renameSync(f + '.old', f)
+    expect(r.busy()).toHaveLength(0)
+    utimesSync(f, 110, 110)
+    r.pump()
+    await refused(r, 2)
+    await r.stop({ offline: false })
+    const same = await boot(cfg)
+    same.pump()
+    await Bun.sleep(200)
+    expect(runs(codexLog)).toHaveLength(2)
+    await same.stop({ offline: false })
+    writeFileSync(f, 'different size')
+    utimesSync(f, 110, 110)
+    const switched = await boot(cfg)
+    await refused(switched)
+    switched.pump()
+    expect(switched.busy()).toHaveLength(0)
+    expect(runs(codexLog)).toHaveLength(3)
+    expect(notices(onsen)).toHaveLength(1)
+    expect(switched.state.jobs[0].state).toBe('queued')
+  }, 15_000)
+
+  test('take: a new message probes alone. The refused message and a second session wait, even through a restart during the probe', async () => {
+    const { cfg, onsen, codexLog } = setup({ take: true, max: 3, mergeCalls: true, reportConversation: '263' })
+    onsen.mode = 'take'
+    const first = onsen.addItem('message', pm(9103, { text: 'earlier LIMIT_ONCE' }))
+    const r = await boot(cfg)
+    await refused(r)
+    const probe = onsen.addItem('message', pm(9104, { text: 'are you back SLEEP:0.8' }))
+    await until(() => runs(codexLog).length === 2, 3000, 'new message probes')
+    expect(runs(codexLog)[1]).toContain('are you back')
+    expect(runs(codexLog)[1]).not.toContain('earlier')
+    await r.stop({ offline: false })
+    onsen.call('913', 'athena', 9130)
+    const call = onsen.addItem('call', { text: 'another session', msg_id: 9130 }, { call_id: '913', from: 'athena' })
+    const next = await boot(cfg)
+    utimesSync(join(cfg.codexHome!, 'auth.json'), 130, 130)
+    next.pump()
+    await Bun.sleep(250)
+    expect(runs(codexLog)).toHaveLength(2)
+    expect(notices(onsen)).toHaveLength(1)
+    await until(() => [first, probe, call].every(id => onsen.items.get(id)?.state === 'completed'), 5000, 'queue drained')
+    expect(runs(codexLog)).toHaveLength(4)
+    expect(notices(onsen)).toHaveLength(2)
+    expect(next.walled()).toBe(false)
+  }, 15_000)
+
+  test('pull: a page say probes after a refused person message. A success already in flight cannot release the queue', async () => {
+    const { cfg, onsen, codexLog } = setup()
+    onsen.call('914', 'athena', 9140)
+    onsen.push({ sender: 'athena', call_id: '914', payload: { text: 'other SLEEP:0.4', msg_id: 9140 } })
+    onsen.pushPerson(pm(9105, { text: 'old LIMIT_ONCE' }))
+    const r = await boot(cfg)
+    await until(done(onsen, '914'), 3000)
+    await until(() => !r.busy().length, 3000)
+    expect(r.walled()).toBe(true)
+    onsen.forms.push({ id: 9106, say: true, chat: '17', body: 'new from page' })
+    await again(r)
+    expect(runs(codexLog)[2]).toContain('new from page')
+    expect(runs(codexLog)[3]).toContain('old')
+  }, 10_000)
+
+  test('timer: defaults to 30 minutes, retry without input before the distant reset', async () => {
+    const config = (seconds?: string) => configFromEnv({ HOME: '/x', CODEX_RUNNER_WALL_PROBE_S: seconds }).wallProbeMs
+    expect([config(), config('0'), config('bad')]).toEqual([1800000, 1800000, 1800000])
+    expect(config('0.25')).toBe(250)
+    const { cfg, onsen, codexLog } = setup({ wallProbeMs: config('0.25') })
+    onsen.pushPerson(pm(9107, { text: 'LIMIT_ONCE' }))
+    const r = await boot(cfg)
+    await refused(r)
+    await again(r)
+    expect(runs(codexLog)).toHaveLength(2)
+    expect(r.state.jobs[0].state).toBe('done')
+  }, 10_000)
+
+  test('the Codex reset itself triggers one probe earlier than the interval, including work waiting only in Onsen', async () => {
+    const { cfg, onsen, codexLog } = setup({ take: true, wallForward: 'nestor', priority: true })
+    onsen.mode = 'take'
+    onsen.call('915', 'athena', 9150)
+    const call = onsen.addItem('call', { text: 'forward me\nLIMIT', msg_id: 9150 }, { call_id: '915', from: 'athena' })
+    const r = await boot(cfg)
+    await until(() => onsen.items.get(call)?.state === 'completed', 3000)
+    r.state.walled_until = new Date(Date.now() + 450).toISOString()
+    await r.stop({ offline: false })
+    onsen.call('916', 'scheduler', 9160)
+    const job = onsen.addItem('schedule', { text: 'periodic', msg_id: 9160 }, { call_id: '916', from: 'scheduler' })
+    const next = await boot(cfg)
+    await Bun.sleep(150)
+    expect(onsen.items.get(job)?.state).toBe('waiting')
+    await until(() => onsen.items.get(job)?.state === 'completed', 4000, 'reset probe')
+    expect(next.walled()).toBe(false)
+    expect(runs(codexLog)).toHaveLength(2)
+    expect(runs(codexLog)[1]).toContain('periodic')
+  }, 10_000)
+
+  test('legacy state with just a distant walled_until tries one real job immediately, then drains the queue', async () => {
+    const { cfg, codexLog } = setup()
+    const old = runner(cfg)
+    old.state.walled_until = '2099-12-27T00:41:00.000Z'
+    for (const chat of ['a', 'b']) old.state.jobs.push({ id: 'j' + ++old.state.seq, source: 'say', key: 'say:' + chat, chat,
+      text: chat + ' SLEEP:0.3', attachments: [], state: 'queued', received_at: new Date().toISOString() })
+    await old.stop({ offline: false })
+    const r = await boot(cfg)
+    expect(r.busy()).toHaveLength(1)
+    r.pump()
+    expect(r.busy()).toHaveLength(1)
+    await again(r)
+    expect(runs(codexLog)).toHaveLength(2)
+    expect(r.state.jobs.map(j => j.state)).toEqual(['done', 'done'])
+  }, 10_000)
 })
 
 describe('CODEX_RUNNER_WAKE=1 (12-21, Nestor mesh 55048; Joey TG nestor:17576/17580): woken when background work ends, not at a guessed minute', () => {
