@@ -16,7 +16,7 @@
 // FAKE_CODEX_LIVE: a folder holding one file per running fake (the test counts them).
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:net'
-import { appendFileSync, fstatSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, fstatSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const argv = process.argv.slice(2)
@@ -24,7 +24,7 @@ if (argv.includes('--ephemeral')) {
   appendFileSync(process.env.FAKE_CODEX_LOG!, JSON.stringify({ ev: 'probe', argv }) + '\n')
   if (argv.includes('fake-slow')) await Bun.sleep(400)
   if (argv.includes('fake-incomplete')) process.exit(0)
-  if (argv.includes('fake-walled')) {
+  if (argv.includes('fake-walled') && !existsSync(join(process.env.CODEX_HOME!, 'restored'))) {
     console.log(JSON.stringify({ type: 'turn.failed', error: { code: 'usage_limit_reached' } }))
     process.exit(1)
   }
