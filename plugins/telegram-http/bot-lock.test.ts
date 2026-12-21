@@ -58,20 +58,36 @@ for (const [name, acquire] of Object.entries({ telegram, discord })) describe(na
     finally { other.kill(); await other.exited }
   })
 
-  test('a missing ps row is stale but the new owner is protected even with no self row', () => {
-    const { dir, path } = fixture()
-    writeFileSync(path, JSON.stringify({ pid: process.pid, start }))
-    // Set PATH before starting Bun. Simulate ps finding no processes.
-    writeFileSync(join(dir, 'ps'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
-    execFileSync(process.execPath, ['--no-env-file', '-e', `
-      import assert from 'node:assert/strict'
-      import { acquireBotLock } from './bot-lock.ts'
-      const release = acquireBotLock(process.env.HOME)
-      try { assert.throws(() => acquireBotLock(process.env.HOME), /refusing to start/) }
-      finally { release() }
-    `], { cwd: join(import.meta.dir, `../${name}-http`), env: { HOME: dir, TMPDIR: dir, PATH: dir + ':' + process.env.PATH } })
-    expect(existsSync(path)).toBe(false)
-  })
+  for (const [scenario, script, warning] of [
+    ['no ps row', 'exit 1', 'reclaiming stale lock'],
+    ['ps exits 1 with stderr', 'echo "ps: no such process" >&2\nexit 1', 'reclaiming stale lock'],
+    ['ps exits 2 with stderr', 'echo "ps: invalid pid: $2" >&2\nexit 2', 'reclaiming stale lock'],
+    ['ps is missing', undefined, 'cannot verify'],
+    ['ps is killed', 'kill -TERM $$', 'cannot verify'],
+  ] as const) {
+    test(`${scenario} allows reclamation only with the directory lock`, () => {
+      const { dir, path } = fixture()
+      // A real process leader passes Linux's /proc checks and reaches the same ps lookup as macOS.
+      writeFileSync(path, JSON.stringify({ pid: process.pid, start }))
+      if (script) writeFileSync(join(dir, 'ps'), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
+      const result = execFileSync(process.execPath, ['--no-env-file', '-e', `
+        import assert from 'node:assert/strict'
+        import { readFileSync } from 'node:fs'
+        import { acquireBotLock } from './bot-lock.ts'
+        const dir = process.env.HOME
+        const release = acquireBotLock(dir, message => console.log(message))
+        try {
+          const read = () => JSON.parse(readFileSync(dir + '/bot.lock', 'utf8'))
+          const owner = { pid: process.pid, start: '' }
+          assert.deepEqual(read(), owner)
+          assert.throws(() => acquireBotLock(dir), /refusing to start/)
+          assert.deepEqual(read(), owner)
+        } finally { release() }
+      `], { cwd: join(import.meta.dir, `../${name}-http`), env: { HOME: dir, TMPDIR: dir, PATH: dir }, encoding: 'utf8' })
+      expect(result).toContain(warning)
+      expect(existsSync(path)).toBe(false)
+    })
+  }
 
   test('competing reclaimers cannot both take the same stale lock', () => {
     const { dir, path } = fixture()

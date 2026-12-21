@@ -4,6 +4,7 @@
   - 常駐程式和 `onsen-history` 建立連線時先試 IPv4，再試 IPv6。連不上就逐一換位址，送出請求後不會因為換址而重送。
   - TLS 一律用原主機名稱驗證憑證。使用代理時先連到代理，再由代理解析目的地主機。
   - 不再需要 `BUN_OPTIONS=--dns-result-order=ipv4first`。
+- 修正 Telegram、agent-inbox 和 Discord 遇到超出範圍的舊 PID 時可能無法啟動的問題。若 `ps` 無法執行，只有取得狀態目錄的 `flock` 才會接手鎖檔。
 
 ## 1.59.62 — 2026-12-21
 

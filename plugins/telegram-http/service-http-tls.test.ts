@@ -1,6 +1,9 @@
 import { expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { connect, createServer, type AddressInfo, type Server, type Socket } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createServer as createTlsServer } from 'node:tls'
 import { agentOptions, serviceFetch } from './service-http.ts'
 
@@ -13,14 +16,33 @@ test('pools never race address families and pin the TLS server name to the host 
   expect(agentOptions('https://[::1]').connect).toEqual({ autoSelectFamily: false })
 })
 
-// Generate a one-day test identity in memory. Only the DNS name is valid.
+// LibreSSL 3.3.6 requires a distinguished_name section and treats "-" as a filename.
+// Use RSA because Bun cannot decode the EC parameters emitted by this LibreSSL.
+function testIdentity(host: string) {
+  const dir = mkdtempSync(join(tmpdir(), 'service-http-tls-'))
+  try {
+    const config = join(dir, 'openssl.cnf')
+    const key = join(dir, 'key.pem')
+    const cert = join(dir, 'cert.pem')
+    writeFileSync(config, `[req]
+prompt = no
+distinguished_name = dn
+x509_extensions = ext
+[dn]
+CN = ${host}
+[ext]
+subjectAltName = DNS:${host}
+`)
+    execFileSync('openssl', [
+      'req', '-config', config, '-x509', '-nodes', '-newkey', 'rsa:2048',
+      '-sha256', '-days', '1', '-keyout', key, '-out', cert,
+    ], { stdio: ['ignore', 'ignore', 'pipe'] })
+    return { key: readFileSync(key), cert: readFileSync(cert, 'utf8') }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+}
+
 const host = 'dual.test'
-const pem = execFileSync('openssl', [
-  'req', '-config', '/dev/null', '-x509', '-nodes', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-  '-days', '1', '-subj', '/CN=' + host, '-addext', 'subjectAltName=DNS:' + host, '-keyout', '-', '-out', '-',
-], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
-const certStart = pem.indexOf('-----BEGIN CERTIFICATE-----')
-const cert = pem.slice(certStart)
+const { key, cert } = testIdentity(host)
 const v4 = { address: '127.0.0.1', family: 4 }
 const v6 = { address: '::1', family: 6 }
 
@@ -35,7 +57,7 @@ async function listen(server: Server, hostname: string, port = 0) {
 async function endpoint(address: string) {
   const received: string[] = []
   const names: string[] = []
-  const server = createTlsServer({ key: pem.slice(0, certStart), cert }, socket => {
+  const server = createTlsServer({ key, cert }, socket => {
     names.push(socket.servername || '')
     socket.on('error', () => {})
     let request = ''
