@@ -70,11 +70,17 @@ test('Z09 Z10 Z11 legacy setup keeps abnormal file and accepts header-only rollo
     expect(statSync(join(dest,'auth.json')).ino).toBe(statSync(join(c.authFrom,'auth.json')).ino)
   }
 })
-test('C4 C5 C6 X07 X08 X09 X23 legacy CLI launches directly even with a short lease and pending machine file',async()=>{
+test('C4 C5 C6 X07 X08 X09 X23 legacy CLI launches directly with pending machine file and closed descriptors',async()=>{
   const f=fixture(),r=f.open(),j=f.queue(r,'slow act')
   mkdirSync(join(f.home,'.codex-accounts'))
   writeFileSync(join(f.home,'.codex-accounts/.machine.json'),str({id:'new',email:'second@example.test'}))
   patchCLI(f,cli.replace("if text.startswith('act'):", "os.closerange(3,2048)\nlog('pid',os.getpid())\nif text.startswith('act'):"))
+  const req=r.onsen.req
+  r.onsen.req=async(m:string,p:string,b:any)=>{
+    const res=await req(m,p,b)
+    if (m==='GET' && p.startsWith('/v1/items/')) res.json.data.claim.expires_at=iso(Date.now()+850)
+    return res
+  }
   r.pump();await until(()=>lines(join(f.home,'pid')).length)
   expect([j.pid,!!r.syncProfile,existsSync(join(f.cfg.codexHome,'.jobs.lock'))]).toEqual([+lines(join(f.home,'pid'))[0],false,false])
   await until(()=>j.state==='done')
@@ -141,4 +147,19 @@ for (const message of ['quota exceeded: local temp directory full','unexpected s
   patchCLI(f,cli.replace("failed to save session: disk quota exceeded",message))
   r.pump();await until(()=>j.state==='failed')
   expect([r.walled(),existsSync(join(f.home,'attempted'))]).toEqual([false,false])
+})
+
+test('X02 X18 main also repeats recognized textual limits after a legitimate lease transfer',async()=>{
+  const events=new Map(),f=fixture('codex',events),r=f.open(),j=f.queue(r,'act refuse')
+  const limited=cli.replace("error={'code':'usage_limit_reached'}","error={'message':'usage limit'}")
+  patchCLI(f,limited);f.cfg.max=1
+  r.pump();await until(()=>r.walled() && j.state==='queued')
+  expect(events.get('21').some((e:any)=>e.kind==='in_session')).toBe(true)
+  r.items.lose('21')
+  await r.stop({offline:false})
+  events.get('21').push({kind:'lease_expired'},{kind:'claimed',claim_id:'next-claim'})
+  const g=fixture('codex',events),s=g.open(),row=fakeRow(s,j.text)
+  patchCLI(g,limited)
+  s.items.taken(row,{});await s.takeWork(row);await until(()=>s.walled())
+  expect([...f.effects(),...g.effects()]).toEqual(['act refuse','act refuse'])
 })

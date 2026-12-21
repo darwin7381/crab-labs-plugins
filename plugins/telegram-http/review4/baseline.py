@@ -51,6 +51,7 @@ for case,steps in [('Y01',12),('Y02',2),('Y03',10)]:
         (d/'runner-b.json').write_text(json.dumps(row))
         assert not list(g['state_files']())
         sp.run([sys.executable,'tools/harness/usage_wall.py','--relay-runners'],input=b'{}',check=True)
+    assert not list(d.glob(".*.pushed"))
     print(case,steps,'ticks, no runner reader, no relay marks')
 
 # Pre-branch personal switch operated in place. These two links are the
