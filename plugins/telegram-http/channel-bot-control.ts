@@ -33,6 +33,7 @@ import {
   readdirSync, readFileSync, statSync, existsSync, writeFileSync, openSync, readSync, closeSync,
 } from 'node:fs'
 import { basename, join } from 'node:path'
+import { apiHttp, discardReply } from './api-http.ts'
 import { holdMainOffers, mainSessionId, markDeliberateRestart } from './lanes.ts'
 import { osProcStart, pidAlive, psProcStartUTC } from './onsen-status.ts'
 import { homedir } from 'node:os'
@@ -2119,7 +2120,7 @@ async function probeAuthDead(): Promise<'dead' | 'alive' | 'unverified'> {
   try {
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), 15_000)
-    const r = await fetch('https://api.anthropic.com/v1/messages', {
+    const r = await apiHttp.fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       signal: ctrl.signal,
       headers: {
@@ -2135,6 +2136,7 @@ async function probeAuthDead(): Promise<'dead' | 'alive' | 'unverified'> {
       }),
     })
     clearTimeout(timer)
+    void discardReply(r).catch(() => {})
     if (r.status === 401 || r.status === 403) return 'dead'
     return 'alive'
   } catch {

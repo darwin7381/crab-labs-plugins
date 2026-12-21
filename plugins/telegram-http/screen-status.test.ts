@@ -7,6 +7,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ScreenStatus, VERDICT_MENUS, VERDICT_STATES, programView, publishView, regionParts, regions, screenHash, type ScreenDeps, type ScreenVerdict } from './screen-status.ts'
 import { JevJudge, answerExceptions, decide, parseQuestions, readAnswers, verdictOf, type JevAnswer, type JevJudgeDeps } from './screen-judge-jev.ts'
+import { apiHttp } from './api-http.ts'
 import { jevAsk } from './lanes-triage.ts'
 import type { StatusView } from './onsen-status.ts'
 
@@ -481,9 +482,9 @@ describe('the reader', () => {
 
 describe('jevAsk: the model to send and the usage it answers with', () => {
   test('sent model and returned usage', async () => {
-    const was = { f: globalThis.fetch, k: process.env.TYPESAFE_API_KEY }
+    const was = { f: apiHttp.fetch, k: process.env.TYPESAFE_API_KEY }
     let body: any = null
-    globalThis.fetch = (async (_u: any, init: any) => { body = JSON.parse(init.body); return new Response(JSON.stringify({ model: 'jev-1.14.0',
+    apiHttp.fetch = (async (_u: any, init: any) => { body = JSON.parse(init.body); return new Response(JSON.stringify({ model: 'jev-1.14.0',
       answers: { q: { type: 'noul', noul: 0.9 } }, usage: { input_tokens: 357, output_tokens: 38 } }), { status: 200 }) }) as any
     process.env.TYPESAFE_API_KEY = 'test-key-not-real'
     try {
@@ -496,7 +497,7 @@ describe('jevAsk: the model to send and the usage it answers with', () => {
       await jevAsk({ a: 1 }, { q: { type: 'noul', instructions: 'x' } }, 'test/1', 1000)
       expect(body.model).toBe(process.env.TYPESAFE_DEFAULT_MODEL ?? 'jev-1.14.0')
     } finally {
-      globalThis.fetch = was.f
+      apiHttp.fetch = was.f
       if (was.k === undefined) delete process.env.TYPESAFE_API_KEY; else process.env.TYPESAFE_API_KEY = was.k
     }
   })

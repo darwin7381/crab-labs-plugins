@@ -21,6 +21,7 @@
  * (lanes, threads, outbound/bot-message/topic maps), queue/ (leased lane events), focus.md
  * (main writes), run/ (per-run MCP configs, stderr).
  */
+import { apiHttp, discardReply } from './api-http.ts'
 import { warnSend } from './outbound-log.ts'
 import { isObservationTime } from './onsen-agent-rows.ts'
 import { COUNTDOWN_MAX_MINUTES, COUNTDOWN_TOOL, countdownEnabled, countdownJob, countdownLine, parseCountdown } from './lanes-countdown.ts'
@@ -347,10 +348,10 @@ function routeRow(r: Record<string, unknown> & { event: string; rule: string }, 
 }
 function logos(kind: string, rec: Record<string, unknown>): void {
   if (!LOGOS_URL) return
-  void fetch(`${LOGOS_URL}/logos/record`, {
+  void apiHttp.fetch(`${LOGOS_URL}/logos/record`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ kind, agent: D.agent, ...rec }), signal: AbortSignal.timeout(3000),
-  }).catch(() => {})
+  }).then(discardReply).catch(() => {})
 }
 const shortId = () => randomBytes(3).toString('hex')
 
@@ -9401,7 +9402,7 @@ async function proposalReview(text: string, ev: InEvent | undefined): Promise<{ 
   try {
     const key = jevKey() ?? ''   // the one key reader (lanes-triage.ts): TYPESAFE_API_KEY, TYPESAFE_KEY_FILE, then the agent's <workspace>/.secrets/typesafe.env
     if (!key) { logProposalReview({ event: ev?.id, ms: Date.now() - t0, err: 'no key' }); jl('no key'); return null }
-    const res = await fetch((process.env.TYPESAFE_BASE_URL ?? 'https://api.typesafe.ai').replace(/\/+$/, '') + '/v1/systemone', { method: 'POST', signal: AbortSignal.timeout(8000),
+    const res = await apiHttp.fetch((process.env.TYPESAFE_BASE_URL ?? 'https://api.typesafe.ai').replace(/\/+$/, '') + '/v1/systemone', { method: 'POST', signal: AbortSignal.timeout(8000),
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', 'User-Agent': 'genesis-proposal-review/1' },
       body: JSON.stringify({ model: process.env.TYPESAFE_DEFAULT_MODEL ?? 'jev-1.14.0', questions: q,
         state: { setting: 'An agent proposes adding `proposal` to its long-term memory. `message` is what it saw; `memory` are existing memory lines that may be related.',
@@ -9646,7 +9647,7 @@ async function reportCheck(lane: Lane, tok: RunTok, tool: string, text: string):
   try {
     const key = jevKey() ?? ''   // the one key reader (lanes-triage.ts): TYPESAFE_API_KEY, TYPESAFE_KEY_FILE, then the agent's <workspace>/.secrets/typesafe.env
     if (!key) throw new Error('no key')
-    const res = await fetch((process.env.TYPESAFE_BASE_URL ?? 'https://api.typesafe.ai').replace(/\/+$/, '') + '/v1/systemone', { method: 'POST', signal: AbortSignal.timeout(8000),
+    const res = await apiHttp.fetch((process.env.TYPESAFE_BASE_URL ?? 'https://api.typesafe.ai').replace(/\/+$/, '') + '/v1/systemone', { method: 'POST', signal: AbortSignal.timeout(8000),
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', 'User-Agent': 'genesis-report-check/1' },
       body: JSON.stringify({ model: process.env.TYPESAFE_DEFAULT_MODEL ?? 'jev-1.14.0', questions: q,
         state: { setting: 'An operations agent is about to send `report`. `tool_results` are the commands it ran in this turn and what they returned.', tool_results: results, report: sents.map((x, i) => ({ id: `S${i + 1}`, text: x })) } }) })

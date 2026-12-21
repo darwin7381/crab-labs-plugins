@@ -1,9 +1,11 @@
 // Use the npm implementation explicitly. In Bun 1.3, the built-in "undici" shim and
 // node:http.Agent both use Bun's process-wide fetch pool. Replacing either wrapper
 // can still send the next request down the very same socket.
-import { isIP } from 'node:net'
+import type { LookupAddress } from 'node:dns'
+import { lookup } from 'node:dns/promises'
+import { isIP, type Socket } from 'node:net'
 import { Readable } from 'node:stream'
-import { Agent, DecoratorHandler, Dispatcher, EnvHttpProxyAgent, request } from 'undici/index.js'
+import { Agent, buildConnector, DecoratorHandler, Dispatcher, EnvHttpProxyAgent, errors, Pool, request } from 'undici/index.js'
 
 export type HttpFetch = (url: string | URL, init?: RequestInit) => Promise<Response>
 /** serviceFetch's fetch: `retire` rotates an origin's pool now, as three consecutive transport failures do */
@@ -37,26 +39,89 @@ export const KEEP_ALIVE = { keepAliveTimeout: 60_000, keepAliveMaxTimeout: 60_00
 // core.kbro.ai failed that way; with racing off and the host as servername, 0 of 640
 // (2026-12-14, Epeius #209020: the bridge on 744c5e8 had 118 such errors in 80 s).
 export function agentOptions(origin: string) {
-  const host = new URL(origin).hostname
+  const host = new URL(origin).hostname.replace(/^\[|\]$/g, '')
   const connect = isIP(host) ? { autoSelectFamily: false } : { autoSelectFamily: false, servername: host }
   return { ...KEEP_ALIVE, autoSelectFamily: false, connect }
 }
 
-function newAgent(origin: string): Dispatcher {
+type DialOptions = { resolve?: (host: string) => Promise<LookupAddress[]>; ca?: string }
+const CONNECT_MS = 10_000 // undici's budget for opening one socket, including DNS
+const NEXT_ADDRESS_MS = 1000 // leave time for later answers within short API deadlines
+const RETRY_CONNECT = /^(?:E(?:HOSTUNREACH|HOSTDOWN|NETUNREACH|NETDOWN|ADDRNOTAVAIL|CONNREFUSED|CONNRESET|TIMEDOUT)|UND_ERR_CONNECT_TIMEOUT)$/
+
+// Bun can return only the first /etc/hosts entry even with all:true. Ask for
+// both families explicitly. A missing AAAA must not discard a usable A (or vice versa).
+async function resolveHost(host: string): Promise<LookupAddress[]> {
+  const results = await Promise.allSettled([4, 6].map(family => lookup(host, { all: true, family })))
+  const addresses = results.flatMap(r => r.status === 'fulfilled' ? r.value : [])
+  if (!addresses.length && results[0].status === 'rejected') throw results[0].reason
+  return addresses
+}
+
+// A lookup with autoSelectFamily:false gets to return just one address. Give
+// each attempt its own lookup, keeping the original host for SNI and certificate
+// verification. Only hand a connected socket to undici once, before any HTTP
+// bytes are written. Never replay a request or retry a certificate failure.
+function poolOptions(origin: string, { resolve = resolveHost, ca }: DialOptions) {
   const opts = agentOptions(origin)
-  return process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY
-    ? new EnvHttpProxyAgent(opts) : new Agent(opts)
+  const host = opts.connect.servername
+  const tls = { ...opts.connect, ca }
+  if (!host) return { ...opts, connect: tls }
+
+  const dial = async (params: buildConnector.Options): Promise<Socket> => {
+    const deadline = performance.now() + CONNECT_MS
+    const dns = resolve(host)
+    const timeout = Promise.withResolvers<never>()
+    const timer = setTimeout(() => timeout.reject(new errors.ConnectTimeoutError()), CONNECT_MS)
+    const answers = await Promise.race([dns, timeout.promise]).finally(() => clearTimeout(timer))
+    const addresses = [...new Map(answers.map(a => [a.address, a])).values()].sort((a, b) => a.family - b.family)
+    if (!addresses.length) throw Object.assign(new Error('No addresses for ' + host), { code: 'ENOTFOUND' })
+    for (const [i, { address, family }] of addresses.entries()) {
+      const remaining = deadline - performance.now()
+      if (remaining <= 0) break
+      const last = i === addresses.length - 1
+      try {
+        return await new Promise<Socket>((accept, reject) => {
+          const connect = buildConnector({
+            ...tls, timeout: last ? remaining : Math.min(NEXT_ADDRESS_MS, remaining),
+            lookup: (_name, _options, done) => done(null, address, family),
+          })
+          connect({ ...params, servername: host }, (err, socket) => err ? reject(err) : accept(socket))
+        })
+      } catch (err) {
+        if (last || !RETRY_CONNECT.test((err as NodeJS.ErrnoException).code ?? '')) throw err
+      }
+    }
+    throw new errors.ConnectTimeoutError()
+  }
+  const connect: buildConnector.connector = (params, callback) => {
+    void dial(params).then(socket => callback(null, socket), err => callback(err, null))
+  }
+  return { ...opts, connect }
+}
+
+function newAgent(origin: string, options: DialOptions): Dispatcher {
+  const opts = poolOptions(origin, options)
+  const env = process.env
+  if (!(env.https_proxy || env.HTTPS_PROXY || env.http_proxy || env.HTTP_PROXY)) return new Agent(opts)
+  // ProxyAgent replaces connect for CONNECT tunnels. Dial the proxy by its
+  // own name and leave resolution of the destination to the proxy.
+  const proxyOpts = {
+    ...opts, requestTls: { ...agentOptions(origin).connect, ca: options.ca },
+    clientFactory: (proxy: URL) => new Pool(proxy.origin, poolOptions(proxy.origin, options)),
+  }
+  return new EnvHttpProxyAgent(proxyOpts)
 }
 
 // Count completed exchanges, including a disconnect in the response body. Any HTTP
 // answer establishes reachability. Deliberately cancelling a poll does neither.
 class OriginPools extends Dispatcher {
   private readonly pools = new Map<string, { agent: Dispatcher; failures: number }>()
-  constructor(private readonly log: HttpLog) { super() }
+  constructor(private readonly log: HttpLog, private readonly options: DialOptions) { super() }
 
   override dispatch(opts: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandlers): boolean {
     const origin = String(opts.origin)
-    const pool = this.pools.get(origin) ?? { agent: newAgent(origin), failures: 0 }
+    const pool = this.pools.get(origin) ?? { agent: newAgent(origin, this.options), failures: 0 }
     this.pools.set(origin, pool)
     const observed: Dispatcher.DispatchHandlers = new DecoratorHandler(handler)
     observed.onComplete = trailers => {
@@ -120,8 +185,8 @@ async function exchange(dispatcher: Dispatcher, input: string | URL, init: Reque
 // Undici's fetch body reader stalls on multi-chunk responses in Bun 1.3.11
 // (a 100-item Onsen peek page, for example). Use its socket dispatcher with a
 // Bun Response stream so files retain backpressure and their size checks.
-export function serviceFetch(log: HttpLog = stderrLog): ServiceFetch {
-  const dispatcher = new OriginPools(log)
+export function serviceFetch(log: HttpLog = stderrLog, options: DialOptions = {}): ServiceFetch {
+  const dispatcher = new OriginPools(log, options)
   const send: HttpFetch = async (url, init = {}) => {
     const { statusCode: status, headers: received, body } = await exchange(dispatcher, url, init)
     const result = new Headers()

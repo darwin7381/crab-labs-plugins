@@ -1,3 +1,10 @@
+## 1.59.63 — 2026-12-21
+
+- 修正 Bun 把 IPv6 排第一、機器卻沒有對外 IPv6 路由時，Telegram 和 Onsen 會一起斷線的問題。
+  - 常駐程式和 `onsen-history` 建立連線時先試 IPv4，再試 IPv6。連不上就逐一換位址，送出請求後不會因為換址而重送。
+  - TLS 一律用原主機名稱驗證憑證。使用代理時先連到代理，再由代理解析目的地主機。
+  - 不再需要 `BUN_OPTIONS=--dns-result-order=ipv4first`。
+
 ## 1.59.62 — 2026-12-21
 
 - 車道狀態改放 SQLite（`lanes/state.db`），取代 `lanes/state.jsonl` 流水帳和 4 份索引。

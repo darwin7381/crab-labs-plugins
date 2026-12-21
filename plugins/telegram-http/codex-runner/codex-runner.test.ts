@@ -2079,6 +2079,8 @@ describe('WO-212: take (Items)', () => {
     const id2 = onsen.addItem('call', { text: '二件', msg_id: 9002 }, { from: 'chiron', call_id: '902' })
     await until(settled(onsen, id) , 10_000, 'first completed')
     await until(settled(onsen, id2), 10_000, 'second completed')
+    // FakeOnsen marks the item completed before its HTTP 200 reaches the runner.
+    await until(() => r.items.health().outbox === 0, 1500, 'runner received the last report acknowledgement')
     expect(onsen.reportsOf(id, 503).length).toBe(3)
     expect(onsen.reportsOf(id)).toEqual(['in_session', 'completed'])
     expect(onsen.reportsOf(id2)).toEqual(['in_session', 'completed'])

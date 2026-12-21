@@ -10,6 +10,7 @@
 import { appendFileSync, readFileSync, mkdirSync, writeFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { apiHttp } from './api-http.ts'
 import { runLogDir } from './run-log-dir.ts'
 
 const MODEL = process.env.TYPESAFE_DEFAULT_MODEL ?? 'jev-1.14.0'
@@ -128,7 +129,7 @@ export async function triageAsk(ev: TriageEvent, timeoutMs = TIMEOUT_MS, lanesDi
         message: { channel: ev.source === 'telegram' ? "the boss's private chat" : 'the agent-to-agent network', sender: ev.from, sender_verified: ev.verified === true,
           continues_known_thread: !!ev.thread, text: ev.text.slice(0, 4000) } },
       questions: triageQuestions() }
-    const res = await fetch(api(), { method: 'POST', signal: AbortSignal.timeout(timeoutMs),
+    const res = await apiHttp.fetch(api(), { method: 'POST', signal: AbortSignal.timeout(timeoutMs),
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', 'User-Agent': 'genesis-triage/1' }, body: JSON.stringify(body) })
     const text = await res.text()
     let a: any
@@ -173,7 +174,7 @@ export async function triageShadow(lanesDir: string, ev: TriageEvent, r: TriageR
         message: { channel: ev.source === 'telegram' ? "the boss's private chat" : 'the agent-to-agent network', sender: ev.from, sender_verified: ev.verified === true,
           continues_known_thread: !!ev.thread, text: ev.text.slice(0, 4000) } },
       questions: triageQuestions() }
-    const res = await fetch(api(), { method: 'POST', signal: AbortSignal.timeout(TIMEOUT_MS),
+    const res = await apiHttp.fetch(api(), { method: 'POST', signal: AbortSignal.timeout(TIMEOUT_MS),
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', 'User-Agent': 'genesis-triage-shadow/1' }, body: JSON.stringify(body) })
     const text = await res.text()
     let a: any
@@ -219,7 +220,7 @@ async function jevAskRaw(state: Record<string, unknown>, questions: Record<strin
   try {
     const key = loadKey()
     if (!key) throw new Error('no key')
-    const res = await fetch(api(), { method: 'POST', signal: AbortSignal.timeout(timeoutMs),
+    const res = await apiHttp.fetch(api(), { method: 'POST', signal: AbortSignal.timeout(timeoutMs),
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', 'User-Agent': ua }, body: JSON.stringify({ model, state, questions }) })
     const text = await res.text()
     let j: any, a: any

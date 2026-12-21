@@ -1,6 +1,7 @@
 // Read-only, direct Onsen client for Codex jobs. No daemon, local history, or per-target credentials.
 import { existsSync, realpathSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
+import { apiHttp } from './api-http.ts'
 import { readCredentialFile } from './mesh-identity.ts'
 import { fetchHistory, formatFull, historyListText, historyRequest, onsenBase, type HistoryReply } from './onsen-client.ts'
 import { CHAT_HISTORY_TOOL, historyParamError, type HistoryArgs } from './onsen-tool.ts'
@@ -80,7 +81,7 @@ export async function main(argv: string[]): Promise<number> {
   try {
     const signal = AbortSignal.timeout(15_000)
     const get = async (path: string): Promise<HistoryReply> => {
-      const r = await fetch(onsenBase(process.env) + path, {
+      const r = await apiHttp.fetch(onsenBase(process.env) + path, {
         headers: { Authorization: 'Bearer ' + credential, 'X-Onsen-Via': 'tool' }, redirect: 'error', signal,
       })
       if (r.ok && r.headers.get('content-type')?.startsWith('text/markdown'))

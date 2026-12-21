@@ -11,6 +11,7 @@
 //   ONSEN_FILES (filesOn): the switch, both directions; off by default. The `in` half needs Onsen ≥ 0.29.4 (an older one refuses attachment_file_ids on
 //   an `in` message: the sync then records it again without them, OnsenClient.withoutFiles); the `out` half Onsen ≥ 0.29.1.
 // A sticker is not stored (Telegram's own artwork, not a file anyone sent).
+import { apiHttp } from './api-http.ts'
 import type { HttpFetch } from './service-http.ts'
 import { readFileSync, statSync } from 'fs'
 import { basename, extname } from 'path'
@@ -74,7 +75,7 @@ export async function telegramFile(o: { fileId: string; size?: number; getFile: 
     const f = await o.getFile(o.fileId)
     if (f.file_size != null && f.file_size > TG_BOT_FILE_MAX) return { why: over(f.file_size) }
     if (!f.file_path) return { why: 'Telegram gave no file path' }
-    const r = await (o.fetch ?? fetch)(o.fileUrl(f.file_path), { signal: AbortSignal.timeout(o.timeoutMs ?? 60_000) })
+    const r = await (o.fetch ?? apiHttp.fetch)(o.fileUrl(f.file_path), { signal: AbortSignal.timeout(o.timeoutMs ?? 60_000) })
     if (!r.ok) { try { await r.body?.cancel() } catch {} return { why: `Telegram answered HTTP ${r.status}` } }
     const len = Number(r.headers.get('content-length') ?? NaN)
     if (Number.isFinite(len) && len > ONSEN_FILE_MAX) { try { await r.body?.cancel() } catch {} return { why: `over Onsen's 25 MB (${len} bytes)` } }

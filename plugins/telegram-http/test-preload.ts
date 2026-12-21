@@ -5,6 +5,7 @@
 // - The key file is not read unless the test names its own key. All files run in one process and some delete TYPESAFE_KEY_FILE when they end, so it is set
 //   again before every test (hook children inherit it too).
 // - A fetch to the real TypeSafe host fails at once, whatever the env says (the code treats it as a failed call: the action goes through).
+import { apiHttp } from './api-http.ts'
 import { afterAll, beforeEach } from 'bun:test'
 import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -29,12 +30,13 @@ process.on('exit', dropRunTmp)
 const guardKey = (): void => { if (!process.env.TYPESAFE_API_KEY && !process.env.TYPESAFE_KEY_FILE) process.env.TYPESAFE_KEY_FILE = '/nonexistent/typesafe.env' }
 guardKey()
 beforeEach(guardKey)
-const realFetch = globalThis.fetch
-globalThis.fetch = Object.assign((input: any, init?: any) => {
+const guardTypeSafe = <T extends typeof apiHttp.fetch>(send: T): T => Object.assign((input: any, init?: any) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : String(input?.url ?? '')
   if (/^https?:\/\/([^/]*\.)?typesafe\.ai(\/|:|$)/i.test(url)) return Promise.reject(new Error('test: the real TypeSafe API is not called from tests'))
-  return realFetch(input, init)
-}, realFetch) as typeof fetch
+  return send(input, init)
+}, send)
+globalThis.fetch = guardTypeSafe(globalThis.fetch)
+apiHttp.fetch = guardTypeSafe(apiHttp.fetch)
 // - No test starts the real claude. A lane run that a test did not give its own fake binary (__setClaudeBin) to, or one that starts after the file put the
 //   real one back in its afterAll, runs test-fixtures/no-claude.sh instead: a failed run at once, no model call, no process left behind.
 process.env.LANES_CLAUDE_BIN ??= `${import.meta.dir}/test-fixtures/no-claude.sh`

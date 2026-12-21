@@ -279,5 +279,7 @@ test('K2: checkPeerSend does not ask the tg daemon when LANES_PEER_DISCLOSURE_CH
 })
 
 test('K2 (test preload): the suite cannot reach the real TypeSafe API, whatever the env says', async () => {
-  await expect(fetch('https://api.typesafe.ai/v1/systemone', { method: 'POST' })).rejects.toThrow(/not called from tests/)
+  const { apiHttp } = await import('./api-http.ts')
+  for (const send of [fetch, apiHttp.fetch])
+    await expect(send('https://api.typesafe.ai/v1/systemone', { method: 'POST' })).rejects.toThrow(/not called from tests/)
 })
