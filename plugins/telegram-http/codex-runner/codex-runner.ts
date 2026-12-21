@@ -139,6 +139,8 @@ export type Cfg = {
    *  TG nestor:13375 「收他的回報」: Joey saw none of KOT Astra's 30-minute runs and took it for 5 hours idle): the answer of a Call from the
    *  scheduler is also written into it (his phone rings). A peer's Call is answered to the peer only. null: none */
   reportConversation?: string | null
+  /** ONSEN_OWNER, as for the Telegram connector's system alerts. */
+  owner?: string | null
   /** ONSEN_TAKE=<member>|* (WO-212, the daemons' switch): this member may be on take. Onsen says which (TakeMode's probe, the daemons'
    *  code): take → Items taken and reported; pull (409 not_take_member) → the pull and the forms inbox exactly as before. Unset: pull only,
    *  no probe (as before this switch existed) */
@@ -238,6 +240,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     alertTo: MEMBER_NAME_RE.test((env.CODEX_RUNNER_ALERT_TO ?? '').trim()) ? env.CODEX_RUNNER_ALERT_TO!.trim() : null,
     homeThreadBad: (env.CODEX_RUNNER_HOME_THREAD ?? '').trim() && !THREAD_RE.test(env.CODEX_RUNNER_HOME_THREAD!.trim()) ? env.CODEX_RUNNER_HOME_THREAD!.trim().slice(0, 60) : null,
     reportConversation: /^[A-Za-z0-9_-]{1,64}$/.test((env.CODEX_RUNNER_REPORT_CONVERSATION ?? '').trim()) ? env.CODEX_RUNNER_REPORT_CONVERSATION!.trim() : null,
+    owner: MEMBER_NAME_RE.test((env.ONSEN_OWNER ?? '').trim()) ? env.ONSEN_OWNER!.trim() : null,
     take: switchOn(env.ONSEN_TAKE, agent),
     mail: (env.CODEX_RUNNER_MAIL ?? '').trim() === '1',
     mailBad: /^(0|1)?$/.test((env.CODEX_RUNNER_MAIL ?? '').trim()) ? null : env.CODEX_RUNNER_MAIL!.trim().slice(0, 60),
@@ -529,6 +532,8 @@ export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, S
   /** The reset time is a probe deadline. Keep the episode (and the bridge's blocker) until a probe gets through. */
   walled_until?: string | null; walled_since?: string | null; walled_note?: string | null
   wall_last_at?: string | null; wall_auth?: string | null
+  /** Saved with the transition. A lost acknowledgement replays the exact same Onsen write. */
+  wall_notices?: Array<{ to?: string; conversation_id?: string; sender: 'system:alert'; body: string; idem_key: string; sent_at: string }>
   /** CODEX_RUNNER_WALL_FORWARD: what was forwarded while walled (listed at the start of the first run after) */
   wall_forwarded?: Array<{ at: string; from: string; kind: string; call_id: string | null; line: string; to: string; until: string }> } & ItemsState
 const BUSY: ReadonlySet<JobState> = new Set(['starting', 'running', 'finishing'])
@@ -917,6 +922,7 @@ export class CodexRunner {
   private sweeping = false
   private timers = new Set<ReturnType<typeof setTimeout>>()
   private wallTimer?: ReturnType<typeof setTimeout>
+  private sendingWallNotices = false
   private forwarding = new Set<string>()
   private reporting = new Set<string>()
   private stopped = false
@@ -1034,6 +1040,7 @@ export class CodexRunner {
     this.installTmuxShim()
     if (this.cfg.wake) this.installWake()
     this.recover()
+    void this.flushWallNotices()
     if (this.take) {
       // WO-212: Onsen says which path this member is on (the daemons' probe); the pull starts only on its explicit pull answer
       this.log('info', `ONSEN_TAKE: ${this.cfg.agent} may be on take (connector ${this.take.connector}); asking Onsen which path it is on`)
@@ -1850,6 +1857,7 @@ export class CodexRunner {
   }
   /** The refused jobs keep their claims. Restore each part of a merged run before saving the episode. */
   private hitWall(j: Job, until: number, error: string): void {
+    const first = !this.walled()
     const iso = new Date(until).toISOString()
     const back = [j, ...(j.merged ?? []).map(id => this.state.jobs.find(y => y.id === id)).filter((x): x is Job => !!x)]
     for (const x of back) {
@@ -1863,6 +1871,7 @@ export class CodexRunner {
     this.state.walled_note = cut(error, 300)
     this.state.wall_last_at = this.iso()
     this.state.wall_auth = this.loginIdentity()
+    if (first) this.wallNotice('enter', `⚠️ ${this.cfg.agent} 的 Codex 用量到上限了，預計台北時間 ${taipei(iso)} 重置。新訊息、Call 和登入變更都會觸發重試。`)
     this.closeSpanIfIdle('interrupted')
     this.log('warn', `${j.id}: usage limit: ${back.length} job(s) wait, reset ${iso}, next timed probe ${this.iso(this.nextWallProbe())}`)
     this.changed()
@@ -1874,11 +1883,44 @@ export class CodexRunner {
   }
   private clearWall(j: Job): void {
     this.log('info', `${j.id}: the usage limit has lifted (${j.wall_probe})`)
+    this.wallNotice('clear', `✅ ${this.cfg.agent} 的 Codex 用量上限解除，已恢復處理排隊的工作。`)
     clearTimeout(this.wallTimer)
     const s = this.state
     s.walled_until = s.walled_since = s.walled_note = s.wall_last_at = s.wall_auth = null
     for (const x of s.jobs) x.wall_probe = undefined
     if (this.take?.canReceive) this.peek!.reset()
+  }
+  /** The bridge updates its existing status pin from observation(). Only the two transitions need messages. */
+  private wallNotice(event: 'enter' | 'clear', body: string): void {
+    const { agent, owner, reportConversation } = this.cfg
+    if (!owner && !reportConversation) {
+      this.log('warn', `usage limit ${event}: no ONSEN_OWNER or CODEX_RUNNER_REPORT_CONVERSATION for the notice`)
+      return
+    }
+    const episode = this.state.walled_since ?? this.state.walled_until
+    ;(this.state.wall_notices ??= []).push({ ...(owner ? { to: owner } : { conversation_id: reportConversation! }),
+      sender: 'system:alert', body, idem_key: `codex:wall:${agent}:${episode}:${event}`, sent_at: this.iso() })
+    queueMicrotask(() => void this.flushWallNotices()) // changed() saves the transition before the first send
+  }
+  private async flushWallNotices(): Promise<void> {
+    const pending = this.state.wall_notices
+    if (!pending?.length || this.sendingWallNotices) return
+    this.sendingWallNotices = true
+    try {
+      while (pending.length && !this.stopped) {
+        const notice = pending[0]!
+        let r: Answer = null
+        try { r = await this.onsen.req('POST', '/messages', notice) } catch {}
+        if (!r || r.status >= 500 || [401, 408, 425, 429].includes(r.status)) {
+          this.log('warn', `usage limit notice ${notice.idem_key}: ${r ? 'HTTP ' + r.status : 'no answer'}, will retry`)
+          this.later(this.cfg.retryMs, () => void this.flushWallNotices())
+          return
+        }
+        if (r.status >= 400) this.log('error', `usage limit notice ${notice.idem_key} refused: HTTP ${r.status}`)
+        pending.shift()
+        this.save()
+      }
+    } finally { this.sendingWallNotices = false }
   }
   /** CODEX_RUNNER_WALL_FORWARD: a critical alert sent while walled goes directly to the forward member as a Call; the original's
    *  result says so and its Item is completed. Not sent (no answer, a refusal): the row goes back to waiting */

@@ -41,6 +41,8 @@ class FakeOnsen {
   sends: any[] = []
   bodyMax = 4000                      // Onsen's result.body.text limit (onsen_calls.py RESULT_MAX)
   records: any[] = []
+  noticeAttempts: any[] = []
+  loseRecoveryAck = false
   facts: any[] = []
   observations: any[] = []
   observationAccepts: (string[] | undefined)[] = []
@@ -328,6 +330,10 @@ class FakeOnsen {
       }
       const dup = this.records.some(r => r.idem_key === b.idem_key)
       if (!dup) this.records.push(b)
+      if (b.sender === 'system:alert') {
+        this.noticeAttempts.push(b)
+        if (this.loseRecoveryAck && b.body.includes('恢復')) return this.j(503, {})
+      }
       return this.j(200, { id: 5000 + this.records.length, duplicate: dup, ...(isNew && !dup ? { conversation_id: Number(b.conversation_id), delivery: 'pending' } : {}),
         ...(b.attachment_file_ids?.length && this.messagesKnowAttachments && !dup ? { attachments: b.attachment_file_ids.length } : {}) })
     }
@@ -2535,6 +2541,25 @@ describe('usage limit probes', () => {
     expect(runs(codexLog)).toHaveLength(2)
     expect(r.state.jobs[0].state).toBe('done')
   }, 10_000)
+
+  test('owner gets one recovery even when the acknowledgement is lost and the runner restarts. The queue does not wait for it', async () => {
+    const owner = configFromEnv({ HOME: '/x', ONSEN_OWNER: 'ops' }).owner
+    const { cfg, onsen } = setup({ owner, retryMs: 60_000, wallProbeMs: 250 })
+    onsen.loseRecoveryAck = true
+    onsen.pushPerson(pm(9108, { text: 'LIMIT_ONCE' }))
+    const r = await boot(cfg)
+    await refused(r)
+    await again(r)
+    await until(() => onsen.noticeAttempts.length === 2, 2000, 'lost ack')
+    expect(r.state.jobs[0].state).toBe('done')
+    await r.stop({ offline: false })
+    onsen.loseRecoveryAck = false
+    await boot(cfg)
+    await until(() => onsen.noticeAttempts.length === 3, 2000, 'retry after restart')
+    expect(onsen.noticeAttempts[2]).toEqual(onsen.noticeAttempts[1])
+    expect(notices(onsen)).toHaveLength(2)
+    expect(notices(onsen)[1]).toMatchObject({ to: 'ops', body: expect.stringContaining('恢復') })
+  }, 12_000)
 
   test('the Codex reset itself triggers one probe earlier than the interval, including work waiting only in Onsen', async () => {
     const { cfg, onsen, codexLog } = setup({ take: true, wallForward: 'nestor', priority: true })
