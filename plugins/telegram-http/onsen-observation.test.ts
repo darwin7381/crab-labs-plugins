@@ -72,20 +72,21 @@ describe('WO-180 the observation sender', () => {
   test('unchanged: one every heartbeat, the record computed again for it (refresh), its reported_at new; a change resets the beat', async () => {
     const at: number[] = []
     let n = 0
-    const r = rig({ auto: OK, heartbeatMs: 120, refresh: s => s.update(obs(T0 + 1000 * ++n)) })
-    const t0 = Date.now()
-    r.s.update(obs(T0)); at.push(Date.now() - t0)
-    while (r.calls.length < 4) { await sleep(5); if (r.calls.length > at.length) at.push(Date.now() - t0) }
+    // Take the timestamp in the fake PUT. A late polling tick can otherwise
+    // make two correctly spaced heartbeats appear closer together.
+    const r = rig({ auto: () => { at.push(Date.now()); return OK }, heartbeatMs: 120, refresh: s => s.update(obs(T0 + 1000 * ++n)) })
+    r.s.update(obs(T0))
+    while (r.calls.length < 4) await sleep(5)
     const gaps = at.slice(1).map((t, i) => t - at[i]!)
     for (const g of gaps) { expect(g).toBeGreaterThanOrEqual(115); expect(g).toBeLessThan(200) }
     expect(r.calls.map(c => c.body.reported_at)).toEqual([0, 1, 2, 3].map(k => new Date(T0 + 1000 * k).toISOString()))   // each one new
     // a change at 60 ms after a beat: it goes, and the next beat is 120 ms after it
     await sleep(60)
-    const before = r.calls.length, tc = Date.now()
+    const before = r.calls.length
     r.s.update(obs(T0 + 50_000, 'Read'))
     expect(r.calls.length).toBe(before + 1)
     while (r.calls.length < before + 2) await sleep(3)
-    expect(Date.now() - tc).toBeGreaterThanOrEqual(115)
+    expect(at[before + 1]! - at[before]!).toBeGreaterThanOrEqual(115)
     r.s.stop()
   })
 
