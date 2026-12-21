@@ -2096,6 +2096,8 @@ describe('WO-212: take (Items)', () => {
     expect(onsen.reportsOf(id)).toEqual(['in_session', 'completed'])
     expect(onsen.reportsOf(id2)).toEqual(['in_session', 'completed'])
     expect(takesWhileBlocked).toBe(1)
+    // The fake has committed the second report before its HTTP 200 reaches the runner.
+    await until(() => r.items.health().outbox === 0, 2000, 'last report acknowledged')
     expect(r.items.health()).toMatchObject({ outbox: 0, report_retries: 3, reported: 4 })
   }, 30_000)
 
