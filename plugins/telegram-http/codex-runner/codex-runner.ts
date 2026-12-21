@@ -545,6 +545,7 @@ export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, S
   published_episode?: string
   episode?: Episode
   /** Saved with the transition. A lost acknowledgement replays the exact same Onsen write. */
+  notice_failure?: {key:string; status:number; at:string}
   wall_notices?: Array<{ to?: string; conversation_id?: string; sender: 'system:alert'; body: string; idem_key: string; sent_at: string }>
   /** CODEX_RUNNER_WALL_FORWARD: what was forwarded while walled (listed at the start of the first run after) */
   forwards?: Record<string, Forward>
@@ -976,6 +977,9 @@ export class CodexRunner {
     mkdirSync(cfg.stateDir, { recursive: true, mode: 0o700 })
     this.state = this.load()
     this.state.observed_login ??= loginIdentity(cfg)
+    // A pre-publication-ledger journal is still evidence of its own episode.
+    // publishWall verifies the writer tuple and never trusts a disk-only id.
+    this.state.published_episode ??= this.state.episode?.id
     this.restoreEpisode()
     this.inbox = new OnsenInbox({ file: join(cfg.stateDir, 'onsen-inbox.json'), log: (l, m) => this.log(l, m) })
     this.puller = new OnsenPuller({ req: (m, p, b, t) => this.onsen.req(m, p, b, t), base: cfg.base, inbox: this.inbox, host: cfg.host,
@@ -1114,12 +1118,21 @@ export class CodexRunner {
   controlTick(): void {
     const dir = join(this.cfg.stateDir, 'control')
     let names: string[] = []
-    try { names = readdirSync(dir).filter(n => /^cancel-.*\.json$/.test(n)).sort() } catch { return }
+    try { names = readdirSync(dir).filter(n => /^(cancel-|ack-held-).*\.json$/.test(n)).sort() } catch { return }
     for (const n of names) {
       let req: { from?: string; note?: string; at?: string } = {}
       try { req = JSON.parse(readFileSync(join(dir, n), 'utf8')) } catch {}
       const from = String(req.from ?? '').trim()
-      const hit = from ? this.state.jobs.filter(j => (j.state === 'queued' || j.state === 'lookup') && j.source === 'call' && !j.wake && j.caller === from) : []
+      const ack = /^ack-held-(j[0-9]+)-/.exec(n)
+      if (ack) {
+        const job = this.state.jobs.find(j => j.id === ack[1] && j.state === 'held')
+        if (job?.review && !job.review.acknowledged) {
+          job.review.acknowledged = this.iso()
+          this.log('info', job.id + ' reviewed locally, no automatic submission')
+          if (!this.save()) return
+        }
+      }
+      const hit = !ack && from ? this.state.jobs.filter(j => (j.state === 'queued' || j.state === 'lookup') && j.source === 'call' && !j.wake && j.caller === from) : []
       const text = `（codex-runner）這一件沒有跑：${from} 在 ${req.at ?? this.iso()} 要求作廢還沒開始的呼叫${req.note ? `（${String(req.note).slice(0, 300)}）` : ''}。`
       for (const j of hit) {
         if (j.attempt || j.started_at || j.n || j.merged?.length) {
@@ -1135,7 +1148,7 @@ export class CodexRunner {
           this.changed(j)
         })()
       }
-      this.log('info', `control ${n}: ${hit.length} queued job(s) of ${from || '?'} cancelled: ${hit.map(j => j.id).join(', ') || 'none'}`)
+      if (!ack) this.log('info', `control ${n}: ${hit.length} queued job(s) of ${from || '?'} cancelled: ${hit.map(j => j.id).join(', ') || 'none'}`)
       try { mkdirSync(join(dir, 'done'), { recursive: true, mode: 0o700 }); renameSync(join(dir, n), join(dir, 'done', n)) } catch {}
     }
     if (names.length) this.pump()
@@ -1887,21 +1900,24 @@ export class CodexRunner {
   private restoreEpisode(): void {
     const s = this.state
     const ep = s.episode
-    if (ep && ep.notified_clear === undefined) {
-      // The previous release sent even provisional clears. Reuse any
-      // unacknowledged key at confirmation, otherwise respect delivery.
-      const prefix = `codex:wall:${this.cfg.agent}:${ep.id}:`
-      const isClear = (n: { idem_key: string }) => n.idem_key.startsWith(prefix) && n.idem_key.endsWith(':clear')
-      const pending = s.wall_notices?.filter(isClear) ?? []
-      if (pending.length) {
-        // Keep the original recipient and the oldest, possibly accepted key.
-        s.wall_notices = s.wall_notices!.filter(n => !isClear(n))
-        if (ep.confirmed_at) s.wall_notices.push(pending[0]!)
-        else ep.deferred_clear = pending[0]
-      }
-      ep.notified_clear = !ep.deferred_clear && (!!ep.cleared_at || !!pending.length ||
-        !!ep.events?.some(e => e.episode === ep.id && !!e.cleared_at))
+    if (s.wall_notices?.length && !this.sendingWallNotices) {
+      const seen = new Set<string>()
+      const unique = s.wall_notices.filter(n => {
+        const m = /^codex:wall:([^:]+):([^:]+):(?:.+:)?(enter|clear)$/.exec(n.idem_key)
+        if (!m) return true
+        const key = JSON.stringify([m[1],m[2],m[3],n.to,n.conversation_id])
+        if (seen.has(key)) return false
+        seen.add(key)
+        if (m[2] === ep?.id && m[3] === 'clear') {
+          if (s.walled_until) { ep.deferred_clear ??= n; return false }
+          ep.notified_clear = true
+        }
+        return true
+      })
+      s.wall_notices.splice(0,s.wall_notices.length,...unique)
     }
+    if (ep && ep.notified_clear === undefined) ep.notified_clear = !!ep.cleared_at && !ep.deferred_clear
+    if (ep?.cleared_at && !s.walled_until && !ep.confirmed_at) ep.confirmed_at = ep.cleared_at
     if (s.walled_until && !s.episode) {
       s.walled_since ??= s.wall_last_at ?? this.iso()
       const sent = s.wall_notices?.find(n => n.idem_key.endsWith(':enter'))
@@ -2186,12 +2202,14 @@ export class CodexRunner {
         const notice = pending[0]!
         let r: Answer = null
         try { r = await this.onsen.req('POST', '/messages', notice) } catch {}
-        if (!r || r.status >= 500 || [401, 408, 425, 429].includes(r.status)) {
+        if (!r || r.status < 200 || r.status >= 300) {
+          this.state.notice_failure = {key:notice.idem_key, status:r?.status ?? 0, at:this.iso()}
+          this.save()
           this.log('warn', `usage limit notice ${notice.idem_key}: ${r ? 'HTTP ' + r.status : 'no answer'}, will retry`)
           this.later(this.cfg.retryMs, () => void this.flushWallNotices())
           return
         }
-        if (r.status >= 400) this.log('error', `usage limit notice ${notice.idem_key} refused: HTTP ${r.status}`)
+        delete this.state.notice_failure
         pending.shift()
         this.save()
       }
@@ -3919,6 +3937,8 @@ export class CodexRunner {
         // Keep review jobs in the pending count while another CLI runs.
         blockers: run ? [] : [...held.map(j => ({ id:'review-' + j.id, reason:'input_required', since:j.updated_at ?? j.received_at,
           until:null,menu_kind:null,assignee:this.cfg.owner ?? null,action_id:null,summary:j.id + ' ' + (j.why ?? '等待主人核對') })),
+          ...(s.notice_failure ? [{id:'notice',reason:'input_required',since:s.notice_failure.at,until:null,menu_kind:null,
+            assignee:this.cfg.owner ?? null,action_id:null,summary:'通知未送達，將重試，請檢查收件設定（HTTP ' + s.notice_failure.status + '）'}] : []),
           ...(s.login_check ? [{ id:'login', reason:s.login_check.failed ? 'input_required' : 'dependency', since:s.login_check.since, until:null,menu_kind:null,assignee:null,
             action_id:null,summary:s.login_check.failed ? '登入失效，等待核對' : '等待新登入試探' }] : []),
           ...(this.walled() ? [{ id: 'usage_limit', reason: 'usage_limit', since: s.walled_since ?? reported, until: s.walled_until!, menu_kind: null, assignee: null, action_id: null,
@@ -3975,6 +3995,17 @@ async function main(): Promise<void> {
     } catch { issues.add('cannot verify journal, locks or BTCC release') }
     if (issues.size) { console.error([...issues].join(', ')); process.exit(2) }
     console.log('local downgrade checks passed')
+    return
+  }
+  if (args[0] === '--ack-held') {
+    const id = args[1] ?? ''
+    if (!/^j[0-9]+$/.test(id)) { console.error('usage: --ack-held j<number>'); process.exit(2) }
+    const dir = join(cfg.stateDir,'control')
+    mkdirSync(dir,{recursive:true,mode:0o700})
+    const path = join(dir,'ack-held-' + id + '-' + crypto.randomUUID() + '.json')
+    writeFileSync(path+'.tmp',JSON.stringify({at:new Date().toISOString()}),{mode:0o600,flag:'wx'})
+    renameSync(path+'.tmp',path)
+    console.log('Review acknowledgement queued for ' + id)
     return
   }
   if (args[0] === '--cancel-queued') {                              // the running runner cancels that sender's jobs not started yet (controlTick)

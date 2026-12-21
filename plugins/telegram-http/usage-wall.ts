@@ -106,13 +106,15 @@ export function readWallState(id: WallIdentity, opts: { dir?: string; now?: numb
     const own = parse(join('runners', key + '.json'))
     if (own?.writer === 'codex-runner' && own.agent === id.agent && own.tmux === key && ['codex','agy'].includes(own.engine) && fresh(own))
       runner = toState(own, key)
-    if (id.writer === 'codex-runner' || (runner && !tdirs.length)) return runner
+    if (id.writer === 'codex-runner') return runner
   }
   let best: { rank: number; upd: number; st: any; key: string } | null = null
   for (const n of names) {
     if (!n.endsWith('.json') || n.startsWith('.') || n.includes('.held-')) continue
     const st = parse(n)
-    if (!st || st.writer === 'codex-runner' || !fresh(st)) continue
+    if (!st || st.writer === 'codex-runner') continue
+    if (id.agent && st.agent === id.agent) runner = null
+    if (!fresh(st)) continue
     const rank = id.tmux && st.tmux === id.tmux ? 3
       : id.agent && st.agent === id.agent ? 2
       : tdirs.length && typeof st.transcript === 'string' && st.transcript && tdirs.includes(resolve(dirname(st.transcript))) ? 1

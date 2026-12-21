@@ -73,3 +73,68 @@ for (const engine of ['codex','agy']) test('X02 '+engine+' lease loss and takeov
   expect(g.runs()).toHaveLength(0)
   expect(f.effects()).toHaveLength(1)
 })
+test('X15 daemon without tmux can consume same-name runner during Claude staleness',()=>{
+  const f=fixture(),r=f.open(),now=Date.now()
+  f.wall(r);publishWall(f.cfg,r.state,now)
+  const id={agent:f.cfg.agent,transcriptDirs:[join(f.home,'claude-projects')]}
+  const read=(extra:any)=>readWallState({...id,...extra},{dir:f.cfg.wallDir,now,env:{}})
+  writeFileSync(join(f.cfg.wallDir,'claude.json'),str({agent:f.cfg.agent,tmux:'claude',episode:'c1',in_wall:false,updated_at:iso(now-181000)}))
+  expect(read({})).toBeNull()
+  expect(read({writer:'claude'})).toBeNull()
+  expect(read({tmux:'claude'})).toBeNull()
+})
+
+test('X20 first publication after upgrade missed, no last published ID in old journal',async()=>{
+  const f=fixture(),r=f.open(),t=Date.now()
+  f.wall(r);r.publishWall()
+  const path=join(f.cfg.wallDir,'runners','runner-review.json'),e1=r.state.episode.id
+  delete r.state.published_episode
+  r.save()
+  await r.stop({offline:false})
+  const s=f.open()
+  const fd=exclusive(path+'.lock')!
+  try{
+    for(const id of ['e2','e3']){
+      s.state.episode={...s.state.episode,previous:s.state.episode.id,id}
+      s.transition()
+    }
+  }finally{closeSync(fd)}
+  for(const dt of [2000,61000,121000,181000,241000]){
+    f.cfg.now=()=>t+dt;s.publishWall()
+  }
+  expect(JSON.parse(readFileSync(path,'utf8')).episode).toBe('e3')
+  expect(readWallState({agent:'review'},{dir:f.cfg.wallDir,now:t+241000})?.runner).toBe(true)
+})
+
+test('X21 two old clears for a retired episode use the first key',async()=>{
+  const f=fixture(),r=f.open()
+  f.wall(r)
+  delete r.state.episode.notified_clear
+  r.state.wall_notices=[-2000,-1000].map(dt=>({to:'owner',body:'clear',sender:'system:alert',sent_at:iso(),
+    idem_key:'codex:wall:review:previous:'+iso(Date.now()+dt)+':clear'}))
+  writeFileSync(f.journal,str(r.state))
+  const s=f.open()
+  await s.flushWallNotices()
+  expect(new Set(f.notice.map(n=>n.idem_key)).size).toBe(1)
+})
+
+
+test('X16 refused owner notice survives restart and review is auditable',async()=>{
+  const f=fixture(),r=f.open(),req=r.onsen.req
+  r.onsen.req=async(m:string,p:string,b:any)=>p==='/messages'?{status:403}:req(m,p,b)
+  const j=f.queue(r,'truncate')
+  r.pump();await until(()=>j.state==='held' && r.state.notice_failure)
+  const key=r.state.wall_notices[0].idem_key
+  await r.stop({offline:false})
+  const s=f.open();s.recover()
+  await s.flushWallNotices()
+  expect(f.notice.map(n=>n.idem_key)).toEqual([key])
+  const next=f.queue(s,'second')
+  s.pump();await until(()=>next.state==='done')
+  const dir=join(f.cfg.stateDir,'control')
+  mkdirSync(dir,{recursive:true});writeFileSync(join(dir,'ack-held-j1-test.json'),'{}')
+  s.controlTick()
+  expect(s.state.jobs[0].review.acknowledged).toBeTruthy()
+  expect(s.observation().queue.pending).toBe(0)
+  expect(f.runs().length).toBe(2)
+})
