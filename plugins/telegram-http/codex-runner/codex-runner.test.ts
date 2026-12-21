@@ -1481,7 +1481,8 @@ describe('restart', () => {
     await until(() => done(onsen, '401')() && r.state.jobs[1]?.state === 'held', 10_000, 'both settled')
     expect(onsen.statesOf('401')).toEqual(['completed'])
     expect(onsen.puts.find(p => p.call === '401')!.result.body.text).toBe('finished while the runner was down\n\n（Codex 對話串 codex#t-000000000001：要它在同一段接著做，reply_to 這一則，或送的時候帶 thread=codex#t-000000000001；不帶的是新的一段）')
-    expect(onsen.statesOf('402')).toEqual([])
+    await until(()=>done(onsen,'402')())
+    expect(onsen.puts.find(p=>p.call==='402')!.result.outcome).toBe('input_required')
     expect(r.state.jobs[1]?.why).toContain('核對')
     expect(r.state.sessions['t:codex#t-000000000001']!.session_id).toBe('s-1')
     await until(() => onsen.observations.at(-1)?.sessions[0].activity === 'idle', 3_000, 'idle')
@@ -2190,7 +2191,7 @@ describe('WO-212: take (Items)', () => {
     await until(() => r.state.jobs[0]?.state === 'running', 8_000, 'm1 running')
     const m2 = onsen.addItem('message', pm(8402, { text: 'SLEEP:2 二' }), { from: 'joey' })
     const m3 = onsen.addItem('message', pm(8403, { text: '三' }), { from: 'joey' })
-    await until(() => r.state.jobs.find(j => j.message_id === '8403')?.merged_into !== undefined && onsen.reportsOf(m3).includes('in_session'), 10_000, 'm3 merged into m2\'s run')
+    await until(() => r.state.jobs.find(j => j.message_id === '8403')?.merged_into !== undefined && onsen.reportsOf(m3).includes('in_session') && starts(codexLog).length===2, 10_000, 'm3 merged into m2\'s run')
     onsen.lapse(m3)                                                           // its claim ran out while m2's run goes on
     await until(() => [m1, m2, m3].every(id => settled(onsen, id)()), 15_000, 'all settled')
     await Bun.sleep(300)
@@ -2365,12 +2366,12 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     for (const c of ['844', '845', '846']) expect(onsen.resultPuts.find(p => p.call === c)).toBeTruthy()
   }, 40_000)
 
-  test('usage limit: a new Call requests only a scratch probe even in the same session with MERGE_CALLS and no open slots. Both Calls wait, neither fails or loops', async () => {
+  test('usage limit: a held Call leaves room for new work in the same session, only the timer probes', async () => {
     expect(usageWall("You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 27th, 2099 8:41 AM.", Date.now()))
       .toBe(Date.parse('Dec 27, 2099 8:41 AM'))
     expect(usageWall('the model said no', Date.now())).toBeNull()
     const H = 'codex#t-0a0b0c0d'
-    const { onsen, cfg, codexLog } = take({ max: 1, model:'fake-walled', homeThread: H, priority:true, mergeCalls:true })
+    const { onsen, cfg, codexLog } = take({ max: 1, model:'fake-walled', wallProbeMs:900, homeThread: H, priority:true, mergeCalls:true })
     onsen.mode = 'take'
     onsen.call('851', 'nestor', 8510); onsen.call('852', 'nestor', 8520)
     const c1 = onsen.addItem('call', { text: 'LIMIT 撞額度', msg_id: 8510 }, { from: 'nestor', call_id: '851' })
@@ -2378,31 +2379,31 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     await r.start()
     await until(() => !!r.state.walled_until, 10_000, 'the wall')
     expect(r.state.walled_until).toBe(new Date(Date.parse('Dec 27, 2099 8:41 AM')).toISOString())
-    expect(r.state.jobs[0]).toMatchObject({ state: 'queued' })                 // waits, not failed
+    expect(r.state.jobs[0]).toMatchObject({ state: 'held' })                 // waits, not failed
     expect(onsen.items.get(c1)?.state).toBe('claimed')                          // still held, not completed
     expect(onsen.sends).toHaveLength(0)                                         // no failure told to the caller
-    expect(onsen.resultPuts).toHaveLength(0)
+    expect(onsen.resultPuts.every(p=>p.body.result.outcome==='input_required')).toBe(true)
     const since = r.state.walled_since
     const c2 = onsen.addItem('call', { text: '新的呼叫 LIMIT', msg_id: 8520 }, { from: 'nestor', call_id: '852' })
-    await until(() => codexLog().some(x=>x.ev==='probe'), 3000, 'the new Call requested a probe')
+    await until(() => codexLog().some(x=>x.ev==='probe'), 3000, 'scheduled probe')
     for (let i = 0; i < 5; i++) r.pump()
     await Bun.sleep(350)
     expect(starts(codexLog)).toHaveLength(1)
     expect(starts(codexLog)[0].text).toContain('撞額度')
     expect(codexLog().filter(x=>x.ev==='probe')).toHaveLength(1)
     expect(r.state.walled_since).toBe(since)
-    expect(r.state.jobs.map(j => j.state)).toEqual(['queued', 'queued'])
+    expect(r.state.jobs.map(j => j.state)).toEqual(['held', 'queued'])
     expect(r.stats.failed).toBe(0)
-    expect(onsen.resultPuts).toHaveLength(0)
+    expect(onsen.resultPuts.every(p=>p.body.result.outcome==='input_required')).toBe(true)
     for (const id of [c1, c2]) expect(onsen.items.get(id)).toMatchObject({ state: 'claimed', failures: 0 })
     const ob = onsen.observations.at(-1)
-    expect(ob.sessions[0].blockers[0]).toMatchObject({ reason: 'usage_limit', until: r.state.walled_until })
+    expect(ob.sessions[0].blockers.find((x:any)=>x.reason==='usage_limit')).toMatchObject({ reason: 'usage_limit', until: r.state.walled_until })
     expect(checkObservation(Object.fromEntries(Object.entries(ob).filter(([k]) => k !== 'connector' && k !== 'held_item_ids')) as any)).toEqual([])
   }, 30_000)
 
-  test('CODEX_RUNNER_WALL_FORWARD: a Call requests a scratch probe before forwarding, a critical alert goes directly, a warning waits. The successful probe reads the list', async () => {
+  test('CODEX_RUNNER_WALL_FORWARD: only new Calls can be forwarded, a critical alert goes directly, a warning waits. The successful probe reads the list', async () => {
     const H = 'codex#t-0a0b0c0d'
-    const { onsen, cfg, codexLog } = take({ max: 2, model:'fake-walled', homeThread: H, priority: true, mergeCalls: true, wallForward: 'nestor' })
+    const { onsen, cfg, codexLog } = take({ max: 2, model:'fake-walled', wallProbeMs:1200, homeThread: H, priority: true, mergeCalls: true, wallForward: 'nestor' })
     expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_WALL_FORWARD: 'nestor' }).wallForward).toBe('nestor')
     onsen.mode = 'take'
     onsen.call('861', 'nestor', 8610); onsen.call('862', 'sandwich-duke', 8620); onsen.call('863', 'alert-dispatcher', null); onsen.call('865', 'alert-dispatcher', null)
@@ -2420,27 +2421,27 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     expect(r.stats.failed).toBe(0)
     expect(onsen.items.get(a1)?.state).toBe('waiting')                          // a warning is not forwarded (Nestor #216700: his own copy exists); it waits
     const fw = onsen.sends.filter(x => x.to === 'nestor')
-    expect(fw).toHaveLength(3)                                                  // the Call, the critical alert, and the held Call
+    expect(fw).toHaveLength(2)                                                  // the Call, the critical alert, and the held Call
     expect(onsen.mailSends).toHaveLength(0)
     expect(fw.map(x => String(x.payload.text)).join('\n')).toContain('alert 602')
     const t = fw.map(x => String(x.payload.text)).join('\n----\n')
     expect(t).toContain('原收件人 codex'); expect(t).toContain('原寄件人 sandwich-duke（呼叫 Call 862'); expect(t).toContain('公爵的急事')
-    expect(t).toContain('原寄件人 nestor（呼叫 Call 861')
+    expect(t).not.toContain('原寄件人 nestor（呼叫 Call 861')
     expect(onsen.resultPuts.find(p => p.call === '862')!.body.result.body.text).toContain('轉給 nestor')
-    expect(settled(onsen, c1)()).toBe(true)
-    expect(r.state.wall_forwarded).toHaveLength(3)
+    expect(onsen.reportsOf(c1)).toEqual(['in_session','stuck'])
+    expect(r.state.wall_forwarded).toHaveLength(2)
     // the limit lifts: the next Call runs, starting with the list; the list is cleared after it completes
     cfg.model='available'
     onsen.call('864', 'nestor', 8640)
     const c3 = onsen.addItem('call', { text: '額度回來了', msg_id: 8640 }, { from: 'nestor', call_id: '864' })
     await until(() => settled(onsen, c3)(), 15_000, 'the next Call done')
     const last = starts(codexLog).find(x => x.text.includes('額度回來了'))
-    expect(last.text).toContain('runner 把 3 件轉給 nestor 處理')
+    expect(last.text).toContain('runner 把 2 件轉給 nestor 處理')
     expect(last.text).toContain('sandwich-duke 的呼叫 Call 862')
     expect(r.state.wall_forwarded).toEqual([])
     expect(r.state.walled_until).toBeNull()
     await until(settled(onsen, a1), 3000, 'the waiting warning released')
-    expect(onsen.sends.filter(x => x.dedupe?.startsWith('wall-forward:'))).toHaveLength(3)
+    expect(onsen.sends.filter(x => x.dedupe?.startsWith('wall-forward:'))).toHaveLength(2)
   }, 40_000)
 
   test('alerts already queued when the switch came on: one monitor\'s older ones are merged, never run; unset keeps first in, first out', async () => {
@@ -2467,23 +2468,23 @@ describe('usage limit probes', () => {
   const refused = (r: CodexRunner, n = 1) => until(() => r.stats.runs >= n && r.walled() && !r.busy().length, 3000, 'usage limit')
   const again = (r: CodexRunner) => until(() => !r.walled() && !r.busy().length, 3000, 'usage restored')
 
-  test('Replacing a private login with identical size and mtime wakes the job, updates the pin and notifies once across restart', async () => {
+  test('Replacing a private login with identical size and mtime triggers scratch, updates the pin and notifies once across restart', async () => {
     const { cfg, dir, onsen, codexLog } = setup({ reportConversation: '263' })
     const link = join(cfg.codexHome!, 'auth.json'), target = join(dir, 'target'), replacement = join(dir, 'replacement')
     for (const [f,name] of [[link,'alpha'],[replacement,'bravo']] as const) { writeFileSync(f,standIn(name+'@example.test'),{mode:0o600}); utimesSync(f,100,100) }
     onsen.pushPerson(pm(9101, { text: 'first LIMIT_ONCE' }))
     const r = await boot(cfg)
     await refused(r)
-    await until(() => onsen.observations.some(o => o.sessions[0].blockers[0]?.reason === 'usage_limit'), 3000)
+    await until(() => onsen.observations.some(o => o.sessions[0].blockers.some((x:any)=>x.reason==='usage_limit')), 3000)
     renameSync(replacement, link)
     r.pump()
     await again(r)
-    await until(() => notices(onsen).length === 2 && onsen.observations.at(-1)?.sessions[0].blockers.length === 0, 3000, 'pin and notices')
+    await until(() => notices(onsen).length === 2 && onsen.observations.at(-1)?.sessions[0].blockers.every((b:any)=>b.reason==='input_required'), 3000, 'pin and notices')
     expect(r.state.walled_until).toBeNull()
     expect(r.state.walled_since).toBeNull()
     expect(r.state.walled_note).toBeNull()
-    expect(r.state.jobs[0].state).toBe('done')
-    expect(runs(codexLog)).toHaveLength(2)
+    expect(r.state.jobs[0].state).toBe('held')
+    expect(runs(codexLog)).toHaveLength(1)
     expect(notices(onsen)[0].body).toContain('上限')
     expect(notices(onsen)[1]).toMatchObject({ conversation_id: '263', body: expect.stringContaining('恢復') })
     await r.stop({ offline: false })
@@ -2491,7 +2492,7 @@ describe('usage limit probes', () => {
     next.pump()
     await Bun.sleep(200)
     expect(notices(onsen)).toHaveLength(2)
-    expect(runs(codexLog)).toHaveLength(2)
+    expect(runs(codexLog)).toHaveLength(1)
   }, 15_000)
 
   test('mtime, size, missing file and restart cannot grant a retry on the same account', async () => {
@@ -2522,19 +2523,19 @@ describe('usage limit probes', () => {
     expect(runs(codexLog)).toHaveLength(1)
     expect(codexLog().filter(x=>x.ev==='probe')).toHaveLength(0)
     expect(notices(onsen)).toHaveLength(1)
-    expect(switched.state.jobs[0].state).toBe('queued')
+    expect(switched.state.jobs[0].state).toBe('held')
   }, 15_000)
 
-  test('take: new messages expedite scratch, wait behind the interruption and survive restart during dispatch', async () => {
-    const { cfg, onsen, codexLog } = setup({ take: true, max: 3, mergeCalls: true, reportConversation: '263' })
+  test('take: new messages wait for scheduled scratch and survive restart during dispatch', async () => {
+    const { cfg, onsen, codexLog } = setup({ take: true, max: 3, wallProbeMs:350, mergeCalls: true, reportConversation: '263' })
     onsen.mode = 'take'
     const first = onsen.addItem('message', pm(9103, { text: 'earlier LIMIT_ONCE' }))
     const r = await boot(cfg)
     await refused(r)
     const probe = onsen.addItem('message', pm(9104, { text: 'are you back SLEEP:0.8' }))
-    await until(()=>runs(codexLog).length===3,3000,'new message after recovery')
-    expect(runs(codexLog)[1]).toContain('earlier')
-    expect(runs(codexLog)[2]).toContain('are you back')
+    await until(()=>runs(codexLog).length===2,3000,'new message after recovery')
+    expect(runs(codexLog)[1]).toContain('這個對話裡有一件')
+    expect(runs(codexLog)[1]).toContain('are you back')
     expect(codexLog().filter(x=>x.ev==='probe')).toHaveLength(1)
     await r.stop({ offline: false })
     onsen.call('913', 'athena', 9130)
@@ -2545,9 +2546,10 @@ describe('usage limit probes', () => {
     await Bun.sleep(250)
     expect(runs(codexLog).filter(x=>x.includes('are you back'))).toHaveLength(1)
     expect(notices(onsen)).toHaveLength(2)
-    await until(() => [first, probe, call].every(id => onsen.items.get(id)?.state === 'completed'), 5000, 'queue drained')
-    expect(runs(codexLog)).toHaveLength(4)
-    for (const id of [first, probe, call]) expect(onsen.reportsOf(id)).toEqual(['in_session', 'completed'])
+    await until(() => [probe, call].every(id => onsen.items.get(id)?.state === 'completed'), 5000, 'queue drained')
+    expect(onsen.reportsOf(first)).toEqual(['in_session','stuck'])
+    expect(runs(codexLog)).toHaveLength(3)
+    for (const id of [probe, call]) expect(onsen.reportsOf(id)).toEqual(['in_session', 'completed'])
     expect(notices(onsen)).toHaveLength(2)
     expect(next.walled()).toBe(false)
   }, 15_000)
@@ -2556,7 +2558,7 @@ describe('usage limit probes', () => {
     const { cfg, codexLog } = setup()
     const r = runner(cfg)
     for (const name of ['first', 'second']) r.state.jobs.push({ id: 'j' + ++r.state.seq, source: 'person', key: 'conv:7001',
-      conversation_id: '7001', message_id: String(9110 + r.state.seq), text: name + ' LIMIT_ONCE', state: 'queued',
+      conversation_id: '7001', message_id: String(9110 + r.state.seq), text: name + (name==='first'?' LIMIT_ONCE':''), state: 'queued',
       attachments: [{ name, mime: null, kind: 'file', url: null }], received_at: new Date().toISOString() })
     await r.start()
     await refused(r)
@@ -2565,13 +2567,13 @@ describe('usage limit probes', () => {
     writeFileSync(join(cfg.codexHome!,'auth.json'),standIn('other@example.test'))
     r.pump()
     await again(r)
-    expect(runs(codexLog)).toHaveLength(3)
-    expect(runs(codexLog)[1]).not.toContain('second')
-    expect(runs(codexLog)[2]).not.toContain('first')
+    expect(runs(codexLog)).toHaveLength(2)
+    expect(runs(codexLog)[0]).not.toContain('second')
+    expect(runs(codexLog)[1]).not.toContain('first')
   }, 10_000)
 
   test('after scratch recovery a non-limit Codex failure only fails that job', async () => {
-    const { cfg, onsen } = setup({ max: 1 })
+    const { cfg, onsen } = setup({ max: 1, wallProbeMs:300 })
     onsen.pushPerson(pm(9113, { text: 'old LIMIT_ONCE' }))
     const r = await boot(cfg)
     await refused(r)
@@ -2579,7 +2581,7 @@ describe('usage limit probes', () => {
     await until(() => r.stats.failed === 1, 3000)
     expect(r.walled()).toBe(false)
     await again(r)
-    expect(r.state.jobs.map(j => j.state)).toEqual(['done', 'failed'])
+    expect(r.state.jobs.map(j => j.state)).toEqual(['held', 'failed'])
     expect(r.stats.failed).toBe(1)
   }, 10_000)
 
@@ -2593,9 +2595,11 @@ describe('usage limit probes', () => {
     await until(() => !r.busy().length, 3000)
     expect(r.walled()).toBe(true)
     onsen.forms.push({ id: 9106, say: true, chat: '17', body: 'new from page' })
+    await until(()=>r.state.jobs.some(j=>j.text.includes('new from page')),3000)
+    await (r as any).checkGroup()
     await again(r)
     expect(runs(codexLog)[2]).toContain('new from page')
-    expect(runs(codexLog)[3]).toContain('old')
+    expect(runs(codexLog)).toHaveLength(3)
   }, 10_000)
 
   test('timer: defaults to 60 seconds, retry without input before the distant reset', async () => {
@@ -2607,8 +2611,8 @@ describe('usage limit probes', () => {
     const r = await boot(cfg)
     await refused(r)
     await again(r)
-    expect(runs(codexLog)).toHaveLength(2)
-    expect(r.state.jobs[0].state).toBe('done')
+    expect(runs(codexLog)).toHaveLength(1)
+    expect(r.state.jobs[0].state).toBe('held')
   }, 10_000)
 
   test('owner gets one recovery even when the acknowledgement is lost and the runner restarts. The queue does not wait for it', async () => {
@@ -2620,7 +2624,7 @@ describe('usage limit probes', () => {
     await refused(r)
     await again(r)
     await until(() => onsen.noticeAttempts.length === 2, 2000, 'lost ack')
-    expect(r.state.jobs[0].state).toBe('done')
+    expect(r.state.jobs[0].state).toBe('held')
     await r.stop({ offline: false })
     onsen.loseRecoveryAck = false
     await boot(cfg)
@@ -2636,7 +2640,7 @@ describe('usage limit probes', () => {
     onsen.call('915', 'athena', 9150)
     const call = onsen.addItem('call', { text: 'forward me\nLIMIT', msg_id: 9150 }, { call_id: '915', from: 'athena' })
     const r = await boot(cfg)
-    await until(() => onsen.items.get(call)?.state === 'completed', 3000)
+    await until(() => onsen.reportsOf(call).includes('stuck'), 3000)
     r.state.walled_until = new Date(Date.now() + 450).toISOString()
     await r.stop({ offline: false })
     onsen.call('916', 'scheduler', 9160)
@@ -3085,14 +3089,14 @@ print(json.dumps({'status': status, 'private': 'PRIVATE_DETAIL'}))
     expect(wallRoute('{}', 'API Error 429', w)).toBe('drop')
     expect(snapshot(cfg)).toMatchObject({ writer: 'codex-runner', engine: 'agy', model: 'gemini', walls: 1 })
     expect(JSON.stringify(snapshot(cfg))).not.toContain('PRIVATE_DETAIL')
-    expect(r.observation().sessions[0]!.blockers[0]).toMatchObject({ reason: 'usage_limit', until: w!.resets_at })
+    expect(r.observation().sessions[0]!.blockers.find(x=>x.reason==='usage_limit')).toMatchObject({ reason: 'usage_limit', until: w!.resets_at })
     const since = new SinceTracker({})
     expect(pinLine(r.observation(), since, Date.now())).toContain('🔴')
     writeFileSync(login,JSON.stringify({email:'new@example.test'}))
     await until(() => records(onsen).length === 2 && !r.walled(), 4000, 'login change without pump')
     expect(bound(cfg)).toMatchObject({ walled: false, episode: w!.episode, cleared_by: 'probe_retry' })
     expect(records(onsen).every(n => n.body.includes('Agy') && !n.body.includes('Codex'))).toBe(true)
-    expect(r.observation().sessions[0]!.blockers).toHaveLength(0)
+    expect(r.observation().sessions[0]!.blockers.map(x=>x.reason)).toEqual(['input_required'])
     expect(pinLine(r.observation(), since, Date.now())).not.toContain('🔴')
     expect(snapshot(cfg).runner_events.map((x: any) => x.in_wall)).toEqual([true, false])
   }, 9000)
@@ -3113,7 +3117,7 @@ print(json.dumps({'status': status, 'private': 'PRIVATE_DETAIL'}))
     onsen.pushPerson(pm(9430, { text: 'LIMIT_ONCE' }))
     const r = await start(cfg)
     await until(() => codexLog().filter(x => x.ev === 'probe').length >= 2, 2000)
-    expect(r.state.jobs[0]?.state).toBe('queued')
+    expect(r.state.jobs[0]?.state).toBe('held')
     expect(r.stats.runs).toBe(1)
     expect(records(onsen)).toHaveLength(1)
     expect(bound(cfg)?.walled).toBe(true)
@@ -3126,12 +3130,12 @@ print(json.dumps({'status': status, 'private': 'PRIVATE_DETAIL'}))
     onsen.call('941', 'athena', 9410)
     const id = onsen.addItem('call', { text: 'LIMIT_ONCE', msg_id: 9410 }, { call_id: '941', from: 'athena' })
     const r = await start(cfg)
-    await until(() => onsen.items.get(id)?.state === 'completed', 4000)
+    await until(() => onsen.reportsOf(id).includes('stuck') && !r.walled(), 4000)
     expect(onsen.sends.filter(x => x.dedupe?.startsWith('wall-forward:'))).toHaveLength(0)
-    expect(onsen.reportsOf(id)).toEqual(['in_session', 'completed'])
+    expect(onsen.reportsOf(id)).toEqual(['in_session', 'stuck'])
     expect(readFileSync(join(dir, 'switches'), 'utf8')).toBe('checked\n')
     expect(JSON.stringify([log, snapshot(cfg), records(onsen)])).not.toContain('PRIVATE_DETAIL')
-    expect(r.stats.runs).toBe(2)
+    expect(r.stats.runs).toBe(1)
     expect(r.walled()).toBe(false)
   }, 8000)
 
@@ -3141,14 +3145,14 @@ print(json.dumps({'status': status, 'private': 'PRIVATE_DETAIL'}))
     onsen.pushPerson(pm(9403, { text: 'LIMIT' }))
     const r = await start(cfg)
     await refused(r)
-    await until(() => records(onsen).length === 1, 2000)
-    expect(records(onsen)[0].body).toContain('全滿')
+    await until(() => records(onsen).length === 1 && !r.state.episode?.pending && existsSync(join(dir,'switches')), 2000)
+    expect(records(onsen)[0].body).toContain('上限')
     const w = bound(cfg)
     await r.stop({ offline: false })
     const next = await start(cfg)
     await Bun.sleep(200)
     expect(bound(cfg)).toMatchObject({ walled: true, episode: w!.episode, resets_at: w!.resets_at })
-    expect(next.state.jobs[0]!.state).toBe('queued')
+    expect(next.state.jobs[0]!.state).toBe('held')
     expect(records(onsen)).toHaveLength(1)
     expect(readFileSync(join(dir, 'switches'), 'utf8')).toBe('checked\n')
   })
@@ -3172,13 +3176,13 @@ print(json.dumps({'status': status, 'private': 'PRIVATE_DETAIL'}))
     stub(cfg, dir, 'full')
     onsen.pushPerson(pm(9491, { text: 'LIMIT_ONCE' }))
     const r = await start(cfg)
-    await until(() => records(onsen).length === 1, 2000)
+    await until(() => records(onsen).length === 1 && existsSync(join(dir,'switches')), 2000)
     await r.stop({ offline: false })
     r.state.episode!.pending = true
     r.save(true)
     writeFileSync(join(cfg.codexHome!,'auth.json'),standIn('other@example.test'))
     const next = await start(cfg)
-    await until(() => next.stats.completed === 1 && records(onsen).length === 2, 3000)
+    await until(() => !next.walled() && records(onsen).length === 2, 3000)
     expect(readFileSync(join(dir, 'switches'), 'utf8')).toBe('checked\n')
     expect(bound(cfg)?.walled).toBe(false)
     expect(next.state.episode?.pending).toBe(false)
@@ -3200,7 +3204,7 @@ for _ in range(100):
     try {
       writeFileSync(join(cfg.codexHome!,'auth.json'),standIn('other@example.test'))
       r.pump()
-      await until(() => r.stats.completed === 1, 1200, 'recovered before obsolete scan returns')
+      await until(() => !r.walled() && r.state.jobs[0].state==='held', 1200, 'recovered before obsolete scan returns')
     } finally {
       writeFileSync(join(dir, 'release'), '')
       await until(() => existsSync(join(dir, 'old-done')))
@@ -3225,41 +3229,16 @@ for _ in range(100):
     expect(bound(cfg)?.cleared_by).toBe('probe_retry')
   })
 
-  test('1/4 late refusal from the old login reoffers a job without rotating the new login', async () => {
+  test('1/4 late refusal from the old login holds the job without rotating the new login', async () => {
     const { cfg, dir, onsen, codexLog } = setup()
     stub(cfg, dir, 'full')
     onsen.pushPerson(pm(9404, { text: 'DELAY_WALL' }))
     const r = await start(cfg)
     await until(() => !!codexLog().length)
     writeFileSync(join(cfg.codexHome!,'auth.json'),standIn('other@example.test'))
-    await until(() => r.stats.runs === 2 && !r.walled() && !r.busy().length, 2000)
+    await until(() => r.state.jobs[0].state==='held' && r.stats.runs === 1 && !r.walled() && !r.busy().length, 2000)
     expect(existsSync(join(dir, 'switches'))).toBe(false)
   })
-
-  for (const engine of ['codex', 'agy'] as const) test('3/10/11 ' + engine + ' repeated false external OK restarts once, then only its own turn clears', async () => {
-    const { cfg, onsen, codexLog } = setup({ engine, owner: 'ops', wallProbeMs: 200 })
-    onsen.pushPerson(pm(9405, { text: engine === 'agy' ? 'AGY_LIMIT ALWAYS' : 'LIMIT' }))
-    const r = await start(cfg)
-    await refused(r)
-    await until(() => snapshot(cfg).probe_blind, 3600, 'probe blind')
-    const guard = snapshot(cfg)
-    expect(guard.reopened).toBe(2)
-    expect(guard.restarted_at).toBeTruthy()
-    expect(guard.held.tg).toBe(1)
-    await r.stop({ offline: false })
-    cfg.wallProbeMs = 60_000
-    const next = await start(cfg)
-    await Bun.sleep(250)
-    expect(snapshot(cfg).restarted_at).toBe(guard.restarted_at)
-    expect(codexLog().filter(x => x.ev === 'probe')).toHaveLength(2)
-    expect(records(onsen)).toHaveLength(1)
-    const previous = codexLog().filter(x => x.ev === 'start').length
-    onsen.pushPerson(pm(9406, {text:'are you there?'}))
-    await until(()=>codexLog().filter(x=>x.ev==='start').length>previous,2500)
-    expect(codexLog().filter(x=>x.ev==='start').at(-1).text).not.toContain('are you there?')
-    await refused(next)
-    expect(records(onsen).filter(x=>x.body.includes('恢復'))).toHaveLength(0)
-  }, 12_000)
 
   test('3 a slow shared probe still serves its waiters, and a later refusal invalidates it', async () => {
     const { cfg, codexLog } = setup({ model: 'fake-slow', wallProbeMs: 250 })
@@ -3293,16 +3272,16 @@ for _ in range(100):
     stub(cfg, dir, 'full')
     onsen.pushPerson(pm(9450, { text: 'LIMIT_ONCE' }))
     const r = await start(cfg)
-    await until(() => records(onsen).length === 1, 2000)
+    await until(() => records(onsen).length === 1 && existsSync(join(dir,'switches')), 2000)
     writeFileSync(join(dir, 'spare-ready'), '')
-    await until(() => r.stats.completed === 1 && !r.walled(), 2500)
+    await until(() => r.state.jobs[0].state==='held' && !r.walled(), 2500)
     expect(readFileSync(join(dir, 'switches'), 'utf8')).toBe('checked\nchecked\n')
     expect(records(onsen)).toHaveLength(2)
   })
 
-  test('3/9 a fresh program item requests scratch before either independent session runs', async () => {
+  test('3/9 a program item waits for the timer', async () => {
     let now = Date.now()
-    const { cfg, onsen, codexLog } = setup({ now: () => now, wallProbeMs: 1800_000, take: true, priority: true })
+    const { cfg, onsen, codexLog } = setup({ now: () => now, wallProbeMs: 60_000, take: true, priority: true })
     onsen.mode = 'take'
     const first = onsen.addItem('message', pm(9460, { text: 'earlier LIMIT_ONCE' }))
     const r = await start(cfg)
@@ -3310,28 +3289,28 @@ for _ in range(100):
     now += 60_001
     onsen.call('946', 'scheduler', 9461)
     const next = onsen.addItem('schedule', { text: 'new schedule', msg_id: 9461 }, { call_id: '946', from: 'scheduler' })
-    await until(() => [first, next].every(id => onsen.items.get(id)?.state === 'completed'), 3000)
+    await until(() => onsen.items.get(next)?.state === 'completed', 3000)
     const order = codexLog().filter(x=>x.ev==='start' || x.ev==='probe')
-    expect(order.map(x=>x.ev)).toEqual(['start','probe','start','start'])
-    expect(order.slice(2).map(x=>x.text).sort()).toEqual(['earlier LIMIT_ONCE','new schedule'])
-    expect(onsen.reportsOf(first)).toEqual(['in_session', 'completed'])
+    expect(order.map(x=>x.ev)).toEqual(['start','probe','start'])
+    expect(order[2].text).toContain('new schedule')
+    expect(onsen.reportsOf(first)).toEqual(['in_session','stuck'])
   })
 
-  test('1/7 late refusal after another session already recovered does not open a second wall', async () => {
+  test('1/7 parallel refusals before idle rotation are summarized together', async () => {
     const { cfg, dir, onsen, codexLog } = setup({ max: 2, owner: 'ops' })
     stub(cfg, dir, 'switched')
     onsen.pushPerson(pm(9481, { text: 'DELAY_WALL LATE' }))
     const r = await start(cfg)
     await until(() => !!codexLog().length)
     onsen.pushPerson(pm(9482, { via: 'web', client: null, conversation_id: '7011', text: 'LIMIT_ONCE' }))
-    await until(() => r.stats.completed === 2, 4000)
-    expect(r.stats.runs).toBe(4)
+    await until(() => r.state.jobs.filter(j=>j.state==='held').length===2 && !r.walled(), 4000)
+    expect(r.stats.runs).toBe(2)
     expect(readFileSync(join(dir, 'switches'), 'utf8')).toBe('checked\n')
     expect(snapshot(cfg).runner_events.map((x: any) => x.in_wall)).toEqual([true, false])
     expect(records(onsen)).toHaveLength(2)
   })
 
-  test('1/11 a live agy probe survives runner restart without a Codex string in its command', async () => {
+  test('1/11 a new agy job survives runner restart without a Codex string in its command', async () => {
     const { cfg, dir, onsen } = setup({ engine: 'agy' })
     cfg.agyBin = join(dir, 'agy')
     writeFileSync(cfg.agyBin, `#!/bin/bash
@@ -3340,7 +3319,7 @@ exec -a agy /bin/bash -c 'echo "{\\"event\\":\\"init\\",\\"conversation_id\\":\\
 `, { mode: 0o700 })
     const r = runner(cfg)
     r.state.walled_until = '2099-01-01T00:00:00Z'
-    r.state.wall_last_at = new Date().toISOString()
+    r.state.wall_last_at = new Date(Date.now()-61_000).toISOString()
     onsen.pushPerson(pm(9480))
     await r.start()
     await until(() => r.stats.runs === 1)
@@ -3393,26 +3372,6 @@ exec -a agy /bin/bash -c 'echo "{\\"event\\":\\"init\\",\\"conversation_id\\":\\
     expect(probeResult('codex', '{"type":"error","code":429,"message":"rejected"}', false)).toBe('walled')
   })
 
-  test('10/11 an old restart hint requests scratch without granting any job', async () => {
-    const { cfg, onsen, codexLog } = setup()
-    onsen.pushPerson(pm(9483, { text: 'head LIMIT_ONCE' }))
-    const r = await start(cfg)
-    await refused(r)
-    onsen.pushPerson(pm(9484, { via: 'web', client: null, conversation_id: '7112', text: 'reopen fresh' }))
-    await until(()=>r.stats.completed===2,3500)
-    await r.stop({offline:false})
-    const initial=codexLog().filter(x=>x.ev==='start').length
-    r.state.walled_until='2099-01-01T00:00:00Z'
-    Object.assign(r.state.episode!,{restart_job:r.state.jobs[1]!.id, reopened:1,cleared_at:undefined})
-    r.save(true)
-    const booted=await start(cfg)
-    await until(()=>!booted.walled(),2500)
-    expect(booted.state.episode!.restart_job).toBeUndefined()
-    expect(codexLog().filter(x=>x.ev==='start')).toHaveLength(initial)
-    expect(codexLog().at(-1).ev).toBe('probe')
-    expect(booted.walled()).toBe(false)
-  }, 7000)
-
   test('2/11 the runner retires its own cleared public record after seven days', async () => {
     let now = Date.now()
     const { cfg, onsen } = setup({ now: () => now })
@@ -3421,7 +3380,7 @@ exec -a agy /bin/bash -c 'echo "{\\"event\\":\\"init\\",\\"conversation_id\\":\\
     await refused(r)
     writeFileSync(join(cfg.codexHome!,'auth.json'),standIn('other@example.test'))
     r.pump()
-    await until(() => r.stats.completed === 1, 2500)
+    await until(() => !r.walled(), 2500)
     expect(snapshot(cfg).in_wall).toBe(false)
     await r.stop({ offline: false })
     now += 7 * 86400_000 + 1
@@ -3440,31 +3399,12 @@ exec -a agy /bin/bash -c 'echo "{\\"event\\":\\"init\\",\\"conversation_id\\":\\
     expect(probeResult('agy', '{"event":"result","result":{"status":"ERROR","error":"timeout"}}', true)).toBe('unknown')
   })
 
-  test('7/10/11 after an empty queue clears provisionally, a quick refusal reopens the episode without a second enter', async () => {
-    const { cfg, onsen } = setup({ owner: 'ops', take: true, wallForward: 'nestor', wallProbeMs: 250 })
-    onsen.mode = 'take'
-    onsen.call('947', 'athena', 9470)
-    onsen.addItem('call', { text: 'forward LIMIT_ONCE', msg_id: 9470 }, { from: 'athena', call_id: '947' })
-    const r = await start(cfg)
-    await until(() => existsSync(join(cfg.wallDir, 'runners', 'runner-' + cfg.agent + '.json')) && snapshot(cfg).cleared_by === 'probe_retry', 2500)
-    expect(records(onsen)).toHaveLength(1)
-    const first = snapshot(cfg)
-    expect(first.cleared_by).toBe('probe_retry')
-    await r.stop({ offline: false })
-    cfg.wallProbeMs = 60_000
-    onsen.addItem('message', pm(9471, { text: 'still LIMIT_ONCE' }))
-    const next = await start(cfg)
-    await until(() => next.stats.completed === 1, 3000)
-    expect(snapshot(cfg)).toMatchObject({ episode: first.episode, reopened: 1, cleared_by: 'probe_retry' })
-    expect(records(onsen).filter(x => x.body.includes('到上限'))).toHaveLength(1)
-    expect(records(onsen).filter(x => x.body.includes('恢復'))).toHaveLength(1)
-  }, 8000)
 })
 
 // Optional cross-repository test. Only the checkout's fake profiles and two
 // loopback Onsen instances are used. Both children must start on the old login.
 const accountsRepo = process.env.CODEX_ACCOUNTS_TEST_REPO
-if (accountsRepo) test('two real runners rotate privately and recover both jobs without touching the machine', async () => {
+if (accountsRepo) test('two real runners rotate privately and keep both interrupted jobs held without touching the machine', async () => {
   const a = setup({ agent: 'alpha', owner: 'ops' }), b = setup({ agent: 'beta', owner: 'ops' })
   const home = a.dir
   const local = join(home, '.codex', 'auth.json')
@@ -3498,7 +3438,11 @@ if sys.argv[1:] == ['app-server']:
             result = {'rateLimits':{'primary':{'usedPercent':15}, 'secondary':{'usedPercent':30}}}
         print(json.dumps({'id':msg['id'], 'result':result}), flush=True)
     sys.exit(0)
-if 'resume' not in sys.argv and '--ephemeral' not in sys.argv:
+if '--ephemeral' in sys.argv:
+    print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'OK'}}))
+    print(json.dumps({'type':'turn.completed'}))
+    sys.exit(0)
+if 'resume' not in sys.argv:
     (root / ('ready-' + str(os.getpid()))).touch()
     for _ in range(200):
         if len(list(root.glob('ready-*'))) == 2: break
@@ -3517,8 +3461,8 @@ os.execv(${JSON.stringify(FAKE)}, [${JSON.stringify(FAKE)}] + sys.argv[1:])
   const before = lstatSync(local).ino
   const runners = [runner(a.cfg), runner(b.cfg)]
   await Promise.all(runners.map(r => r.start()))
-  await until(() => runners.every(r => r.stats.completed === 1), 6000, 'both members back')
-  expect(runners.map(r => r.stats.runs)).toEqual([2, 2])
+  await until(() => runners.every(r => r.state.jobs[0]?.state==='held' && !r.walled()), 6000, 'both members back')
+  expect(runners.map(r => r.stats.runs)).toEqual([1, 1])
   expect(runners.map(r => r.walled())).toEqual([false, false])
   expect(lstatSync(local).ino).toBe(before)
   expect(loginIdentity(a.cfg)).toBe(loginIdentity(b.cfg))

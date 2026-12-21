@@ -2069,7 +2069,7 @@ export class CodexRunner {
     if (this.stopped || !j.review || this.reporting.has(j.id) || !this.save()) return
     this.reporting.add(j.id)
     try {
-      const note = 'input_required · ' + j.why + '。' + this.heldSummary(j)
+      const note = 'input_required · ' + j.why?.replace(/。$/, '') + '。' + this.heldSummary(j)
       if (j.item_id && this.items.owns(j.item_id)) this.items.report(j.item_id,'stuck',{note})
       if (!j.call_id || j.review.reported) return
       const result = await this.put(j, this.takeCall(j) ? 'input_required' : 'failed',
@@ -3258,7 +3258,12 @@ export class CodexRunner {
         code = exit.status < 0 ? 128 - exit.status : exit.status
         if (!signal && exit.status < 0) signal = 'SIG' + -exit.status
       } catch {
-        {
+        // A runner-issued hard timeout kills the gate too. A recorded
+        // provider refusal still takes precedence over that timeout.
+        const file = join(j.dir!, '.codex-runner', `run-${j.n}.jsonl`)
+        const ev = this.cfg.engine === 'agy' ? readAgyEvents(file) : readEvents(file)
+        const refusal = !ev.completed && usageWall(ev.error, this.now())
+        if (!(j.timed_out && signal === 'SIGKILL') && !refusal) {
           this.procs.delete(j.id)
           this.hold(j, 'CLI 已釋放鎖，但缺少可信的退出紀錄，請核對。')
           this.changed(j)
@@ -3989,7 +3994,7 @@ export class CodexRunner {
           ...(s.login_check ? [{ id:'login', reason:s.login_check.failed ? 'input_required' : 'dependency', since:s.login_check.since, until:null,menu_kind:null,assignee:null,
             action_id:null,summary:s.login_check.failed ? '登入失效，等待核對' : '等待新登入試探' }] : []),
           ...(this.walled() ? [{ id: 'usage_limit', reason: 'usage_limit', since: s.walled_since ?? reported, until: s.walled_until!, menu_kind: null, assignee: null, action_id: null,
-          summary: '用量到上限，換登入、新訊息或定時重試' }] : [])], last_turn: s.last_turn }],
+          summary: '用量到上限，換登入或定時試探' }] : [])], last_turn: s.last_turn }],
       background: { agents: 0, shells: 0, tasks: busy.length, monitors: 0, ...(sendJobs ? { agent_details: jobRows(s.jobs, this.now(), detail) } : {}) },
       ...(this.accepts.has('capabilities') ? { capabilities: [] } : {}), // this runner has no peek responder
       queue: { pending: queued, unread_by_member: 0 },
@@ -4047,7 +4052,9 @@ async function main(): Promise<void> {
       if (s.episode) {
         const path = join(cfg.wallDir,'runners','.'+wallKey('runner-'+cfg.agent)+'.json.pushed')
         const mark = JSON.parse(readFileSync(path,'utf8'))
-        if (mark.active !== false || mark.ok !== true || !mark.cursor || mark.cursor < (s.episode.events?.at(-1)?.updated_at ?? ''))
+        if (mark.active !== false || mark.ok !== true || mark.episode !== s.episode.id ||
+            !mark.cursor || mark.cursor < (s.episode.events?.at(-1)?.updated_at ?? '') ||
+            !mark.received_version || mark.received_version < mark.cursor)
           issues.add('BTCC release unconfirmed')
       }
     } catch { issues.add('cannot verify journal, locks or BTCC release') }

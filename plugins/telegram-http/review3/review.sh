@@ -10,7 +10,7 @@ bun_dir="$HOME/.bun-versions/1.3.11"
 mkdir -p "$T"/{home,accounts,old-accounts,jcs,base,bin}
 tar -C "$dev/codex-accounts" -cf - DEPLOY.md tools/{codex-swap,codex_quota,quota-poller}.py tests/{fleet,test_review,test_swap,test_poller,deploy,test_runner_profiles}.py quota-pwa/{server.py,static/app.js} | tar -x -C "$T/accounts"
 git -C "$dev/codex-accounts" archive 87cfc6b tools/{codex-swap,quota-poller}.py quota-pwa/{server.py,static/app.js} | tar -x -C "$T/old-accounts"
-(cd "$dev/jcs-usage-wall" && tar -cf - tools/harness/usage_wall.py tools/harness/tests/test_usage_wall*.py) | tar -x -C "$T/jcs"
+(cd "$dev/jcs-usage-wall" && tar -cf - tools/harness/usage_wall.py tools/harness/install.sh tools/harness/tests/test_usage_wall*.py) | tar -x -C "$T/jcs"
 git -C "$dev/jcs-usage-wall" show b76edfa:tools/harness/usage_wall.py > "$T/base/usage_wall.py"
 (cd "$wall" && tar -cf - plugins/telegram-http/{*.ts,codex-runner/*.ts,codex-runner/runner-gate.py,test-fixtures/status-v1-check.ts,bunfig.toml,package.json}) | tar -x -C "$T"
 plugin="$T/plugins/telegram-http"
@@ -40,7 +40,8 @@ if [[ $group = runner || $group = all ]]; then
  (cd "$plugin" && run_local bun test --timeout 15000 ./runner-round3.test.ts ./runner-round4.test.ts)
 fi
 if [[ $group = keeper || $group = all ]]; then
- run_local python3 -B -m unittest -v jcs.tools.harness.tests.test_usage_wall_round3
+ run_local python3 -B -m unittest -v jcs.tools.harness.tests.test_usage_wall_round3 jcs.tools.harness.tests.test_usage_wall_install
+ run_local python3 -B "$review/../review4/receipt.py"
 fi
 if [[ $group = deploy || $group = all ]]; then
  run_local python3 -B accounts/tests/deploy.py
