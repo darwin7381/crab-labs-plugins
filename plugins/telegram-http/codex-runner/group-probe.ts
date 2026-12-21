@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { agyArgv } from './agy.ts'
 import type { Cfg } from './codex-runner.ts'
-import { fingerprint, usageWall } from './runner-wall.ts'
+import { failureText, fingerprint, usageWall } from './runner-wall.ts'
 
 const run = promisify(execFile)
 const TIMEOUT = 120_000
@@ -23,11 +23,12 @@ export function probeResult(engine: Cfg['engine'], lines: string, cleanExit: boo
     if (engine === 'agy') {
       if (e?.event !== 'result') continue
       completed = e.result?.status === 'SUCCESS'
-      if (!completed && usageWall(JSON.stringify(e.result?.error ?? e.result?.finished_reason), 0)) return 'walled'
+      if (!completed && usageWall(failureText(e.result), 0)) return 'walled'
+      if (!completed) failed = true
       answer = String(e.result?.response ?? '')
     } else {
       if (e?.type === 'turn.failed' || e?.type === 'error') {
-        if (usageWall(JSON.stringify(e.error ?? e.message ?? e.code), 0)) return 'walled'
+        if (usageWall(failureText(e), 0)) return 'walled'
         failed = true
       }
       if (e?.type === 'turn.completed') completed = true

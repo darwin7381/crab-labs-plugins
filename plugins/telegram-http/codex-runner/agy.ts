@@ -2,6 +2,7 @@
 // an adopted run and a live progress poll must interpret exactly the same bytes.
 import { readFileSync } from 'node:fs'
 import { basename } from 'node:path'
+import { failureText } from './runner-wall.ts'
 
 /** full: CODEX_RUNNER_SANDBOX=danger-full-access, the fleet's way (Claude members run with skipped permissions; Joey TG mnemosyne:303 on
  *  KOT Astra's sandbox): no --sandbox, every tool permission granted. Otherwise --sandbox --mode auto */
@@ -26,11 +27,7 @@ export function readAgyEvents(file: string) {
       const r = e.result
       status = r.status
       if (typeof r.response === 'string') response = r.response.trim()
-      if (status !== 'SUCCESS') {
-        const e = r.error
-        error = typeof e === 'string' && e ? e : [e?.code, e?.status, e?.message, r.finished_reason, status]
-          .filter(Boolean).join(' ') || 'agy failed'
-      }
+      if (status !== 'SUCCESS') error = failureText(r) || 'agy failed'
       else if (!session && typeof r.conversation_id === 'string') session = r.conversation_id
     }
     const s = e?.step_update

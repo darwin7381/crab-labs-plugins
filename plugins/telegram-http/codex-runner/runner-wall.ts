@@ -22,6 +22,15 @@ export function newEpisode(agent: string, since: string): Episode {
   return { id: agent + '-' + crypto.randomUUID(), since, walls: 0, reopened: 0, events: [] }
 }
 
+// Keep codes even when the CLI also supplies generic prose such as "rejected".
+// Real turns and group probes interpret the same failure fields.
+export function failureText(e: any): string {
+  const error = e?.error
+  return [error?.code, e?.code, error?.type, error?.status, e?.status, e?.finished_reason,
+    typeof error === 'string' ? error : error?.message ?? e?.message]
+    .filter(v => typeof v === 'number' || typeof v === 'string' && !!v).join(' ')
+}
+
 // Only inspect failed CLI events, never user prompts, tool output or assistant prose.
 export function usageWall(error: string | null | undefined, now: number): number | null {
   const e = String(error ?? '')

@@ -59,7 +59,7 @@
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
 import { personCanProbe } from '../usage-wall.ts'
 import { groupProbe } from './group-probe.ts'
-import { canRotate, rotate, loginIdentity, newEpisode, publishWall, recordTransition, usageWall, type Episode } from './runner-wall.ts'
+import { canRotate, failureText, rotate, loginIdentity, newEpisode, publishWall, recordTransition, usageWall, type Episode } from './runner-wall.ts'
 export { usageWall } from './runner-wall.ts'
 import { agyArgv, readAgyEvents } from './agy.ts'
 import { readRegs, writeReg, type WakeReg } from './codex-wake.ts'
@@ -507,6 +507,7 @@ export type Job = {
   run_auth?: string | null
   run_model?: string | null
   run_walls?: number
+  run_episode?: string
   shared_ok?: string
   wall_fresh?: boolean
   /** Number of forwards shown in this run (older state used true). Later forwards stay for the next run. */
@@ -754,17 +755,17 @@ export function readEvents(file: string): { session: string | null; completed: b
     else if (e?.type === 'turn.completed') completed = true
     else if (e?.type === 'turn.failed' || e?.type === 'error') {
       if (e.type === 'turn.failed') failed = true
-      const msg = [e.error?.code, e.code, e.error?.status, e.status, e.error?.message ?? e.message].filter(Boolean).join(' ')
+      const msg = failureText(e)
       if (!error || !usageWall(error, 0)) error = msg || error || 'turn failed'
     }
   }
   return { session, completed: completed && !failed, failed, error }
 }
-const alive = (pid: number | null | undefined): boolean => {
+const alive = (pid: number | null | undefined, engine: Cfg['engine']): boolean => {
   if (!pid) return false
   try { process.kill(pid, 0) } catch (e: any) { return e?.code === 'EPERM' }
   const r = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' })
-  return r.status === 0 && /codex/.test(r.stdout)
+  return r.status === 0 && (engine === 'agy' ? /\bagy\b/.test(r.stdout) : /codex/.test(r.stdout))
 }
 // ------------------------------------------------------------------ every job's own tmux (Chiron mesh 14825)
 // 11-29 01:51–02:0xZ (Hephaestus 14820, eslogger): a Codex test's `tmux kill-server` with no -S reached /private/tmp/tmux-501/default, the
@@ -1950,8 +1951,19 @@ export class CodexRunner {
     }
     j.merged = undefined; j.parts = undefined
     const s = this.state, prior = s.episode
-    const provisional = j.shared_ok ?? (prior?.cleared_by === 'probe_retry' && !prior.confirmed_at ? prior.cleared_at : null)
+    const current = loginIdentity(this.cfg)
+    const same = prior && j.run_episode === prior.id && j.run_walls === prior.walls
+    const provisional = same && (j.shared_ok ?? (prior.cleared_by === 'probe_retry' && !prior.confirmed_at ? prior.cleared_at : null))
     j.shared_ok = undefined
+    // Another session may have already proved the replacement login. A
+    // delayed refusal belongs to the old login, including its reset time.
+    if (current && j.run_auth !== undefined && j.run_auth !== current && prior && !same
+      && (first ? prior.confirmed_at : s.wall_auth === current)) {
+      this.closeSpanIfIdle('interrupted')
+      this.changed()
+      queueMicrotask(() => this.pump())
+      return
+    }
     const reopen = prior && provisional && this.now() - Date.parse(provisional) < 1800_000
     if (reopen) {
       prior.reopened++
@@ -2598,6 +2610,7 @@ export class CodexRunner {
       j.run_auth = loginIdentity(this.cfg)
       j.run_model = this.cfg.model
       j.run_walls = this.state.episode?.walls
+      j.run_episode = this.state.episode?.id
       child = spawn(this.cfg.engine === 'agy' ? this.cfg.agyBin : this.cfg.codexBin, this.argv(j), { cwd: j.dir!, detached: true, stdio: ['ignore', out, err], env: this.childEnv(j) })
     } finally { closeSync(out); closeSync(err) }
     j.pid = child.pid ?? null
@@ -2694,8 +2707,9 @@ export class CodexRunner {
         renameSync(tmp, lastFile)
       } catch (e) { j.why = `無法儲存 agy 最後答案（${e}）` }
     }
+    const wall = !ev.completed ? usageWall(ev.error, this.now()) : null
     // #dev (Chiron mesh 13257): the first time its limit stops it, it goes on once in the same session instead of failing
-    if (j.timed_out && j.dev && !j.dev.continued && !j.why && conv) {
+    if (!wall && j.timed_out && j.dev && !j.dev.continued && !j.why && conv) {
       j.dev.continued = true
       j.first_started_at ??= j.started_at
       j.timed_out = false
@@ -2711,7 +2725,6 @@ export class CodexRunner {
     }
     this.tmuxCleanup(j)                                             // after the one #dev continuation above: the job is over now
     this.later(this.cfg.killGraceMs + 1_000, () => this.reapStrays(j))   // after the group's SIGKILL: what left the group (Call 1197)
-    const wall = !ev.completed ? usageWall(ev.error, this.now()) : null
     if (wall) return this.hitWall(j, wall)         // the account's limit: the job waits, it did not fail
     const adopted = code === null && signal === null && !j.why
     const noLast = !!j.mail && !last                                // WO-240: a mail run that left no last message has nothing to reply: failed
@@ -2720,8 +2733,9 @@ export class CodexRunner {
     const fresh = j.run_auth === loginIdentity(this.cfg) && j.run_model === this.cfg.model
     if (ok && ev.completed && fresh) {
       const ep = this.state.episode
-      if (j.wall_probe && ep && ep.walls === j.run_walls && this.walled()) this.clearWall('ok_turn')
-      else if (ep?.cleared_by === 'probe_retry' && !ep.confirmed_at && ep.walls === j.run_walls) {
+      const same = ep && ep.id === j.run_episode && ep.walls === j.run_walls
+      if (same && j.wall_probe && this.walled()) this.clearWall('ok_turn')
+      else if (same && ep.cleared_by === 'probe_retry' && !ep.confirmed_at) {
         ep.confirmed_at = this.iso()
         this.publishWall()
       }
@@ -3276,11 +3290,11 @@ export class CodexRunner {
       else if (j.state === 'lookup') this.later(Math.max(0, Date.parse(j.lookup_at ?? this.iso()) - this.now()), () => void this.lookup(j))
       else if (j.state === 'running') {
         n++
-        if (alive(j.pid)) {
+        if (alive(j.pid, this.cfg.engine)) {
           this.log('info', `${j.id}: its ${this.cfg.engine} (pid ${j.pid}) is still running after the restart: followed to its end`)
           this.procs.set(j.id, null)
           this.armTimeout(j)
-          const poll = (): void => { if (j.state !== 'running') return; if (alive(j.pid)) this.later(this.cfg.adoptPollMs, poll); else this.exited(j, null, null) }
+          const poll = (): void => { if (j.state !== 'running') return; if (alive(j.pid, this.cfg.engine)) this.later(this.cfg.adoptPollMs, poll); else this.exited(j, null, null) }
           this.later(this.cfg.adoptPollMs, poll)
           if (this.cfg.progress && j.source === 'person' && j.conversation_id) this.watchProgress(j, j.n)   // WO-235: a restart keeps the notes going
         } else this.exited(j, null, null)
