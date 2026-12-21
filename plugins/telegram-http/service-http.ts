@@ -4,8 +4,8 @@
 import type { LookupAddress } from 'node:dns'
 import { lookup } from 'node:dns/promises'
 import { isIP, type Socket } from 'node:net'
-import { Readable } from 'node:stream'
-import { Agent, buildConnector, DecoratorHandler, Dispatcher, EnvHttpProxyAgent, errors, Pool, request } from 'undici/index.js'
+import type { Readable } from 'node:stream'
+import { Client, buildConnector, DecoratorHandler, Dispatcher, EnvHttpProxyAgent, errors, Pool, request } from 'undici/index.js'
 
 export type HttpFetch = (url: string | URL, init?: RequestInit) => Promise<Response>
 /** serviceFetch's fetch: `retire` rotates an origin's pool now, as three consecutive transport failures do */
@@ -17,7 +17,7 @@ export const stderrLog: HttpLog = (level, line) => console.error(`[${level}] ${l
 // A single dropped socket is normal. Three consecutive failures retire even
 // the idle connections the application has not tried yet.
 const RESET_AFTER = 3
-const NETWORK_CODES = /^(?:E(?:CONNREFUSED|CONNRESET|CONNABORTED|PIPE|TIMEDOUT|HOSTUNREACH|HOSTDOWN|NETUNREACH|NETDOWN|NETRESET|ADDRNOTAVAIL|AI_AGAIN|NOTFOUND)|UND_ERR_(?:SOCKET|CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT))$/
+const NETWORK_CODES = /^(?:E(?:CONNREFUSED|CONNRESET|CONNABORTED|PIPE|TIMEDOUT|TIMEOUT|HOSTUNREACH|HOSTDOWN|NETUNREACH|NETDOWN|NETRESET|ADDRNOTAVAIL|AI_AGAIN|NOTFOUND)|UND_ERR_(?:SOCKET|CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT))$/
 function networkCode(error: Error): string | undefined {
   if (error.name === 'TimeoutError') return error.name
   const code = (error as NodeJS.ErrnoException).code
@@ -45,70 +45,150 @@ export function agentOptions(origin: string) {
 }
 
 type DialOptions = { resolve?: (host: string) => Promise<LookupAddress[]>; ca?: string }
-const CONNECT_MS = 10_000 // undici's budget for opening one socket, including DNS
-const NEXT_ADDRESS_MS = 1000 // leave time for later answers within short API deadlines
+const CONNECT_MS = 10_000 // includes DNS, CONNECT and TLS, never the response
+const DNS_CACHE_MS = 5000
 const RETRY_CONNECT = /^(?:E(?:HOSTUNREACH|HOSTDOWN|NETUNREACH|NETDOWN|ADDRNOTAVAIL|CONNREFUSED|CONNRESET|TIMEDOUT)|UND_ERR_CONNECT_TIMEOUT)$/
 
-// Bun can return only the first /etc/hosts entry even with all:true. Ask for
-// both families explicitly. A missing AAAA must not discard a usable A (or vice versa).
-async function resolveHost(host: string): Promise<LookupAddress[]> {
-  const results = await Promise.allSettled([4, 6].map(family => lookup(host, { all: true, family })))
-  const addresses = results.flatMap(r => r.status === 'fulfilled' ? r.value : [])
-  if (!addresses.length && results[0].status === 'rejected') throw results[0].reason
-  return addresses
+// Bun can return only one /etc/hosts entry with all:true. Share a short-lived
+// pair of lookups within this pool, including while either is still pending.
+// Consume the first usable answer, preferring A when both are ready.
+function resolveHost(host: string, resolve?: DialOptions['resolve']) {
+  const queries = resolve ? [resolve(host)] : [4, 6].map(family => lookup(host, { all: true, family }))
+  const answers = queries.map((q, index) => q.then(
+    addresses => ({ index, addresses, error: undefined }), error => ({ index, addresses: [], error }),
+  ))
+  return { answers, expires: performance.now() + DNS_CACHE_MS }
 }
 
-// A lookup with autoSelectFamily:false gets to return just one address. Give
-// each attempt its own lookup, keeping the original host for SNI and certificate
-// verification. Only hand a connected socket to undici once, before any HTTP
-// bytes are written. Never replay a request or retry a certificate failure.
-function poolOptions(origin: string, { resolve = resolveHost, ca }: DialOptions) {
-  const opts = agentOptions(origin)
-  const host = opts.connect.servername
-  const tls = { ...opts.connect, ca }
-  if (!host) return { ...opts, connect: tls }
+type DialParams = buildConnector.Options & { signal: AbortSignal }
 
-  const dial = async (params: buildConnector.Options): Promise<Socket> => {
-    const deadline = performance.now() + CONNECT_MS
-    const dns = resolve(host)
-    const timeout = Promise.withResolvers<never>()
-    const timer = setTimeout(() => timeout.reject(new errors.ConnectTimeoutError()), CONNECT_MS)
-    const answers = await Promise.race([dns, timeout.promise]).finally(() => clearTimeout(timer))
-    const addresses = [...new Map(answers.map(a => [a.address, a])).values()].sort((a, b) => a.family - b.family)
-    if (!addresses.length) throw Object.assign(new Error('No addresses for ' + host), { code: 'ENOTFOUND' })
-    for (const [i, { address, family }] of addresses.entries()) {
-      const remaining = deadline - performance.now()
-      if (remaining <= 0) break
-      const last = i === addresses.length - 1
-      try {
-        return await new Promise<Socket>((accept, reject) => {
-          const connect = buildConnector({
-            ...tls, timeout: last ? remaining : Math.min(NEXT_ADDRESS_MS, remaining),
-            lookup: (_name, _options, done) => done(null, address, family),
-          })
-          connect({ ...params, servername: host }, (err, socket) => err ? reject(err) : accept(socket))
-        })
-      } catch (err) {
-        if (last || !RETRY_CONNECT.test((err as NodeJS.ErrnoException).code ?? '')) throw err
+function directConnector(origin: string, { resolve, ca }: DialOptions): buildConnector.connector {
+  const tls = { ...agentOptions(origin).connect, ca, timeout: 0 }
+  const host = tls.servername
+  let cached: ReturnType<typeof resolveHost> | undefined
+
+  // Do not race TLS handshakes. A working address gets the whole remaining
+  // budget. Only a connection failure before HTTP can advance to the next one.
+  async function dial(params: DialParams) {
+    const { signal } = params
+    const attempt = (ip?: LookupAddress) => new Promise<Socket>((accept, reject) => {
+      signal.throwIfAborted()
+      const connect = buildConnector({
+        ...tls, lookup: ip ? (_name, _options, done) => done(null, ip.address, ip.family) : undefined,
+      })
+      const cancel = () => socket.destroy(signal.reason)
+      // undici 6 returns the connecting Socket but declares the return type void.
+      const socket = connect({ ...params, servername: host }, (err, connected) => {
+        signal.removeEventListener('abort', cancel)
+        if (err) reject(err)
+        else accept(connected)
+      }) as unknown as Socket
+      signal.addEventListener('abort', cancel, { once: true })
+    })
+    if (!host) return attempt()
+    if (!cached || performance.now() >= cached.expires) cached = resolveHost(host, resolve)
+    const batch = cached
+    const pending = new Map(batch.answers.entries())
+    const tried = new Set<string>()
+    let failure: unknown
+    while (pending.size) {
+      const { index, addresses, error } = await Promise.race(pending.values())
+      signal.throwIfAborted()
+      pending.delete(index)
+      failure ??= error
+      for (const ip of [...addresses].sort((a, b) => a.family - b.family)) {
+        if (tried.has(ip.address)) continue
+        tried.add(ip.address)
+        try { return await attempt(ip) }
+        catch (err) {
+          signal.throwIfAborted()
+          if (!RETRY_CONNECT.test((err as NodeJS.ErrnoException).code ?? '')) throw err
+          failure = err
+        }
       }
     }
-    throw new errors.ConnectTimeoutError()
+    if (!tried.size && cached === batch) cached = undefined
+    throw failure ?? Object.assign(new Error('No addresses for ' + host), { code: 'ENOTFOUND' })
   }
-  const connect: buildConnector.connector = (params, callback) => {
-    void dial(params).then(socket => callback(null, socket), err => callback(err, null))
+  return (params, callback) => {
+    void dial(params as DialParams).then(socket => callback(null, socket), err => callback(err, null))
   }
-  return { ...opts, connect }
+}
+
+// One deadline for DNS, all address attempts and (if used) the full tunnel.
+// The caller's signal may have spent some of its budget before dispatch.
+function openSocket(connect: buildConnector.connector, params: buildConnector.Options,
+  caller: AbortSignal | undefined, callback: buildConnector.Callback) {
+  const controller = new AbortController()
+  const { signal } = controller
+  const abort = () => controller.abort(caller?.reason ?? new errors.RequestAbortedError())
+  const timeout = setTimeout(() => controller.abort(new errors.ConnectTimeoutError()), CONNECT_MS)
+  let finished = false
+  const done: buildConnector.Callback = (error, socket) => {
+    if (finished) { socket?.destroy(); return }
+    finished = true
+    clearTimeout(timeout)
+    caller?.removeEventListener('abort', abort)
+    signal.removeEventListener('abort', cancelled)
+    if (!error) return callback(null, socket)
+    // Undici treats UND_ERR_SOCKET from a dropped CONNECT as a recoverable
+    // idle disconnect and otherwise resends CONNECT indefinitely.
+    if ((error as NodeJS.ErrnoException).code === 'UND_ERR_SOCKET') {
+      error = Object.assign(Error('Proxy disconnected during CONNECT', { cause: error }), { code: 'ECONNRESET' })
+    }
+    callback(error, null)
+  }
+  const cancelled = () => done(signal.reason, null)
+  signal.addEventListener('abort', cancelled, { once: true })
+  if (caller?.aborted) return abort()
+  caller?.addEventListener('abort', abort, { once: true })
+  const target = { ...params, signal }
+  try { connect(target, done) }
+  catch (e) { done(e as Error, null) }
+}
+
+// Undici 6 only wires request cancellation after connecting. With pipelining
+// set to one the pool sends each Client a single request at a time. Forward
+// that request's signal to its connector, including ProxyAgent's CONNECT.
+class SignalClient extends Client {
+  private signal?: AbortSignal
+
+  constructor(origin: URL, options: Client.Options) {
+    const connect = options.connect as buildConnector.connector
+    super(origin, { ...options, pipelining: 1,
+      connect: (params, callback) => openSocket(connect, params, this.signal, callback),
+    })
+  }
+
+  override dispatch(opts: Dispatcher.DispatchOptions & { signal?: AbortSignal }, handler: Dispatcher.DispatchHandlers) {
+    const { signal } = opts
+    this.signal = signal
+    if (opts.method === 'CONNECT' && signal) {
+      // After the tunnel opens, cancellation must still close the socket
+      // during the TLS handshake to the destination.
+      const observed: Dispatcher.DispatchHandlers = new DecoratorHandler(handler)
+      observed.onUpgrade = (status, headers, socket) => {
+        signal.addEventListener('abort', () => socket.destroy(), { once: true })
+        handler.onUpgrade?.(status, headers, socket)
+      }
+      return super.dispatch(opts, observed)
+    }
+    return super.dispatch(opts, handler)
+  }
+}
+
+function signalPool(origin: string | URL, options: Pool.Options) {
+  return new Pool(origin, { ...options, factory: (url, opts) => new SignalClient(url, opts) })
 }
 
 function newAgent(origin: string, options: DialOptions): Dispatcher {
-  const opts = poolOptions(origin, options)
+  const opts = { ...KEEP_ALIVE, connect: directConnector(origin, options), factory: signalPool }
   const env = process.env
-  if (!(env.https_proxy || env.HTTPS_PROXY || env.http_proxy || env.HTTP_PROXY)) return new Agent(opts)
-  // ProxyAgent replaces connect for CONNECT tunnels. Dial the proxy by its
-  // own name and leave resolution of the destination to the proxy.
+  if (!(env.https_proxy || env.HTTPS_PROXY || env.http_proxy || env.HTTP_PROXY)) return signalPool(origin, opts)
+  // ProxyAgent replaces connect for tunnels. Only resolve the proxy locally.
   const proxyOpts = {
     ...opts, requestTls: { ...agentOptions(origin).connect, ca: options.ca },
-    clientFactory: (proxy: URL) => new Pool(proxy.origin, poolOptions(proxy.origin, options)),
+    clientFactory: (proxy: URL) => signalPool(proxy, { ...KEEP_ALIVE, connect: directConnector(proxy.origin, options) }),
   }
   return new EnvHttpProxyAgent(proxyOpts)
 }
@@ -153,8 +233,9 @@ class OriginPools extends Dispatcher {
   }
 }
 
-// request() preserves POST on 301/302. Match fetch's redirect semantics so a
-// redirected write cannot submit its body twice and each origin uses its own pool.
+// A redirect may arrive after the server committed the write. Following one
+// for a non-idempotent method requires an explicit redirect: 'follow'.
+const IDEMPOTENT = new Set(['GET', 'HEAD', 'OPTIONS', 'TRACE', 'PUT', 'DELETE'])
 async function exchange(dispatcher: Dispatcher, input: string | URL, init: RequestInit) {
   let url = new URL(input), method = (init.method ?? 'GET').toUpperCase() as Dispatcher.HttpMethod
   let payload = init.body as Dispatcher.DispatchOptions['body']
@@ -163,7 +244,8 @@ async function exchange(dispatcher: Dispatcher, input: string | URL, init: Reque
   for (let hops = 0; ; hops++) {
     const r = await request(url, { dispatcher, method, headers: Object.fromEntries(headers), signal: init.signal, body: payload })
     const location = r.headers.location
-    if (!location || ![301, 302, 303, 307, 308].includes(r.statusCode) || init.redirect === 'manual') return r
+    if (!location || ![301, 302, 303, 307, 308].includes(r.statusCode)) return r
+    if (init.redirect === 'manual' || (init.redirect == null && !IDEMPOTENT.has(method))) return r
     await r.body.dump()
     if (hops >= 20 || init.redirect === 'error') throw new TypeError('HTTP redirect refused')
     if ((r.statusCode === 303 && method !== 'HEAD' && method !== 'GET') || (r.statusCode <= 302 && method === 'POST')) {
@@ -182,6 +264,34 @@ async function exchange(dispatcher: Dispatcher, input: string | URL, init: Reque
   }
 }
 
+// Bun 1.3/1.4 Readable.toWeb can enqueue queued data after cancel() closes
+// its controller. Stop the source immediately on refusal, even for large files.
+function responseStream(body: Readable): ReadableStream<Uint8Array> {
+  let stopped = false
+  return new ReadableStream({
+    start(controller) {
+      body.on('error', error => {
+        if (!stopped) controller.error(error)
+        stopped = true
+      })
+      body.on('end', () => {
+        if (!stopped) controller.close()
+        stopped = true
+      })
+      body.on('data', chunk => {
+        if (stopped) return
+        controller.enqueue(chunk)
+        if (controller.desiredSize === 0) body.pause()
+      })
+    },
+    pull() { body.resume() },
+    cancel() {
+      stopped = true
+      body.destroy()
+    },
+  })
+}
+
 // Undici's fetch body reader stalls on multi-chunk responses in Bun 1.3.11
 // (a 100-item Onsen peek page, for example). Use its socket dispatcher with a
 // Bun Response stream so files retain backpressure and their size checks.
@@ -198,7 +308,7 @@ export function serviceFetch(log: HttpLog = stderrLog, options: DialOptions = {}
       await body.dump()
       return new Response(null, { status, headers: result })
     }
-    let stream = Readable.toWeb(body) as ReadableStream<Uint8Array>
+    let stream = responseStream(body)
     const encoding = result.get('content-encoding')?.toLowerCase()
     if (encoding === 'gzip' || encoding === 'deflate' || encoding === 'br') {
       stream = stream.pipeThrough(new DecompressionStream(encoding === 'br' ? 'brotli' : encoding))

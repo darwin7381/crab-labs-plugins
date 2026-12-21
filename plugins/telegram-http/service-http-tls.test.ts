@@ -96,19 +96,17 @@ for (const [title, bind, answers] of [
   })
 }
 
-test('IPv4 goes first even with AAAA first in DNS and a stalled TLS handshake times out before IPv6', async () => {
+test('IPv4 goes first even with AAAA first in DNS and a reset during TLS falls back before writing', async () => {
   const { server, names, port } = await endpoint(v6.address)
   const stalled: Socket[] = []
   const blackhole = createServer(socket => {
     stalled.push(socket)
-    socket.on('error', () => {}).resume()
+    socket.on('error', () => {}).once('data', () => socket.destroy())
   })
   try {
     await listen(blackhole, v4.address, port)
-    const start = performance.now()
     await post(port, [v6, v4, v4])
     expect(stalled).toHaveLength(1)
-    expect(performance.now() - start).toBeGreaterThanOrEqual(900)
     expect(names).toEqual([host])
   } finally {
     for (const socket of stalled) socket.destroy()
@@ -163,3 +161,33 @@ test('CONNECT resolves only the proxy and preserves the destination name inside 
     server.close()
   }
 })
+
+test('a slow but working IPv4 handshake gets the remaining budget even with AAAA available', async () => {
+  const { server, names, received, port } = await endpoint(v4.address)
+  const sockets = new Set<Socket>()
+  const relay = createServer(client => {
+    sockets.add(client)
+    const pending: Buffer[] = []
+    const buffer = (chunk: Buffer) => pending.push(chunk)
+    client.on('error', () => {}).on('data', buffer)
+    setTimeout(() => {
+      if (client.destroyed) return
+      const dest = connect(port, v4.address, () => {
+        client.off('data', buffer)
+        for (const chunk of pending) dest.write(chunk)
+        client.pipe(dest).pipe(client)
+      })
+      sockets.add(dest)
+      dest.on('error', () => {})
+    }, 1950)
+  })
+  try {
+    await post(await listen(relay, v4.address), [v4, v6])
+    expect(names).toEqual([host])
+    expect(received).toHaveLength(1)
+  } finally {
+    for (const socket of sockets) socket.destroy()
+    relay.close()
+    server.close()
+  }
+}, 7000)

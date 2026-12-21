@@ -105,7 +105,7 @@ test('reads large plain and compressed replies and streams a multipart upload', 
   } finally { await server.stop(true) }
 })
 
-test('a redirected POST follows fetch semantics without forwarding origin credentials', async () => {
+test('opted-in redirects follow fetch semantics without forwarding origin credentials', async () => {
   const send = serviceFetch(), reached: unknown[] = []
   const dest = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
     reached.push([req.method, await req.text(), req.headers.get('authorization')])
@@ -116,9 +116,42 @@ test('a redirected POST follows fetch semantics without forwarding origin creden
   try {
     const base = 'http://127.0.0.1:' + source.port
     const init = { method: 'POST', body: 'message', headers: { authorization: 'test-only' } }
-    for (const status of [301, 302, 307]) expect(await (await send(base + '/' + status, init)).text()).toBe('ok')
+    for (const status of [301, 302, 307]) expect(await (await send(base + '/' + status, { ...init, redirect: 'follow' })).text()).toBe('ok')
     expect((await send(base + '/302', { ...init, redirect: 'manual' })).status).toBe(302)
     await expect(send(base + '/302', { ...init, redirect: 'error' })).rejects.toThrow()
     expect(reached).toEqual([['GET', '', null], ['GET', '', null], ['POST', 'message', null]])
   } finally { await Promise.all([source.stop(true), dest.stop(true)]) }
+})
+
+test('POST and PATCH never follow a redirect by default, including 307 and 308', async () => {
+  const bodies: string[] = []
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    bodies.push(await req.text())
+    const path = new URL(req.url).pathname
+    return path === '/again' ? new Response('ok') : new Response(null, { status: Number(path.slice(1)), headers: { location: '/again' } })
+  } })
+  try {
+    const base = 'http://127.0.0.1:' + server.port, send = serviceFetch()
+    for (const method of ['POST', 'PATCH']) for (const status of [301, 302, 303, 307, 308]) {
+      bodies.length = 0
+      const res = await send(base + '/' + status, { method, body: 'once' })
+      await res.text()
+      expect(bodies).toEqual(['once'])
+      expect(res.status).toBe(status)
+    }
+    expect(await (await send(base + '/308')).text()).toBe('ok')
+    bodies.length = 0
+    expect(await (await send(base + '/308', { method: 'POST', body: 'twice', redirect: 'follow' })).text()).toBe('ok')
+    expect(bodies).toEqual(['twice', 'twice'])
+  } finally { await server.stop(true) }
+})
+
+test('ETIMEOUT from the DNS resolver counts toward the three-error pool reset', async () => {
+  const resets: string[] = []
+  const send = serviceFetch((_, line) => resets.push(line), { resolve: async () => {
+    throw Object.assign(Error('DNS timeout'), { code: 'ETIMEOUT' })
+  } })
+  for (let i = 0; i < 3; i++) await expect(send('https://missing.test/')).rejects.toMatchObject({ code: 'ETIMEOUT' })
+  expect(resets).toHaveLength(1)
+  expect(resets[0]).toContain('failures=3 error=ETIMEOUT')
 })
