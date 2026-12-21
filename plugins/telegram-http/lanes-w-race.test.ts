@@ -2,6 +2,7 @@
 // it). 2a936a7 then wrote `offered` over `bound`, and a taken item could be offered again (stuck_unbound): a second delivery. Only an item still queued
 // becomes offered now. A stand-in main whose stream takes the offer and submits its prompt before the offer call returns.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -21,12 +22,12 @@ L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, 
     return true
   }, streamOpen: (sid: string) => open.has(sid), toolsChanged: () => {},
   sendBot: async () => 1, joeyChatId: () => '1' } as any)
-const procs: any[] = []
-afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } delete process.env.LANES_FLOOD_CONTROL })
+const fixtures = fixtureProcesses()
+afterAll(() => { delete process.env.LANES_FLOOD_CONTROL })
 const M = () => L.__main()
 
 test('002w M1 race: an item the main took in while its offer was awaited stays bound; it is never written back to offered', async () => {
-  const proc = Bun.spawn(['sleep', '600']); procs.push(proc)
+  const proc = fixtures.idle()
   const sid = randomUUID(), mcp = `mcp-${proc.pid}`
   writeFileSync(join(dir, 'main-expected'), sid); open.add(mcp); L.__noteMcpPid(mcp, proc.pid)
   await L.__mainEvent({ event: 'SessionStart', pid: proc.pid, session_id: sid, source: 'startup' } as any)

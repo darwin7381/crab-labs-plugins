@@ -3,6 +3,7 @@
 // that keep the old text; and at the main's final Stop everything changed under the memory dir is committed, whatever tool wrote it. Each test names its
 // path and the gap of DUTY-INVENTORY.md. Hooks run as the processes they are; no model.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, writeFileSync, mkdirSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -24,13 +25,13 @@ const idir = mkdtempSync(join(tmpdir(), 'lanes-w-g-inbox-'))
 process.env.LANES_DIR = idir
 I.lanesInit({ role: 'inbox', agent: 'adam', workspaceDir: idir, transcriptDir: idir, httpPort: 0, log: () => {}, authOk: () => true, registryNames: () => ['eve'] } as any)
 process.env.LANES_DIR = dir
-const procs: any[] = []
-afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } srv.close() })
+const fixtures = fixtureProcesses()
+afterAll(() => { srv.close() })
 const HOOKS = join(import.meta.dir, 'lanes-hooks')
 const sh = (cmd: string[], cwd: string) => spawnSync(cmd[0], cmd.slice(1), { cwd, encoding: 'utf8' })
 
 test('002w G, gap 19, path the inbox daemon\'s not-the-main check: a session of a process that is not the main is judged so by asking the tg daemon (2a936a7: the inbox daemon judged nobody: send_to_agent stayed, its sends were filed as the main\'s)', async () => {
-  const mainProc = Bun.spawn(['sleep', '600'], { stdout: 'ignore' }), other = Bun.spawn(['sleep', '600'], { stdout: 'ignore' }); procs.push(mainProc, other)
+  const mainProc = fixtures.idle(), other = fixtures.idle()
   writeFileSync(join(dir, 'main-expected'), '00000000-0000-4000-8000-000000000071')
   await L.__mainEvent({ event: 'SessionStart', pid: mainProc.pid, session_id: '00000000-0000-4000-8000-000000000071' })
   expect((await L.__mainEvent({ event: 'SessionStart', pid: other.pid, session_id: '00000000-0000-4000-8000-000000000072' })).accepted).toBe(false)

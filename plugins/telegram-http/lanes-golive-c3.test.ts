@@ -2,6 +2,7 @@
 // rows to the router, was removed in 1.52.0, WO-158); parked deliveries go back through the router; the main's taking an item (M1 bound) is the one
 // delivery count, and for a scheduler run it sends the start receipt once.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -17,12 +18,12 @@ L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, 
 L.__setWallProbe(3_600_000)
 const acks: string[] = []
 L.__setAckHook(r => acks.push(r))
-const procs: any[] = []
-afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } L.__setAckHook(null); L.__setWallProbe(300_000) })
+const fixtures = fixtureProcesses()
+afterAll(() => { L.__setAckHook(null); L.__setWallProbe(300_000) })
 const M = () => L.__main()
 
 test('C3: a scheduler run the router gives the main gets its start receipt when the main\'s turn takes it (M1 bound), once', async () => {
-  const proc = Bun.spawn(['sleep', '600']); procs.push(proc)
+  const proc = fixtures.idle()
   const sid = randomUUID()
   writeFileSync(join(dir, 'main-expected'), sid)
   open.add('mcp-main'); L.__noteMcpPid('mcp-main', proc.pid)

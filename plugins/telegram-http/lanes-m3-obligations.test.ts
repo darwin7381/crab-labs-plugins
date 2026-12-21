@@ -4,11 +4,14 @@
 // one due sweep acts on what nobody met in time. The failures of class B (and J's due timers) of 002j–002n are played here. The lane is a script that
 // waits for the test to say how its run ends (normal, cut at --max-turns, killed); its tool calls are made through the run's own token. No model.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { createServer } from 'http'
 import { WatchWork } from './watch-work.ts'
+
+const fixtures = fixtureProcesses()
 process.env.LANES_FLOOD_CONTROL = '0'
 process.env.LANES_RECEIPT_STEPS = '0'                                       // 1.39.0 (WO-129) changes the scheduled receipt; this file's subject runs as 1.38.3 (lanes-wo129 tests it)
 // the scheduler, as the inbox daemon reaches it (POST /lanes/scheduler): every completion is counted here
@@ -577,7 +580,7 @@ test('002k E3 / H4 (model aid kept): a Joey or peer run that declines without lo
 async function mainTurnWith(evIds: string[], joey?: { id: string; text: string }): Promise<{ prompt: string; pid: number; stop: () => Promise<void> }> {
   if (joey) { const meta = { chat_id: '1', message_id: joey.id, user: 'joey_lab' }
     await L.routeEvent({ id: `tg-1-${joey.id}`, source: 'telegram', from: 'joey', text: joey.text, meta, verified: true, notif: { method: 'notifications/claude/channel', params: { content: joey.text, meta } } } as any) }
-  const proc = Bun.spawn(['sleep', '600'])
+  const proc = fixtures.idle()
   const sid = `00000000-0000-4000-8000-${String(proc.pid).padStart(12, '0')}`
   writeFileSync(join(dir, 'main-expected'), sid)
   await L.__mainEvent({ event: 'SessionStart', pid: proc.pid, session_id: sid })

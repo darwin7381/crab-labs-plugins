@@ -3,6 +3,7 @@
 // last-words check as `context`. C04 (u002s-C04-s2-r2-20261119-215937): the turn that took in the last message of a conversation the thread gate stopped
 // answers that peer with no_reply set by the router (PreToolUse mark_no_reply). A fake lane binary and a mesh stub; no model, no network.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -29,8 +30,8 @@ const open = new Set<string>()
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => ['eve', 'cain'],
   notifySession: async (sid: string) => open.has(sid), streamOpen: (sid: string) => open.has(sid), toolsChanged: () => {},
   sendBot: async () => 1, joeyChatId: () => '1' } as any)
-const procs: any[] = []
-afterAll(() => { try { writeFileSync(GO, 'ok') } catch {}; for (const p of procs) { try { p.kill('SIGKILL') } catch {} } L.__setClaudeBin(restore); delete process.env.LANES_FLOOD_CONTROL })
+const fixtures = fixtureProcesses()
+afterAll(() => { try { writeFileSync(GO, 'ok') } catch {}; L.__setClaudeBin(restore); delete process.env.LANES_FLOOD_CONTROL })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 async function until(f: () => boolean, ms = 8000) { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (f()) return true; await sleep(20) } return f() }
 const M = () => L.__main()
@@ -38,7 +39,7 @@ let n = 0, np = 0
 const P = () => `pv-${++np}`
 const mk = (from: string, text: string, extra: object = {}) => ({ id: `mesh-vc-${++n}`, source: 'mesh', from, verified: true, text, meta: {}, notif: { method: 'notifications/claude/channel', params: { content: text, meta: {} } }, ...extra } as any)
 async function startMain() {
-  const p = Bun.spawn(['sleep', '600']); procs.push(p)
+  const p = fixtures.idle()
   const sid = randomUUID(), mcp = `mcp-${p.pid}`
   writeFileSync(join(dir, 'main-expected'), sid); open.add(mcp); L.__noteMcpPid(mcp, p.pid)
   await L.__mainEvent({ event: 'SessionStart', pid: p.pid, session_id: sid, source: 'startup' }); await M().pump()

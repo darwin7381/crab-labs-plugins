@@ -7,6 +7,7 @@
 // (an id per lane item, the card's deadline, the decision's lane / thread / ref); mail-events.ts builds the events the agent-inbox daemon hands the router.
 // The main is a stand-in process whose turns the test drives through the main's hook events (M1 / M2), as lanes-m3-obligations does.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, existsSync, renameSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -86,9 +87,8 @@ const warnings: string[] = []
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: ws, transcriptDir: join(tmp, 'tr'), httpPort: 0,
   log: (level: string, message: string) => { if (level === 'warn') warnings.push(message) }, authOk: () => true, registryNames: () => ['eve'],
   sendBot: async (_c: string, text: string, o: any) => { sent.push({ text, silent: !!o?.silent }); return 9500 + sent.length }, joeyChatId: () => '1' } as any)
-const procs: any[] = []
+const fixtures = fixtureProcesses()
 afterAll(() => { for (const f of [...Object.keys(L.__lanesState().lanes)]) try { writeFileSync(join(tmp, `go-${f}`), 'ok') } catch {}
-  for (const p of procs) try { p.kill('SIGKILL') } catch {}
   tgSrv.close(); L.__setClaudeBin(restore); L.__setMailTool(null); L.__setMeshSend(null)
   for (const k of ['LANES_FLOOD_CONTROL', 'LANES_DECISIONS', 'LANES_DECISION_REPORTER', 'LANES_DEFER_DECISIONS']) delete process.env[k]
   rmSync(ws, { recursive: true, force: true }); rmSync(tmp, { recursive: true, force: true }) })
@@ -136,7 +136,7 @@ const decided = (id: number, decision: string, note: string | null = null) => {
 }
 /** the main: a stand-in process whose running turn took in the items of these events (as M1 binds them) */
 async function mainTurnWith(evIds: string[]): Promise<{ prompt: string; pid: number; sid: string; stop: () => Promise<void> }> {
-  const proc = Bun.spawn(['sleep', '600']); procs.push(proc)
+  const proc = fixtures.idle()
   const sid = `00000000-0000-4000-8000-${String(proc.pid).padStart(12, '0')}`
   writeFileSync(join(dir, 'main-expected'), sid)
   await L.__mainEvent({ event: 'SessionStart', pid: proc.pid, session_id: sid, source: 'startup' })
@@ -515,7 +515,7 @@ test('WO-127 #9: after the main\'s session restarts (/clear: a new session in th
   const { r, m } = await asked('重啟 C？')
   const mt = await mainTurnWith([r.id])
   await mt.stop()                                                                                   // the turn that took the card ended (the hand-over item is done)
-  const proc = Bun.spawn(['sleep', '600']); procs.push(proc)
+  const proc = fixtures.idle()
   const sid = `00000000-0000-4000-8000-${String(proc.pid).padStart(12, '1')}`
   writeFileSync(join(dir, 'main-expected'), sid)
   await L.__mainEvent({ event: 'SessionStart', pid: proc.pid, session_id: sid, source: 'startup' })

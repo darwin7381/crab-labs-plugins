@@ -11,6 +11,7 @@
 // The scheduler is a stand-in that answers as BTCC does (ok | nothing-to-do | failed; 409 once completed) in server.ts schedulerCall's words; the main is a
 // stand-in process driven through its hook events.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -60,10 +61,9 @@ const open = new Set<string>()
 L.lanesInit({ role: 'tg', agent: 'metis', workspaceDir: ws, transcriptDir: join(tmp, 'tr'), httpPort: 0, log: () => {}, authOk: () => true, registryNames: () => ['eve', 'scheduler'],
   notifySession: async (sid: string) => open.has(sid), streamOpen: (sid: string) => open.has(sid), toolsChanged: () => {},
   sendBot: async (_c: string, text: string, o: any) => { sent.push({ text, silent: !!o?.silent }); return 6800 + sent.length }, joeyChatId: () => '1' } as any)
-const procs: any[] = []
+const fixtures = fixtureProcesses()
 const boots: string[] = []
 afterAll(() => { for (const f of Object.keys(L.__lanesState().lanes)) try { writeFileSync(join(tmp, `go-${f}`), 'ok') } catch {}
-  for (const p of procs) try { p.kill('SIGKILL') } catch {}
   schedSrv.close(); L.__setClaudeBin(restore)
   for (const k of ['LANES_FLOOD_CONTROL', 'LANES_RECEIPT_RESTORE']) delete process.env[k]
   for (const d of boots) { Bun.spawnSync(['pkill', '-f', d]); rmSync(d, { recursive: true, force: true }) }
@@ -94,7 +94,7 @@ async function end(r: Run): Promise<void> {
 }
 const call = (r: Run, name: string, a: object) => L.callLaneTool(r.tok, name, a)
 async function mainUp(): Promise<{ pid: number; hook: (event: string, o?: object) => Promise<any>; kill: () => Promise<void> }> {
-  const p = Bun.spawn(['sleep', '600']); procs.push(p)
+  const p = fixtures.idle()
   const sid = randomUUID(); writeFileSync(join(dir, 'main-expected'), sid); open.add(`mcp-${p.pid}`); L.__noteMcpPid(`mcp-${p.pid}`, p.pid)
   const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: p.pid, session_id: sid, ...o } as any)
   await hook('SessionStart', { source: 'startup' })

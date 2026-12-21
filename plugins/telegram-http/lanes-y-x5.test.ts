@@ -5,11 +5,14 @@
 // The macOS half is verified ONLY against recorded output: the lsof / ps shapes below were captured on a fleet Mac (macOS, 2026-11-23; home paths
 // redacted, pids as recorded, the tg daemon on 17631). The Linux half runs on this machine's real /proc. No model, no network beyond loopback.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { createServer, type Socket } from 'net'
 import { darwinFacts, linuxFacts, lsofPeerPid, psFirstLine, psRows, sessionPidsOf, procFactsFor, type Run } from './lanes-proc.ts'
+
+const fixtures = fixtureProcesses()
 
 // ---- recorded on a Mac: `lsof -nP -w -iTCP:60610 -sTCP:ESTABLISHED -Fpn` (the channel bot's claude → its tg daemon): both ends of the connection
 const LSOF_60610 = 'p37551\nf17\nn127.0.0.1:60610->127.0.0.1:17631\np63212\nf11\nn127.0.0.1:17631->127.0.0.1:60610\n'
@@ -116,8 +119,8 @@ const logs: string[] = []
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 17631, log: (_l: string, m: string) => logs.push(m), authOk: () => false, registryNames: () => [],
   sendBot: async () => 1, joeyChatId: () => '1' } as any)
 const was = L.__setProcFacts(darwinFacts(fakeRun))
-const sleeper = Bun.spawn(['sleep', '30'])
-afterAll(() => { L.__setProcFacts(was); sleeper.kill('SIGKILL') })
+const sleeper = fixtures.idle(30)
+afterAll(() => { L.__setProcFacts(was) })
 
 test('002y X-5 (fixtures, macOS output): an MCP session is mapped to its claude process (a hook\'s python walks up to it), once per connection; unknown is asked again', () => {
   calls.length = 0; lsofDown = false

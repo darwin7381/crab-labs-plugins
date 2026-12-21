@@ -2,6 +2,7 @@
 // pushes. lanes' main-wall-up / main-wall-down then go to the lanes ledger only (LanesDeps.wallNoticeOwned); without it, or when it says no, they
 // are pushed as before. The wall records (M2) are not touched. mainHeldCount: what M1 holds for the main (the enter alert's count).
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -17,14 +18,14 @@ L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, 
   sendBot: async (_c: string, text: string) => { sent.push(text); return 300 + sent.length }, joeyChatId: () => '1',
   wallNoticeOwned: (rule: string, m: { kind: string | null }) => { asked.push({ rule, kind: m.kind }); return owned } } as any)
 L.__setWallProbe(3_600_000)
-const procs: any[] = []
-afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } L.__setWallProbe(300_000) })
+const fixtures = fixtureProcesses()
+afterAll(() => { L.__setWallProbe(300_000) })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 const M = () => L.__main()
 const ledger = (): any[] => { try { return readFileSync(join(dir, 'ledger.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) } catch { return [] } }
 let nj = 0, np = 0
 async function startMain() {
-  const p = Bun.spawn(['sleep', '600']); procs.push(p)
+  const p = fixtures.idle()
   const sid = randomUUID(), g = { pid: p.pid, sid, proc: p, mcp: `mcp-${p.pid}` }
   writeFileSync(join(dir, 'main-expected'), sid)
   open.add(g.mcp); L.__noteMcpPid(g.mcp, g.pid)

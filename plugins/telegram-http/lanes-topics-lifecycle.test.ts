@@ -3,6 +3,7 @@
 // /lanes close, or, when a run was going, at that run's end) its topic gets the ✅ icon and one closing line; it is never deleted. A message typed later
 // in the finished topic goes to the main, and the main's answer lands in that topic.
 import { afterEach, test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, writeFileSync, chmodSync, readFileSync, existsSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -38,8 +39,8 @@ const deps = { role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir,
   topicDone: async (chat: string, thread: number) => { done.push({ chat, thread }); return 'the icon was set to ✅' } } as any
 L.lanesInit(deps)
 L.__setMainConnected('mcp-main')
-const procs: any[] = []
-afterAll(() => { try { writeFileSync(GO, 'ok') } catch {}; L.__setClaudeBin(restore); for (const p of procs) try { p.kill('SIGKILL') } catch {}
+const fixtures = fixtureProcesses()
+afterAll(() => { try { writeFileSync(GO, 'ok') } catch {}; L.__setClaudeBin(restore);
   for (const k of ['LANES_FLOOD_CONTROL', 'LANES_CLOSE_GRACE_MS', 'LANES_TOPIC_SWEEP_MS']) delete process.env[k] })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 async function until(f: () => boolean, ms = 8000) { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (f()) return true; await sleep(20) } return f() }
@@ -93,7 +94,7 @@ test('Joey types in the finished topic later: it goes to the main, and the main\
     notif: { method: 'notifications/claude/channel', params: { content: '這份月報還要加圖表', meta } } } as any)
   expect(d.target).toBe('main')
   expect(L.targetTopic({ chat: '1', replyTo: '880', turn: true })).toBe(7401)
-  const proc = Bun.spawn(['sleep', '600']); procs.push(proc)
+  const proc = fixtures.idle()
   const sid = `00000000-0000-4000-8000-${String(proc.pid).padStart(12, '0')}`
   writeFileSync(join(dir, 'main-expected'), sid)
   await L.__mainEvent({ event: 'SessionStart', pid: proc.pid, session_id: sid })

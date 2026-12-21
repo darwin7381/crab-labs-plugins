@@ -9,6 +9,7 @@
 //   6 switched off: no GET, the delivery as before
 // No transcript, no model, no network (real processes stand in for the main, as in lanes-m2-main).
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -38,14 +39,14 @@ L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, 
   streamOpen: (sid: string) => open.has(sid), sendBot: async () => 1, joeyChatId: () => '1',
   mentions: () => mc.fetchIfOn(), mentionsRead: (posts: string[]) => mc.read(posts) } as any)
 L.__setWallProbe(3_600_000)
-const procs: any[] = []
-afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } L.__setWallProbe(300_000) })
+const fixtures = fixtureProcesses()
+afterAll(() => { L.__setWallProbe(300_000) })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 async function until(fn: () => boolean, ms = 3000): Promise<boolean> { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return true; await sleep(10) } return fn() }
 const M = () => L.__main()
 type Gen = { pid: number; sid: string; proc: any; mcp: string }
 async function startMain(): Promise<Gen> {
-  const p = Bun.spawn(['sleep', '600']); procs.push(p)
+  const p = fixtures.idle()
   const sid = randomUUID()
   writeFileSync(join(dir, 'main-expected'), sid)
   const g = { pid: p.pid, sid, proc: p, mcp: `mcp-${p.pid}` }

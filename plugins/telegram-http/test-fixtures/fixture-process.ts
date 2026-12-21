@@ -53,5 +53,10 @@ export function fixtureProcesses(teardown: (cleanup: () => Promise<void>) => voi
     void p.exited.then(() => { if (!signalGroup(p.pid, 0)) live.delete(p) })
     return p
   }
-  return { spawn, stop }
+  // A real PID for registry and liveness tests. Plain sleep would survive
+  // SIGKILL of the runner for up to ten minutes.
+  function idle(seconds = 600) {
+    return spawn(['-e', `setTimeout(() => {}, ${seconds * 1000})`], { env: {} })
+  }
+  return { spawn, stop, idle }
 }

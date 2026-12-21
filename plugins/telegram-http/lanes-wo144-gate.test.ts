@@ -5,6 +5,7 @@
 // and subject; the subject of a mail-lane action is the mail as the lane saw it). The main is a stand-in process driven through its hook events; Jev is a local
 // stand-in that answers 「same matter」 when the event is about the 週報 (the lab's matter); the mailbox is a stand-in with the lab's two mails.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -80,11 +81,10 @@ const open = new Set<string>()
 L.lanesInit({ role: 'tg', agent: 'lab-relay', workspaceDir: ws, transcriptDir: join(tmp, 'tr'), httpPort: 0, log: (lvl: string, m: string) => { logs.push(`${lvl} ${m}`) },
   authOk: () => true, registryNames: () => ['lab-peer', 'eve'], notifySession: async (sid: string) => open.has(sid), streamOpen: (sid: string) => open.has(sid), toolsChanged: () => {},
   sendBot: async () => 700, joeyChatId: () => '1', mainChat: async () => { chatAsked++; return CHAT } } as any)
-const procs: any[] = []
+const fixtures = fixtureProcesses()
 const ENVS = ['LANES_FLOOD_CONTROL', 'LANES_MAIN_SAME_MATTER', 'LANES_MAIN_CHAT', 'TYPESAFE_BASE_URL', 'TYPESAFE_API_KEY']
 afterAll(() => {
   for (const id of Object.keys(L.__lanesState().lanes)) try { writeFileSync(join(tmp, `end-${id}`), 'END') } catch {}
-  for (const p of procs) try { p.kill('SIGKILL') } catch {}
   jev.stop(true); L.__setClaudeBin(restoreBin); L.__setMailTool(null); L.__setMeshSend(null); for (const k of ENVS) delete process.env[k]
   rmSync(ws, { recursive: true, force: true }); rmSync(tmp, { recursive: true, force: true })
 })
@@ -94,7 +94,7 @@ async function until(f: () => boolean, ms = 10000) { const t0 = Date.now(); whil
 const jsonl = (p: string): any[] => { try { return readFileSync(p, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) } catch { return [] } }
 const M = () => L.__main(), st = () => L.__lanesState()
 async function mainUp(): Promise<{ pid: number; hook: (event: string, o?: object) => Promise<any>; kill: () => Promise<void> }> {
-  const p = Bun.spawn(['sleep', '600']); procs.push(p)
+  const p = fixtures.idle()
   const sid = randomUUID(); writeFileSync(join(dir, 'main-expected'), sid); open.add(`mcp-${p.pid}`); L.__noteMcpPid(`mcp-${p.pid}`, p.pid)
   const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: p.pid, session_id: sid, ...o } as any)
   await hook('SessionStart', { source: 'startup' })

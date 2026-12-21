@@ -3,6 +3,7 @@
 // the rule the lane stop applies), mark_no_reply, and what the main's reply and send_to_agent meet all read it. A handed peer answer is also met by a
 // later reply to that request, and is due like a promised one. Each test names the path and the gap of DUTY-INVENTORY.md. No model, no network.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -18,13 +19,13 @@ const open = new Set<string>(), sent: string[] = []
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => ['eve', 'cain'],
   notifySession: async (sid: string) => open.has(sid), streamOpen: (sid: string) => open.has(sid), toolsChanged: () => {},
   sendBot: async (_c: string, text: string) => { sent.push(text); return 4000 + sent.length }, joeyChatId: () => '1' } as any)
-const procs: any[] = []
-afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } delete process.env.LANES_FLOOD_CONTROL })
+const fixtures = fixtureProcesses()
+afterAll(() => { delete process.env.LANES_FLOOD_CONTROL })
 const M = () => L.__main(), E = () => L.__events()
 let np = 0
 const P = () => `pw-${++np}`
 async function startMain() {
-  const p = Bun.spawn(['sleep', '600']); procs.push(p)
+  const p = fixtures.idle()
   const sid = randomUUID(), mcp = `mcp-${p.pid}`
   writeFileSync(join(dir, 'main-expected'), sid); open.add(mcp); L.__noteMcpPid(mcp, p.pid)
   await L.__mainEvent({ event: 'SessionStart', pid: p.pid, session_id: sid, source: 'startup' }); await M().pump()

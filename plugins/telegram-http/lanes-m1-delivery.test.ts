@@ -2,6 +2,7 @@
 // was bound to ends with Stop. The failures of class A (002j–002n) are played here through the main's own hook events (what main-hook.py posts to
 // /lanes/main-event) against real processes that stand in for the main (`sleep`, killed with SIGKILL). No transcript, no model, no network.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, existsSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -18,8 +19,8 @@ const deps: any = { role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir:
   streamOpen: (sid: string) => open.has(sid), sendBot: async (_c: string, text: string) => { sent.push(text); return 100 + sent.length }, joeyChatId: () => '1' }
 L.lanesInit(deps)
 L.__setWallProbe(3_600_000)                                   // the probe never fires by itself here: tests take the wall down
-const procs: any[] = []
-afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } L.__setWallProbe(300_000) })
+const fixtures = fixtureProcesses()
+afterAll(() => { L.__setWallProbe(300_000) })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 const journal = (): any[] => readFileSync(join(dir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
 const linesOf = (rec: string, id: string) => journal().filter(l => l.rec === rec && l.id === id)
@@ -28,7 +29,7 @@ let np = 0
 type Gen = { pid: number; sid: string; proc: any; mcp: string }
 /** a process that stands in for the main: its SessionStart (accepted: the keeper's main-expected) and its open MCP stream */
 async function startMain(sid = randomUUID()): Promise<Gen> {
-  const proc = Bun.spawn(['sleep', '600']); procs.push(proc)
+  const proc = fixtures.idle()
   writeFileSync(join(dir, 'main-expected'), sid)
   const g = { pid: proc.pid, sid, proc, mcp: `mcp-${proc.pid}` }
   open.add(g.mcp); L.__noteMcpPid(g.mcp, g.pid)

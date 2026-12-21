@@ -8,6 +8,7 @@
 // The lane process is a stand-in: it prints the stream-json lines the test hands it, runs the lane's steering hook (lane-steer-hook.py) at a "tool
 // boundary" when told, and ends when told. The main is a stand-in process driven through its hook events.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, existsSync, renameSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -55,10 +56,9 @@ L.__setMailTool(async b => { const id = b.name === 'decide_later' ? ++mailId : 0
 L.lanesInit({ role: 'tg', agent: 'prometheus', workspaceDir: ws, transcriptDir: join(tmp, 'tr'), httpPort: 0, log: () => {}, authOk: () => true, registryNames: () => ['eve', 'scheduler'],
   notifySession: async (sid: string) => open.has(sid), streamOpen: (sid: string) => open.has(sid), toolsChanged: () => {},
   sendBot: async (_c: string, text: string, o: any) => { sent.push({ text, silent: !!o?.silent }); return 900 + sent.length }, joeyChatId: () => '1' } as any)
-const procs: any[] = []
+const fixtures = fixtureProcesses()
 const ENVS = ['LANES_FLOOD_CONTROL', 'LANES_INCIDENT_MERGE', 'LANES_INCIDENT_WINDOW_S', 'LANES_RUN_CONTEXT', 'LANES_PROD_CHANGE', 'LANES_BOUNDARY_CARD', 'LANES_BLOCK_FACTS', 'LANES_RECEIPT_STEPS']
 afterAll(() => { for (const f of Object.keys(L.__lanesState().lanes)) try { writeFileSync(join(tmp, `go-${f}`), 'END') } catch {}
-  for (const p of procs) try { p.kill('SIGKILL') } catch {}
   L.__setClaudeBin(restore); L.__setMailTool(null); for (const k of ENVS) delete process.env[k]
   rmSync(ws, { recursive: true, force: true }); rmSync(tmp, { recursive: true, force: true }) })
 
@@ -113,7 +113,7 @@ const bash = (command: string, result = 'ok'): string => { const id = `tu-wo132-
 const call = (r: Run, name: string, a: object) => L.callLaneTool(r.tok, name, a)
 /** the main: a stand-in process registered as this agent's main, its Telegram stream open (an idle main is offered items) */
 async function mainUp(): Promise<{ pid: number; hook: (event: string, o?: object) => Promise<any>; kill: () => Promise<void> }> {
-  const p = Bun.spawn(['sleep', '600']); procs.push(p)
+  const p = fixtures.idle()
   const sid = randomUUID(); writeFileSync(join(dir, 'main-expected'), sid); open.add(`mcp-${p.pid}`); L.__noteMcpPid(`mcp-${p.pid}`, p.pid)
   const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: p.pid, session_id: sid, ...o } as any)
   await hook('SessionStart', { source: 'startup' })

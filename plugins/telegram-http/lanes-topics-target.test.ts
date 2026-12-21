@@ -3,6 +3,7 @@
 // the journal too, so it survives a restart); else, for the main's reply, the one topic every Telegram item of its turn is in; else no topic.
 // Measured 11-23: a message is inside a topic only when it carries message_thread_id (reply_parameters alone lands outside).
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -15,8 +16,8 @@ const deps = { role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir,
   sendBot: async () => 1, joeyChatId: () => '1' } as any
 L.lanesInit(deps)
 L.__setClaudeBin(join(import.meta.dir, 'test-fixtures', 'no-claude.sh'))
-const procs: any[] = []
-afterAll(() => { for (const p of procs) try { p.kill('SIGKILL') } catch {}; delete process.env.LANES_FLOOD_CONTROL })
+const fixtures = fixtureProcesses()
+afterAll(() => { delete process.env.LANES_FLOOD_CONTROL })
 
 /** Joey's message `mid` (chat 1), in `topic` or outside topics, as server.ts hands it to the router */
 async function joey(mid: number, text: string, topic?: number) {
@@ -27,7 +28,7 @@ async function joey(mid: number, text: string, topic?: number) {
 const itemsOf = (mids: number[]) => L.__main().items(r => r.kind !== 'digest' && mids.map(m => `tg-1-${m}`).includes(String(r.event))).map(r => r.id)
 /** a main turn whose bound items are Joey's messages `mids` */
 async function turn(prompt: string, mids: number[], f: () => void | Promise<void>) {
-  const proc = Bun.spawn(['sleep', '600']); procs.push(proc)
+  const proc = fixtures.idle()
   const sid = `00000000-0000-4000-8000-${String(proc.pid).padStart(12, '0')}`
   writeFileSync(join(dir, 'main-expected'), sid)
   await L.__mainEvent({ event: 'SessionStart', pid: proc.pid, session_id: sid })

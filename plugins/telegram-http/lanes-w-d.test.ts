@@ -3,6 +3,7 @@
 // `scheduled` and owes its receipt). A receipt handed to the main is met when the main completes the run (its ./bin/btcc-receipt call, seen at
 // PostToolUse). The tg daemon's /lanes/ routes run behind a real HTTP server; a stand-in main process. Each test names the path and the gap.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -27,10 +28,10 @@ const idir = mkdtempSync(join(tmpdir(), 'lanes-w-d-inbox-'))
 process.env.LANES_DIR = idir
 I.lanesInit({ role: 'inbox', agent: 'adam', workspaceDir: idir, transcriptDir: idir, httpPort: 0, log: () => {}, authOk: () => true, registryNames: () => ['eve'] } as any)
 process.env.LANES_DIR = dir
-const procs: any[] = []
-afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } srv.close(); delete process.env.LANES_FLOOD_CONTROL })
+const fixtures = fixtureProcesses()
+afterAll(() => { srv.close(); delete process.env.LANES_FLOOD_CONTROL })
 const M = () => L.__main(), E = () => L.__events()
-const p = Bun.spawn(['sleep', '600']); procs.push(p)
+const p = fixtures.idle()
 const sid = randomUUID(); writeFileSync(join(dir, 'main-expected'), sid); open.add(`mcp-${p.pid}`); L.__noteMcpPid(`mcp-${p.pid}`, p.pid)
 await L.__mainEvent({ event: 'SessionStart', pid: p.pid, session_id: sid, source: 'startup' })
 const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: p.pid, session_id: sid, ...o } as any)

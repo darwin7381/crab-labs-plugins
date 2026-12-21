@@ -9,6 +9,7 @@
 // The router runs in this process: a real OnsenClient against a stand-in Onsen (a fake fetch), a stand-in lane binary that records each run's argv (and waits
 // for the test when told to), a stand-in Jev, the mailbox and the mesh stubbed, the main a stand-in process driven through its hook events.
 import { test, expect, afterAll, describe } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, mkdirSync, copyFileSync, readFileSync, writeFileSync, chmodSync, rmSync, existsSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -107,11 +108,10 @@ L.lanesInit({ role: 'tg', agent: AGENT, workspaceDir: ws, transcriptDir: tmp, ht
   notifySession: async (sid: string) => open.has(sid), streamOpen: (sid: string) => open.has(sid), toolsChanged: () => {},
   sendBot: async (_c: string, text: string) => { toJoey.push(text); return 8000 + toJoey.length }, joeyChatId: () => JOEY,
   mainChat: (a: any, o: any) => oc.queryHistory(a, 'hook', o) } as any)
-const procs: any[] = []
+const fixtures = fixtureProcesses()
 afterAll(() => {
   try { rmSync(HOLD) } catch {}
   for (const id of Object.keys(L.__lanesState().lanes)) try { writeFileSync(join(tmp, `end-${id}`), 'END') } catch {}
-  for (const p of procs) try { p.kill('SIGKILL') } catch {}
   jev.stop(true); L.__setClaudeBin(restoreBin); L.__setMailTool(null); L.__setMeshSend(null)
   for (const k of ['LANES_FLOOD_CONTROL', 'TYPESAFE_BASE_URL', 'TYPESAFE_API_KEY', 'LANES_MAIN_DOING_NEWEST_MIN', 'LANES_MAIN_DOING_NEWEST', 'LANES_REFUSAL_HOLD']) delete process.env[k]
   rmSync(ws, { recursive: true, force: true }); rmSync(tmp, { recursive: true, force: true })
@@ -429,7 +429,7 @@ describe('3. main_doing takes the newest', () => {
   test('a turn longer than the threshold that switched matters: the gate\'s Jev payload carries the open tool, the latest reply to Joey and the focus card (the new matter), not the turn\'s first message', async () => {
     process.env.LANES_MAIN_DOING_NEWEST_MIN = '0.05'                                                   // 3 s stands for the 10 minutes
     try {
-      const p = Bun.spawn(['sleep', '600']); procs.push(p)
+      const p = fixtures.idle()
       const sid = randomUUID(); writeFileSync(join(dir, 'main-expected'), sid); open.add(`mcp-${p.pid}`); L.__noteMcpPid(`mcp-${p.pid}`, p.pid)
       const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: p.pid, session_id: sid, ...o } as any)
       await hook('SessionStart', { source: 'startup' })
@@ -532,7 +532,7 @@ describe('4. a lane\'s form_close: reflex and mail lanes only, gated, recorded',
   })
 
   test('the same-matter gate: the main\'s turn is on the 週報, a lane closing the 週報 form is refused (Jev asked about the form), another form goes; after the main\'s turn the refusal holds until handoff_main', async () => {
-    const p = Bun.spawn(['sleep', '600']); procs.push(p)
+    const p = fixtures.idle()
     const sid = randomUUID(); writeFileSync(join(dir, 'main-expected'), sid); open.add(`mcp-${p.pid}`); L.__noteMcpPid(`mcp-${p.pid}`, p.pid)
     const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: p.pid, session_id: sid, ...o } as any)
     await hook('SessionStart', { source: 'startup' })

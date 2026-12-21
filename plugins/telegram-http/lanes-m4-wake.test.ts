@@ -2,6 +2,7 @@
 // that item. Everything else is information and rides the next offer or pull (the digest). The failures of class C (002b, 002d, 002m aid c, 002n E02,
 // inv C(4)) are played here with a stand-in main process (its hook events) and a lane script. No model, no network.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -36,13 +37,13 @@ L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, 
   notifySession: async (sid: string, notif: any) => { if (!open.has(sid)) return false; offers.push(notif); return true }, streamOpen: (sid: string) => open.has(sid),
   sendBot: async (_c: string, text: string) => { sent.push(text); return 100 + sent.length }, joeyChatId: () => '1' } as any)
 L.__setWallProbe(3_600_000)
-const procs: any[] = []
-afterAll(() => { schedSrv.close(); try { writeFileSync(GO, 'ok') } catch {}; for (const p of procs) { try { p.kill('SIGKILL') } catch {} } L.__setClaudeBin(restore); L.__setWallProbe(300_000); delete process.env.LANES_FLOOD_CONTROL; delete process.env.LANES_RECEIPT_STEPS })
+const fixtures = fixtureProcesses()
+afterAll(() => { schedSrv.close(); try { writeFileSync(GO, 'ok') } catch {}; L.__setClaudeBin(restore); L.__setWallProbe(300_000); delete process.env.LANES_FLOOD_CONTROL; delete process.env.LANES_RECEIPT_STEPS })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 async function until(f: () => boolean, ms = 8000) { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (f()) return true; await sleep(20) } return f() }
 const journal = (): any[] => readFileSync(join(dir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
 const M = () => L.__main()
-const sid = randomUUID(), proc = Bun.spawn(['sleep', '600']); procs.push(proc)
+const sid = randomUUID(), proc = fixtures.idle()
 const g = { pid: proc.pid, mcp: `mcp-${proc.pid}` }
 writeFileSync(join(dir, 'main-expected'), sid)
 open.add(g.mcp); L.__noteMcpPid(g.mcp, g.pid)

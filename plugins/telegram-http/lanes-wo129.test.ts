@@ -8,6 +8,7 @@
 // ends with the steps line when steps were not done. The tests follow the ticket's acceptance list (1-9). The scheduler is a stand-in that records
 // completions; the guard hook runs as a real process against the daemon's /lane-receipt; the main is a stand-in process driven through its hook events.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -51,9 +52,8 @@ L.lanesInit({ role: 'tg', agent: 'atlas', workspaceDir: ws, transcriptDir: join(
   sendBot: async (_c: string, text: string, o: any) => { sent.push({ text, silent: !!o?.silent }); return 2000 + sent.length }, joeyChatId: () => '1' } as any)
 const laneSrv = createServer(async (req, res) => { if (!(await L.handleLanesHttp(new URL(req.url ?? '/', 'http://127.0.0.1'), req, res))) res.writeHead(404).end() })
 await new Promise<void>(r => laneSrv.listen(0, '127.0.0.1', () => r()))
-const procs: any[] = []
+const fixtures = fixtureProcesses()
 afterAll(() => { for (const f of Object.keys(L.__lanesState().lanes)) try { writeFileSync(join(tmp, `go-${f}`), 'ok') } catch {}
-  for (const p of procs) try { p.kill('SIGKILL') } catch {}
   schedSrv.close(); laneSrv.close(); L.__setClaudeBin(restore); L.__setMeshSend(null)
   for (const k of ['LANES_FLOOD_CONTROL', 'LANES_RECEIPT_STEPS']) delete process.env[k]
   rmSync(ws, { recursive: true, force: true }); rmSync(tmp, { recursive: true, force: true }) })
@@ -94,7 +94,7 @@ async function guard(r: Run, command: string): Promise<string | null> {
   return raw.trim() ? JSON.parse(raw).hookSpecificOutput.permissionDecisionReason : null
 }
 async function mainUp(): Promise<{ pid: number; hook: (event: string, o?: object) => Promise<any>; kill: () => Promise<void> }> {
-  const p = Bun.spawn(['sleep', '600']); procs.push(p)
+  const p = fixtures.idle()
   const sid = randomUUID(); writeFileSync(join(dir, 'main-expected'), sid); open.add(`mcp-${p.pid}`); L.__noteMcpPid(`mcp-${p.pid}`, p.pid)
   const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: p.pid, session_id: sid, ...o } as any)
   await hook('SessionStart', { source: 'startup' })

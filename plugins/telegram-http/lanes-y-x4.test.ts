@@ -2,8 +2,9 @@
 // the cut turn, answered or not. Joey's 2013 was answered at t=1388.88 (msg 2014; its event's Joey line met, ref 2014), the /restart came at 1389.42,
 // and the notice (msg 2017) still told him 「重啟時它正在處理的 1 則訊息不會自動交給新的主線：昨天（2026-11-12）新進了幾張工單？。還要處理的話請再說一次」.
 // The notice lists only messages whose Joey line is still owed. A targeted reply goes to the new main for review,
-// while an unquoted answer needs no handoff. The main is a `sleep` process; no model.
-import { test, expect, afterAll } from 'bun:test'
+// while an unquoted answer needs no handoff. The main is an idle process; no model.
+import { test, expect } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -18,13 +19,12 @@ const open = new Set<string>(), sent: string[] = []
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => ['eve'],
   notifySession: async (sid: string) => open.has(sid), streamOpen: (sid: string) => open.has(sid), toolsChanged: () => {},
   sendBot: async (_c: string, text: string) => { sent.push(text); return 2100 + sent.length }, joeyChatId: () => '1' } as any)
-const procs: any[] = []
-afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } })
+const fixtures = fixtureProcesses()
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 const M = () => L.__main()
 type Gen = { pid: number; sid: string; proc: any; mcp: string }
 async function startMain(): Promise<Gen> {
-  const p = Bun.spawn(['sleep', '600']); procs.push(p)
+  const p = fixtures.idle()
   const g = { pid: p.pid, sid: randomUUID(), proc: p, mcp: `mcp-${p.pid}` }
   writeFileSync(join(dir, 'main-expected'), g.sid)
   open.add(g.mcp); L.__noteMcpPid(g.mcp, g.pid)

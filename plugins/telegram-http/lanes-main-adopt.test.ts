@@ -1,6 +1,7 @@
 // 1.53.1 (Mnemosyne #12058, Chiron #12069): a main whose SessionStart never reached the daemon is adopted on its next hook event when its session is
 // the registered one (main-expected); a different session is not adopted, and a live gen of another process is not replaced by a non-SessionStart event.
-import { test, expect, afterAll } from 'bun:test'
+import { test, expect } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -14,9 +15,8 @@ const open = new Set<string>()
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => ['eve'],
   notifySession: async (sid: string) => open.has(sid), streamOpen: (sid: string) => open.has(sid), toolsChanged: () => {},
   sendBot: async () => 301, joeyChatId: () => '1' } as any)
-const procs: any[] = []
-afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } })
-function proc(): number { const p = Bun.spawn(['sleep', '600']); procs.push(p); return p.pid }
+const fixtures = fixtureProcesses()
+function proc(): number { const p = fixtures.idle(); return p.pid }
 const M = () => L.__main()
 
 test('a registered session whose SessionStart was missed is adopted on its next hook event; another session is not; a live gen is not replaced', async () => {

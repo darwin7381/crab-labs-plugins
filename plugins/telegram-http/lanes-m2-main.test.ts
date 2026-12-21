@@ -2,6 +2,7 @@
 // events (/lanes/main-event) and one kill -0. The failures of class D (and the main half of L) of 002f–002n are played through those signals, with real
 // processes standing in for the main. The registration context (the main-only rules) is checked here too. No transcript, no model, no network.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, existsSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -22,16 +23,16 @@ L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, 
   mainPicker: { capture: async () => pane.text, detect: (p: string) => /limit/.test(p) ? { key: 'generic-1', title: 'limit', options: ['Wait here, then continue automatically', 'Upgrade your plan'] } : null,
     drive: async () => { pane.drives++; return 'ok' as const }, rearm: () => {} }, usageWall: () => uwMode } as any)
 L.__setWallProbe(3_600_000)
-const procs: any[] = []
+const fixtures = fixtureProcesses()
 const stuck0 = MAIN_STUCK_MS
 const lease0 = OFFER_LEASE_MS
-afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } __setMainStuckMs(stuck0); L.__setWallProbe(300_000) })
+afterAll(() => { __setMainStuckMs(stuck0); L.__setWallProbe(300_000) })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 const journal = (): any[] => readFileSync(join(dir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
 const mainLines = (pid: number) => journal().filter(l => l.rec === 'main' && l.id === String(pid))
 const M = () => L.__main()
 type Gen = { pid: number; sid: string; proc: any; mcp: string }
-function proc(): { proc: any; pid: number } { const p = Bun.spawn(['sleep', '600']); procs.push(p); return { proc: p, pid: p.pid } }
+function proc(): { proc: any; pid: number } { const p = fixtures.idle(); return { proc: p, pid: p.pid } }
 async function startMain(sid = randomUUID(), expected = true): Promise<Gen & { r: any }> {
   const { proc: p, pid } = proc()
   if (expected) writeFileSync(join(dir, 'main-expected'), sid)

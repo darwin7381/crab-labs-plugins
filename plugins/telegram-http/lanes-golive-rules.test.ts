@@ -1,7 +1,8 @@
 // lanes-golive (Chiron, knowledge/line8-delivery-20261122/report.md): a SessionStart hook's context reached the conversation in only 25 of 334 resumes
 // (startup, clear and compact do get it). A lanes main is started with --resume <id>, so its main-only rules (mainContext) go with the session's first
 // prompt instead (UserPromptSubmit: a typed prompt or a delivered item), once per session, and again after a compaction. Registration stays at SessionStart.
-import { test, expect, afterAll } from 'bun:test'
+import { test, expect } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -12,11 +13,10 @@ const dir = mkdtempSync(join(tmpdir(), 'lanes-golive-rules-'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json', join(dir, 'router.json'))
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, authOk: () => false, sendBot: async () => 1, joeyChatId: () => '1' } as any)
-const procs: any[] = []
-afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } })
+const fixtures = fixtureProcesses()
 const RULES = '你是 adam 的主線'
 async function main(source: string) {
-  const proc = Bun.spawn(['sleep', '600']); procs.push(proc)
+  const proc = fixtures.idle()
   const sid = randomUUID(); writeFileSync(join(dir, 'main-expected'), sid)
   const r = await L.__mainEvent({ event: 'SessionStart', pid: proc.pid, session_id: sid, source })
   return { r, ev: (event: string, o: object = {}) => L.__mainEvent({ event, pid: proc.pid, session_id: sid, ...o }) }

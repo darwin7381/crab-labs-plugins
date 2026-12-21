@@ -8,6 +8,7 @@
 // Played through the main's own hook events (what main-hook.py posts) against real processes standing in for the main (`sleep`, killed with SIGKILL) and
 // real transcript files: "genuine output after the binding" is liveness.ts's predicate, read from the file the hook names.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, appendFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -29,8 +30,8 @@ L.lanesInit(deps)
 const processCutLine = '〔這一則你做到一半被打斷了（對話結束）：先看已經做了什麼，接著做沒做完的；已經送出去的回覆和已經做完的動作不要重做。〕'
 const WALL = 3_600_000                                         // LANES_WALL_PROBE_MS here: the wall's base, which a failed turn's backoff derives from
 L.__setWallProbe(WALL)
-const procs: any[] = []
-afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } L.__setWallProbe(300_000) })
+const fixtures = fixtureProcesses()
+afterAll(() => { L.__setWallProbe(300_000) })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 const journal = (): any[] => readFileSync(join(dir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
 const linesOf = (rec: string, id: string) => journal().filter(l => l.rec === rec && l.id === id)
@@ -46,7 +47,7 @@ const P = () => `p201-${++np}`
 type Gen = { pid: number; sid: string; proc: any; mcp: string; tr: string }
 /** a process that stands in for the main: its SessionStart names its transcript (as Claude Code's hook input does) and its MCP stream is open */
 async function startMain(): Promise<Gen> {
-  const proc = Bun.spawn(['sleep', '600']); procs.push(proc)
+  const proc = fixtures.idle()
   const sid = randomUUID(), tr = join(dir, `${sid}.jsonl`)
   writeFileSync(join(dir, 'main-expected'), sid)
   writeFileSync(tr, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: 'session start' } }) + '\n')

@@ -3,6 +3,7 @@
 // per episode with the queued count, cleared by the next delivery; and the main's wall is an episode of the agent: a gen that ended walled hands it to the
 // next gen, whose first final Stop tells Joey it is over. Stand-in main processes; each test names the path and the gap of DUTY-INVENTORY.md.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -19,13 +20,13 @@ L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, 
   sendBot: async (_c: string, text: string) => { sent.push(text); return 5000 + sent.length }, joeyChatId: () => '1' } as any)
 L.__setWallProbe(3_600_000)
 const was = MAIN_STUCK_MS
-const procs: any[] = []
-afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } __setMainStuckMs(was); L.__setWallProbe(300_000); delete process.env.LANES_FLOOD_CONTROL })
+const fixtures = fixtureProcesses()
+afterAll(() => { __setMainStuckMs(was); L.__setWallProbe(300_000); delete process.env.LANES_FLOOD_CONTROL })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 const M = () => L.__main()
 type Gen = { pid: number; sid: string; proc: any; mcp: string }
 async function startMain(stream = true): Promise<Gen> {
-  const proc = Bun.spawn(['sleep', '600']); procs.push(proc)
+  const proc = fixtures.idle()
   const sid = randomUUID(), g = { pid: proc.pid, sid, proc, mcp: `mcp-${proc.pid}` }
   writeFileSync(join(dir, 'main-expected'), sid)
   if (stream) open.add(g.mcp)

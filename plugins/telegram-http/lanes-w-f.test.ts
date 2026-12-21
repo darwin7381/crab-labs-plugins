@@ -3,6 +3,7 @@
 // reply_agent and notify_joey, the main's send_to_agent and Telegram reply) and puts a promise on the event's M3 record, not only the ledger; and the C16
 // claims check runs on the main's send_to_agent as on its reply. Jev is a local stand-in; a waiting lane script; no model. Each test names its path and gap.
 import { test, expect, beforeAll, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -40,8 +41,8 @@ L.__setMeshSend(async b => { meshOut.push(b); return { text: `sent to ${b.to}`, 
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, authOk: (a: string | undefined) => a === 'Bearer t0k', registryNames: () => ['eve'],
   sendBot: async (_c: string, text: string, o: any) => { sent.push({ text, silent: !!o?.silent }); return 6100 + sent.length }, joeyChatId: () => '1' } as any)
 L.__setMainConnected('mcp-main')
-const procs: any[] = []
-afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } try { writeFileSync(GO, 'ok') } catch {}; L.__setClaudeBin(restore); jev.stop(true); delete process.env.TYPESAFE_BASE_URL; delete process.env.TYPESAFE_API_KEY
+const fixtures = fixtureProcesses()
+afterAll(() => { try { writeFileSync(GO, 'ok') } catch {}; L.__setClaudeBin(restore); jev.stop(true); delete process.env.TYPESAFE_BASE_URL; delete process.env.TYPESAFE_API_KEY
   delete process.env.LANES_FLOOD_CONTROL; delete process.env.LANES_PEER_DISCLOSURE_CHECK })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 async function until(f: () => boolean, ms = 6000) { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (f()) return true; await sleep(20) } return f() }
@@ -98,7 +99,7 @@ const outbound = async (b: object) => {
   await L.handleLanesHttp(new URL('http://127.0.0.1/lanes/outbound'), req, res)
 }
 async function mainTurnWith(evIds: string[]) {
-  const proc = Bun.spawn(['sleep', '600'], { stdout: 'ignore', stderr: 'ignore' }); procs.push(proc)
+  const proc = fixtures.idle()
   const sid = `00000000-0000-4000-8000-${String(proc.pid).padStart(12, '0')}`
   writeFileSync(join(dir, 'main-expected'), sid)
   await L.__mainEvent({ event: 'SessionStart', pid: proc.pid, session_id: sid })

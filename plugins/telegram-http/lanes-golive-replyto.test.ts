@@ -3,9 +3,12 @@
 // (the hand-over item carries the lane's text, not Joey's message), so the Joey line stayed owed: the Stop check held the turn and the main sent Joey
 // the same answer again without reply_to. A reply that quotes the event's own Telegram message meets that event's Joey line.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+
+const fixtures = fixtureProcesses()
 process.env.LANES_FLOOD_CONTROL = '0'
 const L = await import('./lanes.ts?golive-replyto') as typeof import('./lanes.ts')
 const dir = mkdtempSync(join(tmpdir(), 'lanes-golive-replyto-'))
@@ -46,7 +49,7 @@ test('the main quotes Joey\'s own message (reply_to) while its turn carries the 
   writeFileSync(GO, 'ok'); expect(await until(() => !L.__runTok(b.lane!))).toBe(true); await sleep(40)
   expect(joeyOb(id).state).toBe('handed')
   // a main whose turn has the hand-over item bound (not Joey's message)
-  const proc = Bun.spawn(['sleep', '600'])
+  const proc = fixtures.idle()
   const sid = `00000000-0000-4000-8000-${String(proc.pid).padStart(12, '0')}`
   writeFileSync(join(dir, 'main-expected'), sid)
   await L.__mainEvent({ event: 'SessionStart', pid: proc.pid, session_id: sid })

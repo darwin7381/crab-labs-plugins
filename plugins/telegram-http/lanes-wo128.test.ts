@@ -8,6 +8,7 @@
 // the events the agent-inbox daemon hands the router; the main is a stand-in process whose Telegram stream is open (an idle main is offered items: that
 // offer is a wake) and whose turns the test drives through its hook events.
 import { beforeEach, test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -77,9 +78,8 @@ const offers: any[] = []
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: ws, transcriptDir: join(tmp, 'tr'), httpPort: 0, log: () => {}, authOk: () => true, registryNames: () => ['eve'],
   notifySession: async (sid: string, notif: any) => { if (!open.has(sid)) return false; offers.push(notif); return true }, streamOpen: (sid: string) => open.has(sid), toolsChanged: () => {},
   sendBot: async (_c: string, text: string, o: any) => { sent.push({ text, silent: !!o?.silent }); return 9600 + sent.length }, joeyChatId: () => '1' } as any)
-const procs: any[] = []
+const fixtures = fixtureProcesses()
 afterAll(() => { for (const f of Object.keys(L.__lanesState().lanes)) try { writeFileSync(join(tmp, `go-${f}`), 'ok') } catch {}
-  for (const p of procs) try { p.kill('SIGKILL') } catch {}
   L.__setClaudeBin(restore); L.__setMailTool(null); L.__setMeshSend(null); L.__setMailWaiting(null)
   for (const k of ['LANES_FLOOD_CONTROL', 'LANES_DEFER_DECISIONS', 'LANES_MAILBOX_READ_MS']) delete process.env[k]
   rmSync(ws, { recursive: true, force: true }); rmSync(tmp, { recursive: true, force: true }) })
@@ -130,7 +130,7 @@ const due = (id: number) => { const it = box.get(id)!
 /** the main: a stand-in process registered as this agent's main, its Telegram stream open (an idle main is offered what it is owed) */
 type Main = { pid: number; sid: string; hook: (event: string, o?: object) => Promise<any>; kill: () => Promise<void> }
 async function mainUp(source = 'startup'): Promise<Main> {
-  const p = Bun.spawn(['sleep', '600']); procs.push(p)
+  const p = fixtures.idle()
   const sid = randomUUID(); writeFileSync(join(dir, 'main-expected'), sid); open.add(`mcp-${p.pid}`); L.__noteMcpPid(`mcp-${p.pid}`, p.pid)
   const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: p.pid, session_id: sid, ...o } as any)
   await hook('SessionStart', { source })

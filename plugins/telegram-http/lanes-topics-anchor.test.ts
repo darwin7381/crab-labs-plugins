@@ -4,6 +4,7 @@
 // update at checkpoints); the guard lets that lane write that one path and nothing else under knowledge/; open_worker tells the main the path for
 // knowledge/REANCHOR.md (the main is that file's only writer). Other lanes: unchanged.
 import { test, expect, afterAll } from 'bun:test'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, writeFileSync, readFileSync, existsSync, mkdirSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -19,8 +20,8 @@ let nextTopic = 7500
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => ['eve'],
   sendBot: async () => 1, joeyChatId: () => '1', botUsername: () => 'lab_test_bot', createTopic: async () => ++nextTopic, topicDone: async () => 'ok' } as any)
 L.__setClaudeBin(join(import.meta.dir, 'test-fixtures', 'no-claude.sh'))
-const procs: any[] = []
-afterAll(() => { for (const p of procs) try { p.kill('SIGKILL') } catch {}; delete process.env.LANES_FLOOD_CONTROL })
+const fixtures = fixtureProcesses()
+afterAll(() => { delete process.env.LANES_FLOOD_CONTROL })
 const laneOf = (topic: number) => Object.values(L.__lanesState().lanes).find(l => l.topic === topic)!
 const HOOK = join(import.meta.dir, 'lanes-hooks', 'lane-guard-hook.py')
 
@@ -34,7 +35,7 @@ test('open_worker in a turn on Joey\'s message: the anchor file is created with 
   const meta = { chat_id: '1', message_id: '2001', user: 'joey' }
   await L.routeEvent({ id: 'tg-1-2001', source: 'telegram', from: 'joey', text: '這件開一條線：把 Q3 報表整理好，週五前', meta, verified: true,
     notif: { method: 'notifications/claude/channel', params: { content: '這件開一條線：把 Q3 報表整理好，週五前', meta } } } as any)
-  const proc = Bun.spawn(['sleep', '600']); procs.push(proc)
+  const proc = fixtures.idle()
   const sid = `00000000-0000-4000-8000-${String(proc.pid).padStart(12, '0')}`
   writeFileSync(join(dir, '.lanes', 'main-expected'), sid)
   await L.__mainEvent({ event: 'SessionStart', pid: proc.pid, session_id: sid })
