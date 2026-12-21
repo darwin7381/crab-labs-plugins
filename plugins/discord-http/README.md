@@ -157,7 +157,9 @@ GC runs hourly: prunes pending older than 7 days, caps at 1000 newest entries.
 
 - `$DISCORD_STATE_DIR/server.log` — structured log with boot info, gateway state, MCP session lifecycle, heartbeats every 30s
 - `$DISCORD_STATE_DIR/launchd.{out,err}.log` — raw launchd capture
-- `$DISCORD_STATE_DIR/bot.lock` — advisory lock (PID of active daemon)
+- `$DISCORD_STATE_DIR/bot.lock` records the PID, start time and `kernelLock` marker. Keep `bot.lock.guard` (SQLite) and `bot.lock.flock` (where flock works) in place.
+- To change versions, disable competing launchers and automatic restarts. Stop the old daemon and wait for its PID and any startup scripts to exit before starting the replacement. Older daemons do not honor the kernel locks. A matching live PID and start time in a legacy record will block startup.
+- If storage is full, free space and retry. For a corrupt guard, stop all daemons and launchers first. Only while offline, move `bot.lock.guard` and any of its `-journal`, `-wal`, `-shm` files together to a backup directory. Start one daemon to recreate the guard.
 - `$DISCORD_STATE_DIR/inbox/pending/` — disk-persistent replay queue
 
 ## Compatibility

@@ -2,7 +2,7 @@
 import { dlopen, read } from 'bun:ffi'
 import { Database } from 'bun:sqlite'
 import { spawnSync } from 'node:child_process'
-import { closeSync, constants, linkSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { constants as os } from 'node:os'
 import { join } from 'node:path'
 
@@ -16,103 +16,88 @@ function libc() {
 }
 let library: ReturnType<typeof libc> | undefined
 
-// Retain the directory lease where supported. Neither success nor failure
-// tells us whether a daemon using just the old bot.lock protocol is alive.
-function directoryLease(dir: string): number | undefined {
-  let fd: number | undefined, busy = false
+// Never flock the SQLite file. Closing another fd on it can release SQLite's locks.
+function flock(path: string): number | undefined {
+  const fd = openSync(path, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600)
+  let busy = false
   try {
     const symbols = (library ??= libc()).symbols
-    fd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY)
     const errno = symbols[errnoSymbol]()
     if (symbols.flock(fd, LOCK_EX | LOCK_NB) === 0) return fd
-    // A pre-guard starter may already be replacing a stale record.
     busy = !!errno && read.i32(errno as import('bun:ffi').Pointer) === os.errno.EWOULDBLOCK
-  } catch {}
-  if (fd !== undefined) closeSync(fd)
-  if (busy) throw Error(`STATE_DIR ${dir} is busy — refusing to start`)
+  } catch {} // FFI or flock unavailable. The shared SQLite guard is still held.
+  closeSync(fd)
+  if (busy) throw Error(`${path} is busy — refusing to start`)
 }
 
-function psField(pid: number, field: 'lstart' | 'command', utc = false): string | undefined {
+function startTime(pid: number): string {
   try {
-    const r = spawnSync('ps', ['-p', String(pid), '-o', `${field}=`], {
+    const r = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], {
       encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'],
-      env: utc ? { ...process.env, TZ: 'UTC', LC_ALL: 'C' } : process.env,
     })
-    if (!r.error && !r.signal && r.status === 0) return r.stdout.trim() || undefined
+    if (r.status === 0) return r.stdout.trim()
   } catch {}
+  return ''
 }
 
-function readLock(path: string) {
-  let raw: string
-  try { raw = readFileSync(path, 'utf8') }
-  catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return
+// A pre-64 writer holds no kernel lock. Deployment must stop its launcher
+// and wait for exit. This catches only a positive match during a bad handoff.
+function legacyOwner(path: string): number | undefined {
+  try {
+    const { kernelLock, pid, start } = JSON.parse(readFileSync(path, 'utf8'))
+    if (kernelLock || !Number.isSafeInteger(pid) || pid <= 0 || typeof start !== 'string' || !start) return
+    process.kill(pid, 0)
+    if (startTime(pid) === start) return pid
+  } catch {} // Missing/incomplete record, ESRCH or EPERM gives no positive match.
+}
+
+function publish(path: string, record: string) {
+  const temp = path + '.' + crypto.randomUUID()
+  const fd = openSync(temp, 'wx', 0o600)
+  try {
+    try {
+      writeFileSync(fd, record)
+    } finally { closeSync(fd) }
+    renameSync(temp, path)
+  } catch (e) {
+    try { unlinkSync(temp) } catch {}
     throw e
   }
-  // A legacy bare PID is also a valid JSON number. 1.59.62 opens bot.lock
-  // before running ps, so an unfinished record is never evidence of death.
-  let record
-  try { record = JSON.parse(raw) } catch {}
-  const pid = Number(record?.pid ?? raw)
-  if (!Number.isSafeInteger(pid) || pid <= 0) throw Error(`cannot verify ${path} — refusing to start`)
-  return { pid, start: typeof record?.start === 'string' ? record.start.trim() : '', raw }
 }
 
-function stale(path: string, { pid, start }: { pid: number; start: string }): boolean {
-  if (pid > 0x7fffffff) return true
-  try { process.kill(pid, 0) }
-  catch (e) { return (e as NodeJS.ErrnoException).code === 'ESRCH' }
-  if (process.platform === 'linux') {
-    // kill(tid, 0) also succeeds for another process's thread.
-    const status = readFileSync(`/proc/${pid}/status`, 'utf8')
-    const leader = /^Tgid:\s+(\d+)/m.exec(status)?.[1]
-    if ((leader && Number(leader) !== pid) || /^State:\s+Z/m.test(status)) return true
-  }
-  // Legacy lstart has neither a zone nor a locale. Compare instants instead:
-  // the process that wrote this record cannot have started after the write.
-  // Allow for ps rounding to seconds. Missing/failed ps proves nothing.
-  const current = psField(pid, 'lstart', true)
-  if (!current || current === start) return false
-  if (Date.parse(current + ' UTC') > statSync(path).mtimeMs + 2000) return true
-  if (start) return false
-  const command = psField(pid, 'command')
-  return !!command && !/server\.ts|telegram-http|discord-http|agent-inbox/.test(command)
+function storageError(path: string, cause: unknown) {
+  const code = (cause as NodeJS.ErrnoException).code
+  const repair = code === 'SQLITE_NOTADB' || code === 'SQLITE_CORRUPT'
+    ? 'Repair the guard offline only after all daemons and launchers have stopped.'
+    : 'Check free space and permissions.'
+  return Object.assign(Error(`${path}: ${code ?? ''} ${cause} — refusing to start. ${repair}`, { cause }), { code })
 }
 
 export function acquireBotLock(stateDir: string, warn?: (message: string) => void): () => void {
   const path = join(stateDir, 'bot.lock')
-  // Every starter, including one with working flock, must take the same
-  // kernel-released lock before inspecting or replacing bot.lock. Use Bun's
-  // SQLite byte-range locks on a stable, empty file. Never unlink this inode.
-  const guard = new Database(path + '.guard')
-  let fd: number | undefined
+  // All starters take this same kernel lock, including ones with working
+  // flock. Never replace either lock inode while a starter or daemon exists.
+  let guard: Database | undefined, fd: number | undefined
   const close = () => {
-    if (fd !== undefined) closeSync(fd)
-    guard.close()
+    try { if (fd !== undefined) closeSync(fd) }
+    finally { guard?.close() }
   }
   try {
-    const busy = (pid?: number) => Error(`STATE_DIR ${stateDir} is ${pid ? 'locked by live pid=' + pid : 'busy'} — refusing to start`)
-    try { guard.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE') }
-    catch (e) {
-      if ((e as { code?: string }).code === 'SQLITE_BUSY') throw busy(readLock(path)?.pid)
-      throw e
-    }
-    fd = directoryLease(stateDir)
-    const holder = readLock(path)
-    if (holder && !stale(path, holder)) throw busy(holder.pid)
-    // Keep the local start for old readers. Publish the completed record in
-    // one exclusive step, including when an old starter races us.
-    const record = JSON.stringify({ pid: process.pid, start: psField(process.pid, 'lstart') ?? '' })
-    const temp = path + '.' + crypto.randomUUID()
-    writeFileSync(temp, record, { flag: 'wx' })
     try {
-      if (holder) {
-        warn?.(`reclaiming stale lock from pid=${holder.pid}`)
-        if (readFileSync(path, 'utf8') !== holder.raw) throw busy()
-        unlinkSync(path)
-      }
-      linkSync(temp, path)
-    } finally { unlinkSync(temp) }
+      guard = new Database(path + '.guard')
+      guard.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE')
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'SQLITE_BUSY') throw Error(`${path}.guard is busy — refusing to start`)
+      throw storageError(path + '.guard', e)
+    }
+    fd = flock(path + '.flock')
+    if (fd === undefined) warn?.(`flock unavailable, holding ${path}.guard via SQLite`)
+    const pid = legacyOwner(path)
+    if (pid) throw Error(`${path} matches a pre-64 daemon with live pid=${pid} — refusing to start until it exits`)
+
+    const record = JSON.stringify({ pid: process.pid, start: startTime(process.pid), kernelLock: true })
+    try { publish(path, record) }
+    catch (e) { throw storageError(path, e) }
     let released = false
     return () => {
       if (released) return

@@ -66,7 +66,7 @@ We forked prophylactically + to land the same fix consistently across both chann
 Same overall shape as `telegram-http`. Key Discord specifics:
 
 - **WebSocket gateway (not long-poll).** discord.js manages the WS connection internally, including automatic reconnect on network drops. The plugin doesn't need a retry loop for normal operation — only for the initial `client.login()` which we wrap in `loginLoop()` with backoff.
-- **`bot.lock` via advisory file lock.** Discord's gateway slot is enforced by Discord (one session per token); we add a file lock to prevent two daemons sharing the same `$DISCORD_STATE_DIR` from both trying to connect.
+- **One daemon per state directory.** A SQLite lock on `bot.lock.guard` excludes competing daemons, with an additional lock on `bot.lock.flock` where supported. See the [README](README.md) for mixed-version handoff.
 - **5 tools (not 4).** Discord plugin includes `fetch_messages` to retrieve channel history (Discord doesn't expose a search API to bots; long-poll history is the only way to look back).
 - **DM channel ID ≠ user ID.** Telegram's chat_id equals the user ID for DMs; Discord's DM channel ID is its own opaque snowflake. We maintain a `dmChannelUsers` map (channel ID → user ID) so the outbound `fetchAllowedChannel()` gate can verify DM allowlist correctly.
 - **Threads.** Discord channels can be thread children of parent channels; the inbound gate looks at `msg.channel.parentId` for thread messages so opt-in policy is keyed on the parent channel.
@@ -105,7 +105,8 @@ GC hourly: prunes >7 days, caps at 1000 newest.
 ├── .env                                  DISCORD_BOT_TOKEN=...           (chmod 600)
 ├── access.json                           pairing + allowlist + group policies
 ├── approved/<senderId>                   pairing confirmation drops
-├── bot.lock                              advisory lock (PID of running daemon)
+├── bot.lock                              PID and start record for observers
+├── bot.lock.guard, bot.lock.flock         permanent kernel lock files
 ├── server.log                            structured log: boot/heartbeat/sessions/exits
 ├── launchd.out.log + launchd.err.log     launchd's raw capture
 └── inbox/
@@ -181,7 +182,7 @@ Cheap, unauthenticated; relies on `127.0.0.1` bind for security.
 | File logging | none (stderr only) | structured log at `$STATE_DIR/server.log` |
 | Heartbeat | none | 30s heartbeat with ws-state |
 | SIGPIPE handling | none | ignored (don't die on broken pipe) |
-| Advisory lock | none | yes (`bot.lock`) |
+| Advisory lock | none | yes (`bot.lock.guard` and `bot.lock.flock`) |
 | Login retry | exits on first failure | `loginLoop()` with backoff |
 
 ## Debugging quick reference

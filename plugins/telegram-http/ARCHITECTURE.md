@@ -96,7 +96,7 @@ The daemon owns the bot, claude owns its own session, and they meet over HTTP. O
        └────────────────────┘                                                └────────────────────┘
 ```
 
-- **One daemon per bot token.** A daemon binds the `$TELEGRAM_STATE_DIR` (where `.env`, `access.json`, `bot.lock`, `server.log` live) and holds the Telegram poll slot exclusively. The advisory `bot.lock` file refuses to start a second daemon for the same STATE_DIR.
+- **One daemon per bot token.** A daemon binds the `$TELEGRAM_STATE_DIR` (where `.env`, `access.json`, `bot.lock`, `server.log` live) and holds the Telegram poll slot exclusively. Current daemons serialize startup on permanent kernel-held locks in that directory. See [handoff requirements](docs/bot-lock.md).
 - **Daemon is long-lived.** launchd's `KeepAlive=true` plus `ThrottleInterval=10` means death-respawn is automatic and bounded.
 - **claude connects via HTTP.** The plugin's `.mcp.json` is `{ "type": "http", "url": "http://127.0.0.1:${TELEGRAM_HTTP_PORT}/mcp" }`. Claude expands the env var at startup.
 - **Multiple claude TUIs can connect to the same daemon** (multi-session broadcast). Useful for bots that span multiple cc-workspaces.
@@ -145,7 +145,8 @@ The 50ms delay is belt-and-suspenders for the Node↔Web adapter (`@hono/node-se
 ├── .env                                  TELEGRAM_BOT_TOKEN=...           (chmod 600)
 ├── access.json                           pairing + allowlist + dmPolicy
 ├── approved/<senderId>                   confirmation drops from /telegram:access
-├── bot.lock                              advisory lock (PID of running daemon)
+├── bot.lock                              PID and start record for observers
+├── bot.lock.guard, bot.lock.flock         permanent kernel lock files
 ├── server.log                            structured log: boot/heartbeat/sessions/exits
 ├── launchd.out.log + launchd.err.log     launchd's raw capture
 └── inbox/
@@ -210,7 +211,7 @@ Cheap, unauthenticated; relies on `127.0.0.1` bind for security.
 ## Compatibility notes
 
 - The MCP server registers as `name: "telegram-http"` (1.0.1+; was `"telegram"` in 1.0.0). The `.mcp.json` URL is `…/mcp?v=crab-labs`. This differentiates from upstream's `name: "telegram"` / `…/mcp` so claude TUI's URL-based plugin MCP server dedup doesn't suppress this fork. **You can safely enable both** `telegram@claude-plugins-official` and `telegram-http@crab-labs-plugins` in `enabledPlugins`.
-- One bot poll slot per Telegram bot token though — don't run two daemons against the same token concurrently. Advisory lock at `$STATE_DIR/bot.lock` prevents same-STATE_DIR conflict.
+- One bot poll slot per Telegram bot token though — don't run two daemons against the same token concurrently. The locks in `$STATE_DIR` protect only daemons that participate in the same protocol.
 - All tools (`reply`, `react`, `download_attachment`, `edit_message`) have the same input schemas and semantics as official.
 - `/telegram:access` skill is byte-identical to upstream (we copied the `skills/` directory unchanged). Skill paths exposed as `/telegram-http:access` and `/telegram-http:configure` (claude prefixes skills by plugin name).
 - Inbound channel notifications render as `<channel source="telegram-http" chat_id="..." ...>` (1.0.1+; was `source="telegram"` when the plugin shared the inner mcpServers key). Meta keys (`image_path`, `attachment_*`, etc.) are identical to upstream.

@@ -213,7 +213,7 @@ The connector forwards `GET /v1/watch/wait?who=<member>&until=offline[:N]`. An o
 
 - `$TELEGRAM_STATE_DIR/server.log` — structured log with boot info, MCP session lifecycle, heartbeats every 30s, polling errors, exit reasons.
 - `$TELEGRAM_STATE_DIR/launchd.{out,err}.log` — raw launchd capture (mainly for catching startup failures before our logger initializes).
-- `$TELEGRAM_STATE_DIR/bot.lock` — advisory lock holding the pid of the active daemon.
+- `$TELEGRAM_STATE_DIR/bot.lock` records the PID, start time and `kernelLock` marker. Preserve the permanent lock files `bot.lock.guard` and `bot.lock.flock`. See [daemon handoff and offline repair](docs/bot-lock.md).
 
 ## Compatibility
 
@@ -221,7 +221,7 @@ This plugin registers its MCP server as `name: "telegram-http"` and uses URL `ht
 
 Inbound channel notifications in claude render as `<channel source="telegram-http" …>` (not `source="telegram"`) — the channel source name is whatever you put in --channels. Skill paths exposed are `/telegram-http:access` and `/telegram-http:configure`.
 
-If you want to share `$STATE_DIR` with the official plugin (same `access.json`, same bot token), point both `TELEGRAM_STATE_DIR` env vars at the same dir. But they cannot both poll the same Telegram bot simultaneously — only one daemon at a time, enforced by the advisory lock at `$STATE_DIR/bot.lock`.
+If you want to share `$STATE_DIR` with the official plugin (same `access.json`, same bot token), point both `TELEGRAM_STATE_DIR` env vars at the same dir. Run only one poller per bot. Other plugins and older releases may ignore these kernel locks. Disable their launchers and automatic restarts, then stop the old poller and wait for its PID to exit before switching.
 
 ## License
 

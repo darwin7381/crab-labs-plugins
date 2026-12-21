@@ -1,11 +1,11 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
-import { closeSync, existsSync, fstatSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { acquireBotLock as telegram } from './bot-lock.ts'
 import { acquireBotLock as discord } from '../discord-http/bot-lock.ts'
-import { snapshotLease } from './lanes-snapshot.ts'
+import { dlopen } from 'bun:ffi'
 import { freePort, until } from './test-fixtures/tg-daemon.ts'
 
 const dirs: string[] = []
@@ -19,93 +19,128 @@ afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: tru
 const start = execFileSync('ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8' }).trim()
 
 for (const [name, acquire] of Object.entries({ telegram, discord })) describe(name, () => {
-  function reclaim(raw: string, previousBoot = false) {
+  function reclaim(raw: string) {
     const { dir, path } = fixture()
     writeFileSync(path, raw)
-    if (previousBoot) utimesSync(path, 1, 1)
     const release = acquire(dir)
-    try { expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ pid: process.pid, start }) }
+    try { expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ pid: process.pid, start }) }
     finally { release() }
     expect(existsSync(path)).toBe(false)
   }
 
-  test.if(process.platform === 'linux')('reclaims a PID recycled as a live non-leader TID', () => {
-    const tid = readdirSync('/proc/self/task').map(Number).find(n => n !== process.pid)!
-    expect(tid).toBeGreaterThan(0)
-    expect(() => process.kill(tid, 0)).not.toThrow()
-    expect(Number(/^Tgid:\s+(\d+)/m.exec(readFileSync(`/proc/${tid}/status`, 'utf8'))?.[1])).toBe(process.pid)
-    reclaim(JSON.stringify({ pid: tid, start: '日 12月 20 23:00:20 2026' }))
-    reclaim(String(tid))
+  test('a legacy crash after exclusive create or during write cannot block startup', () => {
+    for (const raw of ['', '{"pid":', '{"pid":0}', 'null']) reclaim(raw)
   })
 
-  test('reclaims a dead holder in both formats', async () => {
+  test('a dead PID or a bare PID cannot block startup', async () => {
     const dead = Bun.spawn(['/bin/sh', '-c', 'exit 0'])
     await dead.exited
     reclaim(JSON.stringify({ pid: dead.pid, start }))
-    reclaim(String(dead.pid))
+    reclaim(String(process.pid))
   })
 
-  test('an existing PID must still have the recorded start time, even for a pre-flock bot', () => {
+  test('only a matching, live legacy writer blocks the upgrade', () => {
     const { dir, path } = fixture()
     const raw = JSON.stringify({ pid: process.pid, start })
     writeFileSync(path, raw)
-    expect(() => acquire(dir)).toThrow(`locked by live pid=${process.pid}`)
+    expect(() => acquire(dir)).toThrow(`live pid=${process.pid}`)
     expect(readFileSync(path, 'utf8')).toBe(raw)
-    reclaim(JSON.stringify({ pid: process.pid, start: 'previous boot' }), true)
   })
 
-  test('a legacy bare PID belonging to an unrelated process is stale', async () => {
-    const other = Bun.spawn(['sleep', '30'])
-    try { reclaim(String(other.pid)) }
-    finally { other.kill(); await other.exited }
+  test('a fresh mtime cannot turn an unrelated live PID into the legacy owner', () => {
+    reclaim(JSON.stringify({ pid: process.pid, start: 'Fri Jan  1 00:00:10 2021' }))
   })
 
-  test('an empty start cannot pin a previous boot to another server with the same PID', async () => {
+  test('an empty start cannot pin a recycled server PID', async () => {
     const other = Bun.spawn([process.execPath, '--no-env-file', '-e', 'setTimeout(() => {}, 30000)', 'server.ts'])
-    try { reclaim(JSON.stringify({ pid: other.pid, start: '' }), true) }
+    try { reclaim(JSON.stringify({ pid: other.pid, start: '' })) }
     finally { other.kill(); await other.exited }
+  })
+
+  test('EPERM on signal 0 cannot pin a legacy PID', () => {
+    const kill = spyOn(process, 'kill').mockImplementation(() => { throw Object.assign(Error('denied'), { code: 'EPERM' }) })
+    try {
+      reclaim(JSON.stringify({ pid: process.pid, start }))
+      expect(kill).toHaveBeenCalledWith(process.pid, 0)
+    } finally { kill.mockRestore() }
   })
 
   for (const [scenario, script] of [
     ['no ps row', 'exit 1'],
-    ['ps exits 1 with stderr', 'echo diagnostic >&2\nexit 1'],
-    ['ps exits 2 with stderr', 'echo diagnostic >&2\nexit 2'],
+    ['ps exits 2', 'exit 2'],
     ['ps is missing', undefined],
     ['ps is killed', 'kill -TERM $$'],
     ['ps returns an empty field', 'exit 0'],
-    ['different time zones', 'zone'],
+    ['different local start', 'echo "another zone"'],
   ] as const) {
-    test(`${scenario} cannot evict a pre-flock owner`, () => {
+    test(`${scenario} does not block the scheduled handoff`, () => {
       const { dir, path } = fixture()
-      const fd = openSync(path, 'wx') // 1.59.62 keeps this inode open, without flock
-      const raw = JSON.stringify({ pid: process.pid, start })
-      writeFileSync(path, raw)
-      const zone = script === 'zone'
-      if (script && !zone) writeFileSync(join(dir, 'ps'), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
-      try {
-        const result = execFileSync(process.execPath, ['--no-env-file', '-e', `
-          import { acquireBotLock } from './bot-lock.ts'
-          try {
-            const release = acquireBotLock(process.env.HOME)
-            release()
-            console.log('acquired')
-          } catch (e) { console.log(e.message) }
-        `], { cwd: join(import.meta.dir, `../${name}-http`), encoding: 'utf8',
-          env: { HOME: dir, TMPDIR: dir, PATH: zone ? process.env.PATH : dir, TZ: 'UTC+11' } })
-        expect(result).toContain('refusing to start')
-        expect(fstatSync(fd).nlink).toBe(1)
-        expect(readFileSync(path, 'utf8')).toBe(raw)
-      } finally { closeSync(fd) }
+      writeFileSync(path, JSON.stringify({ pid: process.pid, start }))
+      if (script) writeFileSync(join(dir, 'ps'), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
+      const result = execFileSync(process.execPath, ['--no-env-file', '-e', `
+        import { acquireBotLock } from './bot-lock.ts'
+        const release = acquireBotLock(process.env.HOME)
+        release()
+        console.log('acquired')
+      `], { cwd: join(import.meta.dir, `../${name}-http`), encoding: 'utf8',
+        env: { HOME: dir, TMPDIR: dir, PATH: dir } })
+      expect(result.trim()).toBe('acquired')
     })
   }
 
-  test('an empty 1.59.62 record can still be between exclusive create and write', () => {
+  test('a marked record with a matching PID and start is informational after release', () => {
     const { dir, path } = fixture()
-    const fd = openSync(path, 'wx')
+    const first = acquire(dir)
+    const record = readFileSync(path, 'utf8')
+    first()
+    const kill = spyOn(process, 'kill')
     try {
+      reclaim(record)
+      expect(kill).not.toHaveBeenCalled()
+    } finally { kill.mockRestore() }
+  })
+
+  test('a moved or backdated record cannot transfer a held kernel lock', () => {
+    const { dir, path } = fixture()
+    const release = acquire(dir)
+    try {
+      writeFileSync(path, JSON.stringify({ pid: process.pid, start: 'previous boot' }))
+      utimesSync(path, 1, 1)
       expect(() => acquire(dir)).toThrow('refusing to start')
-      expect(fstatSync(fd).nlink).toBe(1)
-    } finally { closeSync(fd) }
+      unlinkSync(path)
+      expect(() => acquire(dir)).toThrow('refusing to start')
+    } finally { release() }
+    const next = acquire(dir)
+    release()
+    try { expect(() => acquire(dir)).toThrow('refusing to start') } finally { next() }
+  })
+
+  test('corrupt guards stay in place with an actionable offline diagnostic', () => {
+    const { dir, path } = fixture()
+    const guard = path + '.guard'
+    const junk = 'x'.repeat(4096)
+    writeFileSync(guard, junk)
+    for (let i = 0; i < 2; i++) {
+      expect(() => acquire(dir)).toThrow(/bot\.lock\.guard.*SQLITE_NOTADB.*offline/i)
+      expect(readFileSync(guard, 'utf8')).toBe(junk)
+      expect(existsSync(path)).toBe(false)
+    }
+    unlinkSync(guard) // offline
+    acquire(dir)()
+  })
+
+  test('ENOSPC after creating the record temp leaves the original intact and no temp', async () => {
+    const { dir, path } = fixture()
+    writeFileSync(path, '2147483647')
+    const src = readFileSync(join(import.meta.dir, `../${name}-http/bot-lock.ts`), 'utf8')
+    const file = join(dir, 'full.ts')
+    writeFileSync(file, src.replace(/writeFileSync\((\w+), record[^\n]*/, `writeFileSync($1, '')
+      throw Object.assign(Error('disk full'), { code: 'ENOSPC' })`))
+    const full = await import(file)
+    expect(() => full.acquireBotLock(dir)).toThrow(/ENOSPC/)
+    expect(readFileSync(path, 'utf8')).toBe('2147483647')
+    expect(readdirSync(dir).filter(f => /^bot\.lock\.[a-f0-9-]{36}$/.test(f))).toEqual([])
+    acquire(dir)()
   })
 
   for (const fault of ['dlopen', 'flock', 'throw']) {
@@ -138,47 +173,37 @@ for (const [name, acquire] of Object.entries({ telegram, discord })) describe(na
         process.exit(42)
       `], { stderr: 'ignore' })
       expect(crashed.exitCode).toBe(42)
-      let competed = false
-      const recovered = acquire(dir, () => {
-        // Both processes see a dead PID. The child has no usable flock.
+      const recovered = acquire(dir)
+      try {
+        unlinkSync(path)
         const second = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `
           import { acquireBotLock } from ${JSON.stringify(file)}
           try { acquireBotLock(${JSON.stringify(dir)}) }
           catch (e) { if (e.message.includes('refusing to start')) process.exit(42); throw e }
         `], { stderr: 'ignore' })
         expect(second.exitCode).toBe(42)
-        competed = true
-      })
-      try {
-        expect(competed).toBe(true)
         expect(() => fallback(dir)).toThrow('refusing to start')
       } finally { recovered() }
       expect(existsSync(path)).toBe(false)
     })
   }
 
-  test('real directory contention is distinct from unsupported flock even before publication', () => {
+  test('contention on the dedicated flock file refuses startup before publication', () => {
     const { dir, path } = fixture()
-    using lease = snapshotLease(path, true)
-    expect(() => acquire(dir)).toThrow('refusing to start')
-    expect(existsSync(path)).toBe(false)
-  })
-
-  test('competing reclaimers cannot both take the same stale lock', () => {
-    const { dir, path } = fixture()
-    writeFileSync(path, '2147483647')
-    // Stop the first starter between identifying and unlinking the stale record.
-    let raced = false
-    const release = acquire(dir, () => {
-      raced = true
-      expect(() => acquire(dir)).toThrow('refusing to start')
-      expect(readFileSync(path, 'utf8')).toBe('2147483647')
+    const lib = dlopen(process.platform === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6', {
+      flock: { args: ['int', 'int'], returns: 'int' },
     })
-    try { expect(raced).toBe(true) } finally { release() }
+    const fd = openSync(path + '.flock', 'a+')
+    try {
+      expect(lib.symbols.flock(fd, 2 | 4)).toBe(0)
+      expect(() => acquire(dir)).toThrow('refusing to start')
+      expect(existsSync(path)).toBe(false)
+    } finally { closeSync(fd); lib.close() }
+    acquire(dir)()
   })
 })
 
-test('a running agent-inbox keeps its STATE_DIR against another daemon and both legacy readers', async () => {
+test('a running agent-inbox keeps its STATE_DIR against another daemon even without bot.lock', async () => {
   const { dir, path } = fixture()
   const port = await freePort()
   const env = {
@@ -192,16 +217,13 @@ test('a running agent-inbox keeps its STATE_DIR against another daemon and both 
     expect(await until(() => fetch(`http://127.0.0.1:${port}/healthz`).then(r => r.ok).catch(() => false), 10000)).toBe(true)
     const raw = readFileSync(path, 'utf8')
     expect(JSON.parse(raw).pid).toBe(owner.pid)
+    unlinkSync(path)
     const second = Bun.spawnSync([process.execPath, '--no-env-file', join(import.meta.dir, 'server.ts')], {
       env: { ...env, TELEGRAM_HTTP_PORT: String(await freePort()) }, timeout: 10000, stdout: 'ignore', stderr: 'pipe',
     })
     expect(second.exitCode).toBe(1)
-    expect(second.stderr.toString()).toContain(`locked by live pid=${owner.pid}`)
-    expect(readFileSync(path, 'utf8')).toBe(raw)
-    // An older daemon has no directory lease. Its bare PID must still be protected.
-    const legacy = fixture()
-    writeFileSync(legacy.path, String(owner.pid))
-    for (const acquire of [telegram, discord]) expect(() => acquire(legacy.dir)).toThrow(`locked by live pid=${owner.pid}`)
+    expect(second.stderr.toString()).toContain('refusing to start')
+    expect(existsSync(path)).toBe(false)
   } finally {
     owner.kill()
     await owner.exited

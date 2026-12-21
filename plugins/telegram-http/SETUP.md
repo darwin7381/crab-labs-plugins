@@ -696,7 +696,7 @@ tail ~/.claude/channels/telegram/launchd.err.log
 ```
 
 常見：
-- `bot.lock exists`：另一個 daemon 還在跑同 STATE_DIR。`ps | grep bun` 找出來 kill 掉，或檢查 PORT 衝突
+- `bot.lock.guard` 或 `bot.lock.flock` 忙碌時，先確認同一 STATE_DIR 的啟動程序及 daemon。保留鎖檔，依[停機交接與離線修復](docs/bot-lock.md)處理。
 - bun 路徑錯：改 plist 裡的 `/Users/.../.bun/bin/bun`
 - TOKEN 沒設：補 `.env`
 
