@@ -22,6 +22,7 @@ import { join } from 'node:path'
 const argv = process.argv.slice(2)
 if (argv.includes('--ephemeral')) {
   appendFileSync(process.env.FAKE_CODEX_LOG!, JSON.stringify({ ev: 'probe', argv }) + '\n')
+  if (argv.includes('fake-slow')) await Bun.sleep(400)
   if (argv.includes('fake-incomplete')) process.exit(0)
   if (argv.includes('fake-walled')) {
     console.log(JSON.stringify({ type: 'turn.failed', error: { code: 'usage_limit_reached' } }))

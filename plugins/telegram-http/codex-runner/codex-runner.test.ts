@@ -23,7 +23,7 @@ import { pinLine } from '../telegram-bridge/agent.ts'
 import { SinceTracker } from '../onsen-visible.ts'
 import { loginIdentity } from './runner-wall.ts'
 import { readAgyEvents } from './agy.ts'
-import { probeResult } from './group-probe.ts'
+import { groupProbe, probeResult } from './group-probe.ts'
 import { readWallState } from '../usage-wall.ts'
 import { wallRoute } from '../system-alert.ts'
 import { checkObservation } from '../test-fixtures/status-v1-check.ts'
@@ -3188,15 +3188,25 @@ print(json.dumps({'status': status, 'private': 'PRIVATE_DETAIL'}))
     expect(next.stats.completed).toBeGreaterThan(0)
   }, 12_000)
 
+  test('3 a slow shared probe still serves its waiters, and a later refusal invalidates it', async () => {
+    const { cfg, codexLog } = setup({ model: 'fake-slow', wallProbeMs: 250 })
+    const r = runner(cfg)
+    const probe = (since: number) => groupProbe(cfg, r.childEnv(), loginIdentity(cfg), since)
+    expect(await Promise.all([probe(0), probe(0)])).toEqual(['ok', 'ok'])
+    expect(codexLog().filter(x => x.ev === 'probe')).toHaveLength(1)
+    expect(await probe(Date.now())).toBe('ok')
+    expect(codexLog().filter(x => x.ev === 'probe')).toHaveLength(2)
+  })
+
   test('3 a timed probe is shared for the same model and login, even when both local queues are empty', async () => {
-    const { cfg, dir, codexLog } = setup({ model: 'test-model', wallProbeMs: 150 })
+    const { cfg, dir, codexLog } = setup({ model: 'test-model', wallProbeMs: 1500 })
     const second = setup({ agent: 'other', model: cfg.model, wallProbeMs: cfg.wallProbeMs })
     second.cfg.wallDir = cfg.wallDir
     second.cfg.codexHome = cfg.codexHome
     process.env.FAKE_CODEX_LOG = join(dir, 'codex.log')
     const runners = [runner(cfg), runner(second.cfg)]
     for (const r of runners) {
-      r.state.walled_since = r.state.wall_last_at = new Date().toISOString()
+      r.state.walled_since = r.state.wall_last_at = new Date(Date.now() - 1300).toISOString()
       r.state.walled_until = '2099-01-01T00:00:00Z'
       await r.start()
     }
