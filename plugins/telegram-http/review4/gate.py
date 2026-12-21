@@ -41,6 +41,9 @@ program="""#!/usr/bin/python3
 import json,os,time,sys
 from pathlib import Path
 if os.getenv('TEST_STAGE')=='closed': os.closerange(3,2048)
+if os.getenv('TEST_STAGE')=='late':
+    import signal
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 d=Path(__file__).parent
 with (d/'ran').open('a') as f: print(time.time_ns()//1000000,file=f)
 for e in [dict(type='thread.started',thread_id='thread'),dict(type='turn.started'),
@@ -85,7 +88,8 @@ def run(stage):
     cli.write_text(program);cli.chmod(0o700)
     env=dict(os.environ,HOME=str(home),CODEX_BIN=str(cli),TEST_STAGE=stage,
         CODEX_RUNNER_ROOT=str(root),CODEX_RUNNER_AGENT='review',CODEX_RUNNER_SWAP_TOOL='',
-        CODEX_RUNNER_TIMEOUT_S='1' if stage=='orphan' else '30',CODEX_RUNNER_KILL_GRACE_S='0.1',
+        CODEX_RUNNER_TIMEOUT_S='1' if stage in ('orphan','late') else '30',
+        CODEX_RUNNER_KILL_GRACE_S='1' if stage=='late' else '0.1',
         CODEX_RUNNER_TMUX_ROOT=str(home/'tmux'),ONSEN_BASE='http://fixture.invalid')
     def job():return json.loads(state.read_text())['jobs'][0]
     def follow():
@@ -131,11 +135,12 @@ def run(stage):
             os.kill(gate,signal.SIGKILL)
             wait(lambda:int(status(child)[1])==os.getpid())
             assert busy(own/'.jobs.lock') and follow()=='busy'
-            assert p.wait(timeout=4)==0 and job()['state']=='held'
+            assert p.wait(timeout=5)==0 and job()['state']=='held', (stage,job()['state'])
+            if stage=='late': assert job()['timed_out']
             assert not (home/'ended').exists()
             assert not Path(f'/proc/{child}').exists() or status(child)[0] in ('X','Z')
             assert follow()=='switched'
-            print(('C5' if stage=='orphan' else 'C6'), 'gate lost, CLI stopped, held before machine follow')
+            print('C6' if stage=='closed' else 'C5', stage, 'gate lost, CLI stopped, held before machine follow')
     finally:
         (home/'reply').touch()
         (home/'finish').touch()
@@ -151,4 +156,4 @@ def run(stage):
                 if os.waitpid(-1,os.WNOHANG)[0]==0:time.sleep(.01)
             except ChildProcessError:break
         else:raise AssertionError('child not reaped')
-for stage in ['paused','orphan','closed']:run(stage)
+for stage in ['paused','orphan','closed','late']:run(stage)

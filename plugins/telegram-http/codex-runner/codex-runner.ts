@@ -919,8 +919,9 @@ export async function unsavedWork(dir: string, git: Git = gitAsync): Promise<str
   return out
 }
 
-function signalAttempt(j: Job, sig: NodeJS.Signals): void {
-  if (ownsProcess(j)) try { process.kill(-j.pid!, sig) } catch {}
+function signalAttempt(j: Job, sig: NodeJS.Signals): boolean {
+  if (ownsProcess(j)) try { return process.kill(-j.pid!, sig) } catch {}
+  return false
 }
 
 // ------------------------------------------------------------------ the runner
@@ -933,6 +934,7 @@ export class CodexRunner {
   private readonly obs: ObservationPut
   private get name(): string { return this.cfg.engine === 'agy' ? 'Agy' : DISPLAY_NAME }
   private procs = new Map<string, ChildProcess | null>()
+  private forcedTimeouts = new WeakMap<Job,string>()
   /** the folder holding the tmux shim (first on every job's PATH); null: no real tmux found, no shim */
   private shimDir: string | null = null
   /** folders the sweep kept for unsaved work, named in the log once each */
@@ -3252,7 +3254,9 @@ export class CodexRunner {
       this.save()
       const identity = { ...j }
       signalAttempt(identity, 'SIGTERM')
-      this.later(this.cfg.killGraceMs, () => signalAttempt(identity, 'SIGKILL'))   // the whole group: what codex started dies with it
+      this.later(this.cfg.killGraceMs, () => {
+        if (signalAttempt(identity, 'SIGKILL') && identity.attempt) this.forcedTimeouts.set(j, identity.attempt)
+      })
       // an adopted run has no exit event: the poll sees it go
     })
   }
@@ -3280,7 +3284,10 @@ export class CodexRunner {
         const file = join(j.dir!, '.codex-runner', `run-${j.n}.jsonl`)
         const ev = this.cfg.engine === 'agy' ? readAgyEvents(file) : readEvents(file)
         const refusal = !ev.completed && usageWall(ev.error, this.now())
-        if (!(j.timed_out && signal === 'SIGKILL') && !refusal) {
+        // The timeout can elapse while waiting for a lost gate's watchdog.
+        // Signal provenance belongs to this attempt, not the wall clock.
+        const forced = j.timed_out && j.attempt && this.forcedTimeouts.get(j) === j.attempt
+        if (!forced && !refusal) {
           this.procs.delete(j.id)
           this.hold(j, 'CLI 已釋放鎖，但缺少可信的退出紀錄，請核對。')
           this.changed(j)
