@@ -1889,7 +1889,7 @@ export class CodexRunner {
     const auth = loginIdentity(this.cfg)
     const ep = this.state.episode
     if (auth && this.state.wall_auth !== undefined && auth !== this.state.wall_auth) return 'probe_after_switch'
-    if (ep?.restart_wanted) return 'probe_retry'
+    if (ep?.restart_job) return 'probe_retry'
     const reset = Date.parse(this.state.walled_until!)
     if (this.now() >= reset && reset > (Date.parse(ep?.checked_at ?? '') || 0)) return 'probe_after_reset'
     return this.now() >= this.nextWallProbe() ? 'probe_retry' : null
@@ -1972,7 +1972,7 @@ export class CodexRunner {
       // A CLI turn is a fresh process. Relaunch it once on the same
       // conversation, preserving attachments, the claim and session id.
       if (prior.restarted_at) prior.blind_at = this.iso()
-      else prior.restart_wanted = true
+      else prior.restart_job = j.id
     } else if (first) {
       const ep = newEpisode(this.cfg.agent, this.iso())
       ep.events = s.episode?.events ?? []
@@ -2014,7 +2014,7 @@ export class CodexRunner {
       this.log('info', `local account check: ${outcome}`)
       this.changed()
     }
-    if (this.cfg.wallForward && !ep.restart_wanted && this.wallDue() !== 'probe_after_switch') await this.forwardQueued()
+    if (this.cfg.wallForward && !ep.restart_job && this.wallDue() !== 'probe_after_switch') await this.forwardQueued()
     if (this.stopped) return
     queueMicrotask(() => this.pump())
     if (this.take?.canReceive) this.peek?.reset()
@@ -2032,6 +2032,7 @@ export class CodexRunner {
     ep.cleared_at = this.iso()
     ep.confirmed_at = by === 'ok_turn' ? ep.cleared_at : undefined
     ep.blind_at = undefined
+    ep.restart_job = undefined
     this.wallNotice('clear', `✅ ${this.cfg.agent} 的 ${this.name} 用量上限解除，已恢復處理排隊的工作。`)
     clearTimeout(this.wallTimer)
     s.walled_until = s.walled_since = s.walled_note = s.wall_last_at = s.wall_auth = null
@@ -2123,6 +2124,14 @@ export class CodexRunner {
     const busy = this.busy()
     if (wall && (this.state.episode?.pending || this.forwarding.size || busy.some(j => j.wall_probe) || codexHomeReady(this.cfg))) return
     const ep = this.state.episode
+    const restart = wall && ep?.restart_job ? this.state.jobs.find(j => j.id === ep.restart_job) : undefined
+    if (wall && ep?.restart_job && restart?.state !== 'queued') {
+      // The Call may have been withdrawn during shutdown. A different
+      // session cannot supply evidence that this restart worked.
+      ep.restart_job = undefined
+      ep.blind_at = this.iso()
+      this.transition()
+    }
     const due = wall ? grant ? 'probe_retry' : this.wallDue() : null
     const keys = new Set(busy.map(j => j.key))
     let free = this.cfg.max - busy.length
@@ -2132,8 +2141,9 @@ export class CodexRunner {
     const low = (j: Job) => j.kind === 'alert' || j.kind === 'scheduled'
     const order = this.cfg.priority ? [...this.state.jobs.filter(j => !low(j) && !j.wake), ...this.state.jobs.filter(j => !!j.wake), ...this.state.jobs.filter(low)] : this.state.jobs
     const canOffer = (j: Job) => j.state === 'queued' && !keys.has(j.key)
-    const fresh = wall && order.find(j => canOffer(j) && (j.wall_probe || (j.wall_fresh && this.programCanProbe())))
-    if (due && free > 0 && !grant && !fresh && !ep?.blind_at && !ep?.restart_wanted) {
+    const fresh = restart?.state === 'queued' ? restart
+      : wall && order.find(j => canOffer(j) && (j.wall_probe || (j.wall_fresh && this.programCanProbe())))
+    if (due && free > 0 && !grant && !fresh && !ep?.blind_at) {
       const queued = order.some(canOffer)
       // Login / reset and pre-upgrade wall files can run one real job
       // immediately. Timers share a scratch turn, even on an empty queue.
@@ -2619,8 +2629,8 @@ export class CodexRunner {
     this.procs.set(j.id, child)
     this.log('info', `${j.id}: ${this.cfg.engine} ${j.resumed ? `resume ${j.resumed}` : 'new session'} in ${j.dir} (run ${j.n}, pid ${j.pid}, ${j.images?.length ?? 0} image(s))`)
     const ep = this.state.episode
-    if (j.wall_probe && ep?.restart_wanted && child.pid) {
-      ep.restart_wanted = false
+    if (j.wall_probe && ep?.restart_job === j.id && child.pid) {
+      ep.restart_job = undefined
       ep.restarted_at = this.iso()
       this.transition()
     } else this.changed(j)

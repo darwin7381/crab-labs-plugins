@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { existsSync, mkdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { wallKey } from '../usage-wall.ts'
 import type { Cfg, State } from './codex-runner.ts'
@@ -13,7 +13,7 @@ const runFile = promisify(execFile)
 export type Episode = {
   id: string; since: string; walls: number; reopened: number
   cleared_at?: string; cleared_by?: 'ok_turn' | 'probe_retry'; confirmed_at?: string
-  restarted_at?: string; blind_at?: string; restart_wanted?: boolean
+  restarted_at?: string; blind_at?: string; restart_job?: string
   checked_at?: string; pending?: boolean; told?: boolean
   events: ReturnType<typeof publicRow>[]
 }
@@ -96,9 +96,13 @@ export function recordTransition(cfg: Cfg, s: State, now: number) {
 export function publishWall(cfg: Cfg, s: State, now: number) {
   const ep = s.episode
   if (!ep) return
+  const path = join(cfg.wallDir, wallKey('runner-' + cfg.agent) + '.json')
+  if (!s.walled_until && ep.cleared_at && now - Date.parse(ep.cleared_at) > 7 * 86400_000) {
+    rmSync(path, { force: true })
+    return
+  }
   const row = publicRow(cfg, s, ep, new Date(now).toISOString())
   mkdirSync(cfg.wallDir, { recursive: true, mode: 0o700 })
-  const path = join(cfg.wallDir, row.tmux + '.json')
   const tmp = path + '.' + process.pid + '.tmp'
   writeFileSync(tmp, JSON.stringify({ ...row, runner_events: ep.events }), { mode: 0o600 })
   renameSync(tmp, path)
