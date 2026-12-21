@@ -5,6 +5,7 @@
   - TLS 一律用原主機名稱驗證憑證。使用代理時先連到代理，再由代理解析目的地主機。
   - 不再需要 `BUN_OPTIONS=--dns-result-order=ipv4first`。
 - 修正 Telegram、agent-inbox 和 Discord 遇到超出範圍的舊 PID 時可能無法啟動的問題。若 `ps` 無法執行，只有取得狀態目錄的 `flock` 才會接手鎖檔。
+- 修正 Bun 1.4 和 1.5 上車道查詢漏報 SQLite 故障的問題。讀者遇到 `SQLITE_IOERR_VNODE` 時會標記連線失效，同程序的寫入者會回滾交易並停止寫入。
 
 ## 1.59.62 — 2026-12-21
 

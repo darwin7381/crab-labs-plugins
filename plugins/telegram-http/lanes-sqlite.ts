@@ -1,4 +1,4 @@
-import { Database } from 'bun:sqlite'
+import { Database, type Statement } from 'bun:sqlite'
 import { realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 
@@ -114,11 +114,32 @@ export function afterStateCommit(db:Database, fold:Publication) {
   else fold()?.()
 }
 
+// Let Bun unwind a failed transaction, including ROLLBACK TO and RELEASE.
+function guardWriter(db:Database, sql = '') {
+  const fault = lockedWriters.get(db)
+  if (fault && !/^\s*(ROLLBACK|RELEASE)\b/i.test(sql)) throw fault
+}
+
 function observeTransactions(db:Database) {
   const transaction = db.transaction.bind(db)
   db.transaction = ((fn: (...args:any[])=>any) => {
-    const tx = transaction(fn)
-    const wrap = (run:typeof tx) => function(this:unknown,...args:any[]) {
+    // Bun 1.4+ prepares its transaction controls privately. Throw inside
+    // the callback so even a caught reader fault forces Bun to roll back.
+    let callbackError: unknown
+    const checked = function(this:unknown,...args:any[]) {
+      try {
+        const result = fn.apply(this,args)
+        guardWriter(db)
+        return result
+      } catch (e) {
+        callbackError = e
+        throw e
+      }
+    }
+    let tx
+    try { tx = transaction(checked) } catch (e) { sqliteError(db,e) }
+    const wrap = (run:typeof checked) => function(this:unknown,...args:any[]) {
+      guardWriter(db)
       const parent = pending.get(db)
       const batch = parent ?? []
       const before = batch.length
@@ -130,8 +151,14 @@ function observeTransactions(db:Database) {
       try { result = run.apply(this,args) }
       catch (e) {
         batch.length = before
-        throw e
-      } finally { if (!parent) pending.delete(db) }
+        // Only classify failures from Bun's own transaction controls.
+        // The callback may have touched a different database.
+        if (e === callbackError) throw e
+        sqliteError(db,e)
+      } finally {
+        callbackError = undefined
+        if (!parent) pending.delete(db)
+      }
       if (!parent && batch.length) {
         const observers = batch.map(fold=>fold())
         for (const notify of observers) notify?.()
@@ -144,51 +171,58 @@ function observeTransactions(db:Database) {
   }) as Database['transaction']
 }
 
-// Bun's query() calls prepare() on cache misses. Observe both preparation
-// and sqlite3_step, including errors raised only after yielding several rows.
+// Observe both preparation and sqlite3_step, including errors raised only
+// after yielding several rows.
 // Keep this local to state.db. Other SQLite databases retain their own policy.
 export function observeState(db: Database) {
-  // Bun 1.3.11 only finalizes cached queries at close. Its default 20
-  // entries are exhausted during a normal offer. Keep the fixed SQL set
-  // cached on this connection only, restoring the global limit synchronously.
   const path = canonical(db.filename)
   names.set(db,path)
   observeTransactions(db)
-  // COMMIT and BEGIN use prepared run() too. Keep ROLLBACK available
-  // until Bun has unwound the failing transaction and any savepoint.
-  const guard = (sql:string) => {
-    const fault = lockedWriters.get(db)
-    if (fault && !/^\s*(ROLLBACK|RELEASE)\b/i.test(sql)) throw fault
+
+  // query() calls public prepare() on Bun 1.3.11 and bypasses it on 1.4+.
+  // Observe either result once, including cache hits and re-prepared queries.
+  const observed = new WeakSet<Statement>()
+  function observe(sql:string, stmt:Statement) {
+    if (observed.has(stmt)) return stmt
+    const wrap = <T>(step: (...args:any[]) => T) => (...values:any[]) => {
+      guardWriter(db,sql)
+      try { return step.apply(stmt,values) } catch (e) { sqliteError(db,e) }
+    }
+    stmt.get = wrap(stmt.get)
+    stmt.all = wrap(stmt.all)
+    stmt.run = wrap(stmt.run)
+    stmt.values = wrap(stmt.values)
+    stmt.raw = wrap(stmt.raw)
+    const iterate = stmt.iterate.bind(stmt)
+    stmt.iterate = function* (...values) {
+      guardWriter(db,sql)
+      try { yield* iterate(...values) } catch (e) { sqliteError(db, e) }
+    }
+    stmt[Symbol.iterator] = () => stmt.iterate()
+    observed.add(stmt)
+    return stmt
   }
+  db.prepare = ((...args: Parameters<Database['prepare']>) => {
+    try { return observe(args[0], Database.prototype.prepare.call(db, ...args)) }
+    catch (e) { sqliteError(db, e) }
+  }) as Database['prepare']
+  // Bun 1.3.11 only finalizes cached queries at close. Its default 20
+  // entries are exhausted during a normal offer. Keep the fixed SQL set
+  // cached on this connection only, restoring the global limit synchronously.
+  const cache = Database as typeof Database & { MAX_QUERY_CACHE_SIZE: number }
   const query = db.query.bind(db)
   db.query = ((sql: string) => {
-    const limit = Database.MAX_QUERY_CACHE_SIZE
-    Database.MAX_QUERY_CACHE_SIZE = Math.max(limit, 128)
-    try { return query(sql) } catch (e) { sqliteError(db,e) } finally { Database.MAX_QUERY_CACHE_SIZE = limit }
+    const limit = cache.MAX_QUERY_CACHE_SIZE
+    cache.MAX_QUERY_CACHE_SIZE = Math.max(limit, 128)
+    try { return observe(sql,query(sql)) }
+    catch (e) { sqliteError(db,e) }
+    finally { cache.MAX_QUERY_CACHE_SIZE = limit }
   }) as Database['query']
   const exec = db.exec.bind(db)
   db.exec = db.run = (...args) => {
-    guard(args[0])
+    guardWriter(db,args[0])
     try { return exec(...args) } catch (e) { sqliteError(db, e) }
   }
-  db.prepare = ((...args: Parameters<Database['prepare']>) => {
-    try {
-      const stmt = Database.prototype.prepare.call(db, ...args)
-      for (const method of ['get', 'all', 'run', 'values', 'raw'] as const) {
-        const step = stmt[method].bind(stmt)
-        stmt[method] = ((...values: any[]) => {
-          guard(args[0])
-          try { return step(...values) } catch (e) { sqliteError(db, e) }
-        }) as typeof step
-      }
-      const iterate = stmt.iterate.bind(stmt)
-      stmt.iterate = function* (...values) {
-        guard(args[0])
-        try { yield* iterate(...values) } catch (e) { sqliteError(db, e) }
-      }
-      return stmt
-    } catch (e) { sqliteError(db, e) }
-  }) as Database['prepare']
 }
 
 // Only once on writer boot. Exercise the root of every table and the
