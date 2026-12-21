@@ -4,8 +4,8 @@
 
 1. 先關自動換帳，暫停網站整機切換和 runner 收件，備份程式、服務設定、工作日誌和歷史。對照每個 Call 的 claim、工作編號、合併關係、啟動時間、工具事件和 CLI 鎖。即使儀表顯示 idle，`queued` 的母件和子件也可能已執行。證據不足時保留 `held`，請主人逐件核對，禁止重送原文。
 2. 分開記錄登入來源 `CODEX_RUNNER_AUTH_FROM` 和對話來源 `CODEX_RUNNER_SESSIONS_FROM`。前者是帳號庫目錄，後者是舊 Codex home，下面才有 `sessions/`。用日誌裡每個 session ID 對照唯一的 rollout 和 `session_meta.id`，遷移後再核一次。agy 要核對本機對話檔目錄。
-3. 在升級與降版兩份服務設定都明寫相同的絕對路徑 `CODEX_RUNNER_CODEX_HOME`，每支一個私有目錄。移除 `inherit`，新版拒絕這個值，舊版會回到個人登入。核對來源與目標登入、鎖均為服務使用者所有的 0600 一般檔、連結數 1，裝置與 inode 組合互不相同。禁止輸出登入內容。
-4. 先確認回退條件。逐件查明待轉送、`held`、待接續、待交付、失效登入及未確認的通知。查 CLI 自己的工作鎖和每次嘗試的鎖，即使監督程序消失也要等 CLI 結束。核對 BTCC 逐列接受解除，並在接收端確認 inactive。僅有 HTTP 200 或等滿 600 秒都不足以放行。
+3. 在升級與降版兩份服務設定都明寫相同的絕對路徑 `CODEX_RUNNER_CODEX_HOME`，每支一個服務使用者持有的 0700 目錄。移除 `inherit`，新版拒絕這個值，舊版會回到個人登入。核對來源與目標登入、鎖均為服務使用者所有的 0600 一般檔、連結數 1，裝置與 inode 組合互不相同。禁止輸出登入內容。
+4. 先確認回退條件。逐件查明待轉送、`held`、舊版接續標記、待交付、失效登入及未確認的通知。查 CLI 自己的工作鎖和每次嘗試的鎖，即使監督程序消失也要等 CLI 結束。核對 BTCC 逐列接受解除，並在接收端確認 inactive。僅有 HTTP 200 或等滿 600 秒都不足以放行。
 
 ## 部署順序
 
@@ -14,7 +14,7 @@
 3. 各執行主機、網站與輪詢器先裝同層的 `codex_quota.py`，再裝 `codex-swap.py`。依 codex-accounts 的 `DEPLOY.md` 更新輪詢器、網站和前端。額度站帳號分配頁顯示每支已登記 runner 最近回報的帳號及待切換目標。
 4. 整份更新 telegram-http，含共用讀取器、Python gate 與所有 runner 模組。確認 Bun 可使用 flock。同步重載 daemon。一般讀取器以 agent 找到 `runners/`，若同名且 daemon 帶明確 tmux，為 runner 指定 `USAGE_WALL_WRITER=codex-runner`。Claude 保留原設定。
 5. 逐支在停止的服務環境帶入上述三個路徑，在 `codex-runner/` 執行 `bun codex-runner.ts --setup`。不加 `--force`。檢查既有實體副本和 rollout，來源忙碌或權限不合即停止遷移。agy 略過 Codex setup。
-6. 核對 `ONSEN_OWNER`、備援通知對話及已有的轉送設定。先啟用一支，確認 claim、釘選、獨立 OK、接續及 BTCC 回執，並驗證忙碌中整機切換只顯示待辦，空檔才更新副本。再逐支啟用，最後解除自動換帳的空字串覆寫。
+6. 核對 `ONSEN_OWNER`、備援通知對話及已有的轉送設定。先啟用一支，確認 claim、釘選、獨立 OK、中斷件保留、新工作放行及 BTCC 回執，並驗證忙碌中整機切換只顯示待辦，空檔才更新副本。再逐支啟用，最後解除自動換帳的空字串覆寫。
 
 ## 降版警告
 
@@ -22,17 +22,26 @@
 
 保留新版獨立 relay 到 active 都已解除且回執完整。確認頂層沒有舊 runner 快照，再停 relay 排程，最後才回退 keeper 與網站。保留 `runners/` 的記錄，舊 keeper 不掃子目錄。
 
-## 執行與復原
+## 第四輪的執行與復原
 
-- 上限期間只允許專用 scratch 裡的極小呼叫。Codex 使用 `exec --ephemeral` 及唯讀沙箱，agy 使用獨立 print。提示都是 `Reply with the single word OK.`。每支以自己的登入、該工作實際模型、供應商與推理設定試探。登入或設定變更、重置時間、新訊息或 Call 會提早檢查，預設每 60 秒一次。結果矛盾、過期或無法核實時繼續等。只有乾淨的 OK 會開放佇列。
-- 中斷工作佔住 session。帶附件的工作分開執行。每件有自己的子目錄、輸入清單和產出歸屬。未執行工具且證據完整才可照原文重跑。已執行或無法排除時，比對事件 ID、本機歷史及 CLI 身分，落盤授權一次同 ID 的接續短訊。缺歷史、ID 不符、接續失敗或取消有痕跡的工作，一律保留核對。
-- 先持久化收件與去重鍵才 ACK。放行前再次核對 pull 或 take、Call、connector 及每一筆 claim。CLI 繼承工作鎖，監督程序失聯時以鎖和退出紀錄裁定。轉送先寫本機及 Onsen Item 的 `background` 事件並讀回，回執不明只可沿用原鍵和原收件人，禁止本機重跑。
-- Codex 的整機待辦、登入失效重取與額度自動換帳共用受鎖的原子替換。冷卻鍵使用帳號和穩定的模型識別。個人登入與其他 runner 都不被自動換帳改寫。明確登入失效時通知主人，從帳號庫重取同帳一次，仍失效則停等重新登入。agy 不參與 Codex 帳號切換。
-- 每輪進入和實際工作恢復各通知一次。runner 每分鐘更新自己的 `runners/runner-<agent>.json`。有效期 180 秒，確認解除七日後才清理自己的記錄。relay 保留跨輪事件和未決解除，逐筆確認 `ok=true`、`upserted=1`、`skipped=[]`。
+每次上限中斷都把該次執行涉及的工作記成 `held`，原因是「撞到用量上限中斷」。即使事件流中沒有工具，也不重跑、不發接續指令、不轉送。升級時舊版待重做標記轉為人工核對。一般新工作仍沿用原對話。純時間逾時的 `#dev` 另見[既有問題](../../../docs/codex-runner-known-issues.md)。
+
+| 情境 | 行為 |
+|---|---|
+| Onsen | Item 回報 `stuck`，保留 claim。take Call 只寫 `result.outcome=input_required`。pull Call 的結果必須搭配終態，用 `failed` 帶同一 outcome。空閒時顯示 `input_required`。 |
+| 通知 | 設定 `ONSEN_OWNER` 或備援對話。進入、解除各一則。解除時合列工作、Call 或訊息編號、session、是否見過工具及最後工具，請主人決定是否重送。拒收會保留原鍵重試，顯示失敗狀態。 |
+| 人工核對 | 主人決定重送時另送一件新工作。核對後可在對應成員環境執行 `bun codex-runner.ts --ack-held j123`。runner 收到控制檔後記錄核對時間，停止提醒，原件仍是 held，沒有改報完成。已有 held 日誌仍不可直接降版。 |
+| 排隊 | held 不占執行名額。新工作照既有優先序排隊，解除後同一 session 也能執行。提示開頭提醒未核對的中斷件，不附原文或工具參數。跨來電者及帶附件的 Call 分開執行。若已設定轉送，沿用未開工 Call 與重大警報規則。 |
+| 試探 | 專用暫存目錄只問 `Reply with the single word OK.`。Codex 用唯讀 ephemeral，agy 用獨立 print。Linux 需要 Landlock ABI 3，Darwin 需要 sandbox-exec。不能建立隔離環境就繼續等待。預設每 60 秒一次，換登入、換設定或到達重置時間可提早檢查。新訊息和 Call 不加速。所有被拒的模型都在同一有效登入下明確回答 OK 才解除。 |
+| 放行 | 先記錄 Item 嘗試並核對 claim，將最早到期的單調時鐘期限交給 gate。在建立 CLI 前再確認期限。另有監督程序持鎖，gate 失聯時收尾同組程序。缺退出證據時保留工作供核對。 |
+| 換帳 | 安裝與換帳只給 runner 私有存取副本，續期資料留在來源。升級既有副本也要停機執行 setup。整機指派先記錄後切換。核對前停止放行新工作，等 CLI 空閒後跟進。401 時每個同帳來源版本最多重取一次，更新該帳號庫後再驗證。agy 不使用 Codex 帳號庫。 |
+| 狀態 | 日誌是唯一決策來源。每分鐘發布成員快照，180 秒過期。獨立 relay 跨成員輪替，只上報現況。逐列確認 `ok=true`、`upserted=1`、`skipped=[]`。舊版漏掉的重開、blind 和歷史缺口由 `usage_wall.py --status` 列出，查明後用 `--ack-runner-alert <id>` 核銷。 |
+
+降版另核對換帳鎖、整機指派代次、私有目錄與實體檔版本，以及最後一次解除所屬 episode 和回執時間。[第四輪對照](../../../docs/codex-runner-review4.md) 記載舊版實測及修正範圍。
 
 ## 工作站重測
 
-在本機的 `plugins/telegram-http` 目錄執行 `bash review3/review.sh all`，檢查第一輪基準、N01–N26、K7–K12、D1–D10 和 C1–C3。腳本會使用同層三個 repo 及舊版 git 物件，並隔離網路。下方是額外回歸。跨庫整合測試需要上述 codex-accounts 副本，會同時啟動兩個 runner 實例、假的 CLI 與實際的本機換帳工具，所有登入均為測試產生的假資料。省略 `CODEX_ACCOUNTS_TEST_REPO` 時只跑本庫的測試。
+在本機的 `plugins/telegram-http` 目錄執行 `bash review3/review.sh all`，檢查仍適用的歷次案例、第四輪中斷流程、K7–K12、D1–D10、C1–C6 及 relay 解除回執。執行 `bash review4/baseline.sh` 對照分支前版本。腳本會使用同層三個 repo 及舊版 git 物件，並隔離網路。下方是額外回歸。跨庫整合測試需要上述 codex-accounts 副本，會同時啟動兩個 runner 實例、假的 CLI 與實際的本機換帳工具，所有登入均為測試產生的假資料。省略 `CODEX_ACCOUNTS_TEST_REPO` 時只跑本庫的測試。
 
 ```bash
 (
@@ -80,7 +89,7 @@
 
 Claude 的 model 切換事實檔（J:495–518,595–608）、TUI 用量選單、每成員 fleet-pin 及上述 BTCC 釘選預排不適用於每次另開 CLI 的 runner。Codex 只有一份整機登入，這次授權的自動切換條件是已碰限。agy 使用自己的 CLI 登入，沒有 Codex 帳號庫、切換工具或每帳號的 Codex 額度視窗。不可替 agy 換掉整機 Codex 登入。
 
-## 完成後的對照與測試
+## 第一輪完成時的歷史對照與測試
 
 以下行號對應 telegram-http `f1212372`、JCS `6d0b5c9`、codex-accounts `68104f0`。R、J、A、P 延用上表記號。W、G、T 分別是 `codex-runner/` 下的 `runner-wall.ts`、`group-probe.ts`、`codex-runner.test.ts`。K 是 JCS 的 `tools/harness/tests/test_usage_wall_runner.py`，Q 是 A 的 `tests/test_poller.py`。
 
