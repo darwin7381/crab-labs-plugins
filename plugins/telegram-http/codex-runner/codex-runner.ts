@@ -917,6 +917,7 @@ export class CodexRunner {
   private sweeping = false
   private timers = new Set<ReturnType<typeof setTimeout>>()
   private wallTimer?: ReturnType<typeof setTimeout>
+  private forwarding = new Set<string>()
   private reporting = new Set<string>()
   private stopped = false
   private formsLoop: Promise<void> | null = null
@@ -1316,8 +1317,7 @@ export class CodexRunner {
       this.log('info', `${j.id}: Call ${callId} from ${it.sender} answers ${this.cfg.agent}'s Call ${answering.callId} (made by ${o.id}): run in its session`
         + (j.conversation_id ? `, the reaction also into conversation ${j.conversation_id}` : ''))
     }
-    this.fromItem(j, itemId)
-    this.state.jobs.push(j)
+    this.enqueue(j, itemId)
     this.stats.taken++
     this.log('info', `${j.id}: ${callId ? `Call ${callId}` : followUp ? `a reply to #${p.reply_to_id} (no Call)` : `peer_call #${n} without a Call yet (looked up in ${Math.round(this.cfg.lookupDelayMs / 1000)} s)`} from ${it.sender}, thread ${t}${thread ? (this.state.sessions[j.key] ? ' (its session)' : ' (a new session)') : home ? ` (the home thread${this.state.sessions[j.key] ? '' : ', a new session'})` : ' (new)'}, ${atts.length} attachment(s): ${j.state}`)
     if (!thread && !home && followUp) this.log('warn', `${j.id}: a reply with no thread: ${this.name} cannot tell which session it continues (the caller's daemon fills the thread in for a reply_to it remembers; thread=<${this.cfg.engine}#t-…> always works): a new session`)
@@ -1414,8 +1414,7 @@ export class CodexRunner {
       const t = origin?.thread ?? thread ?? this.cfg.homeThread ?? newThread(this.cfg.agent)
       j = { ...base, source: 'call', key: origin?.key ?? `t:${t}`, thread: t, thread_given: true, call_id: null, number: null, no_reply: true, hop: 0 }
     }
-    this.fromItem(j, itemId)
-    this.state.jobs.push(j)
+    this.enqueue(j, itemId)
     this.log('info', `${j.id}: ${it.sender} 回覆了 ${this.cfg.agent} 打的呼叫 ${callId}${number != null ? `（#${number}）` : ''}：交回 ${origin ? `${origin.id} 的` : '（找不到是哪一件打的）'} session，`
       + (j.source === 'person' ? `讀完的反應回對話 ${j.conversation_id}` : '讀完不回給任何人'))
     this.changed(j)
@@ -1446,8 +1445,7 @@ export class CodexRunner {
     const j: Job = { id: `j${++this.state.seq}`, source: 'person', key: chat ? `say:${chat}` : `conv:${conv}`, text: String(p.text ?? ''), attachments: atts,
       state: 'queued', received_at: this.iso(), message_id: mid, conversation_id: conv, via: String(p.via ?? ''), kind: String(p.kind ?? 'text'),
       caller: String(p.from ?? it.sender ?? ''), fact_ref: factRefOf(p, mid), context: contextOf(p), ...(chat ? { chat } : {}) }
-    this.fromItem(j, itemId)
-    this.state.jobs.push(j)
+    this.enqueue(j, itemId)
     this.stats.persons++
     this.log('info', `${j.id}: message ${mid} from ${j.caller} via ${j.via || '?'} (conversation ${conv}${chat ? `, chat ${chat}` : ''}), ${atts.length} attachment(s)`
       + `${atts.some(a => !a.url) ? ` (${atts.filter(a => !a.url).length} without a url)` : ''}: queued`)
@@ -1468,8 +1466,7 @@ export class CodexRunner {
     const atts: Att[] = Array.isArray(it.attachments) ? it.attachments.map((a: any) => ({ name: a?.name ?? null, mime: a?.mime ?? null, kind: a?.kind ?? null, url: a?.url ?? null })) : []
     const j: Job = { id: `j${++this.state.seq}`, source: 'say', key: `say:${it.chat}`, text: String(it.body ?? ''), attachments: atts, state: 'queued',
       received_at: this.iso(), message_id: mid, chat: String(it.chat ?? ''), caller: 'joey' }
-    this.fromItem(j, itemId)
-    this.state.jobs.push(j)
+    this.enqueue(j, itemId)
     this.stats.says++
     this.log('info', `${j.id}: message ${mid} from the page (chat ${j.chat}), item ${itemId}: queued`)
     this.changed(j)
@@ -1489,13 +1486,19 @@ export class CodexRunner {
     const { thread, home, t } = this.sessionThread({ payload: row.payload, refs: Object.fromEntries((row.refs ?? []).map(r => [r.kind, r.value])) })
     const j: Job = { id: `j${++this.state.seq}`, source: 'call', kind: 'mail', key: `t:${t}`, thread: t, thread_given: !!thread, text: `（信 #${mid}，開始時打開）`,
       attachments: [], state: 'queued', received_at: this.iso(), call_id: null, number: null, caller: row.from, mail: { id: mid } }
-    this.fromItem(j, row.id)
-    this.state.jobs.push(j)
+    this.enqueue(j, row.id)
     this.stats.taken++
     this.log('info', `${j.id}: mail #${mid} from ${row.from} (item ${row.id}), thread ${t}${thread ? (this.state.sessions[j.key] ? ' (its session)' : ' (a new session)')
       : home ? ` (the home thread${this.state.sessions[j.key] ? '' : ', a new session'})` : ' (new)'}: queued, opened when it starts`)
     this.changed(j)
     this.pump()
+  }
+  /** Both pull and take go through here once per new item. A refused job or a renewed claim never comes back as fresh input. */
+  private enqueue(j: Job, itemId?: string): void {
+    this.fromItem(j, itemId)
+    if (this.walled() && (j.source === 'say' || (j.source === 'person' && !j.answer_to)
+      || j.kind === 'peer_call' || j.kind === 'answer-call')) j.wall_probe = 'probe_retry'
+    this.state.jobs.push(j)
   }
   /** WO-236 + WO-212: the job a message's work is in (a merged message's is the run it joined) */
   private carrier(j: Job): Job { return (j.merged_into && this.state.jobs.find(x => x.id === j.merged_into)) || j }
@@ -1551,7 +1554,7 @@ export class CodexRunner {
           const atts: Att[] = Array.isArray(it.attachments) ? it.attachments.map((a: any) => ({ name: a?.name ?? null, mime: a?.mime ?? null, kind: a?.kind ?? null, url: a?.url ?? null })) : []
           const j: Job = { id: `j${++this.state.seq}`, source: 'say', key: `say:${it.chat}`, text: String(it.body ?? ''), attachments: atts, state: 'queued',
             received_at: this.iso(), message_id: mid, chat: String(it.chat ?? ''), caller: 'joey' }
-          this.state.jobs.push(j)
+          this.enqueue(j)
           this.stats.says++
           this.log('info', `${j.id}: message ${mid} from the page (chat ${j.chat}), ${atts.length} attachment(s): queued`)
           void this.facts(j, ['delivered'])
@@ -1673,11 +1676,16 @@ export class CodexRunner {
         this.log('warn', `item ${row.id} #${row.number}: kind ${row.kind} is not known here: left waiting`)
         return
     }
-    if (this.walled()) {                                            // the usage limit: forwarded (WALL_FORWARD) or left waiting in Onsen until it lifts
-      if (this.cfg.wallForward && row.call_id && (row.kind === 'call' || (row.kind === 'alert' && critical(row.payload?.text)))) await this.forwardRow(row)
-      return
-    }
-    if ((row.kind === 'alert' || row.kind === 'schedule') && this.cfg.priority) {   // PRIORITY: an alert or a schedule's fire waits its turn (takeAlerts)
+    const wall = this.walled()
+    if (wall) {
+      // Jobs waiting on quota can occupy every ordinary slot. Allow a fresh message or Call through
+      // to pump's single probe slot. Other work stays in Onsen unless a timed or login probe is due.
+      if (row.kind !== 'message' && row.kind !== 'control' && row.kind !== 'call' && !this.wallDue()) {
+        if (this.cfg.wallForward && row.call_id && row.kind === 'alert' && critical(p.text)) await this.forwardRow(row)
+        return
+      }
+      if (this.busy().some(j => j.wall_probe)) return
+    } else if ((row.kind === 'alert' || row.kind === 'schedule') && this.cfg.priority) {   // PRIORITY: an alert or a schedule's fire waits its turn (takeAlerts)
       this.alertsWaiting.set(row.id, row)
       this.soonAlerts()
       return
@@ -1685,7 +1693,7 @@ export class CodexRunner {
     if (row.kind === 'message' || row.kind === 'control') {
       if (row.edit_of_item_id) return this.settleRow(row, 'completed', `person_edit of message ${p.message_id ?? '?'} (item ${row.edit_of_item_id})`)
       if (p.form_id != null && p.say !== true) return this.settleRow(row, 'completed', `form ${p.form_id}: a form answer, not a message`)
-    } else if (!(this.cfg.mergeCalls && row.kind === 'call')
+    } else if (!wall && !(this.cfg.mergeCalls && row.kind === 'call')
       && (this.cfg.priority && row.kind !== 'schedule' && row.kind !== 'alert' ? this.highSlots() : this.openSlots()) <= (row.kind === 'schedule' ? this.reserved() : 0)) return   // stays waiting (queued in Onsen) until a job ends (after() looks again)
     if (!(await this.takeRows([row])).has(row.id)) return
     await this.takeWork(this.items.takeGiven(row.id) ?? row)
@@ -1723,7 +1731,7 @@ export class CodexRunner {
    *  already. Its newest runs; the older ones (and any older than the newest one taken before) are taken and completed with no run, their
    *  Calls' result a runner note naming the Call they were merged into. Monitors in the order their oldest alert came */
   private async takeAlerts(): Promise<void> {
-    if (this.stopped || this.alertTaking || !this.alertsWaiting.size || !this.take?.canReceive) return
+    if (this.stopped || this.walled() || this.alertTaking || !this.alertsWaiting.size || !this.take?.canReceive) return
     if (this.openSlots() <= this.reserved() || this.state.jobs.some(j => (j.kind === 'alert' || j.kind === 'scheduled') && j.state === 'queued')) return
     this.alertTaking = true
     try {
@@ -1859,8 +1867,9 @@ export class CodexRunner {
     this.log('warn', `${j.id}: usage limit: ${back.length} job(s) wait, reset ${iso}, next timed probe ${this.iso(this.nextWallProbe())}`)
     this.changed()
     this.armWallCheck()
-    if (this.cfg.wallForward) void this.forwardQueued()
-    queueMicrotask(() => this.pump())                              // recover() may still be walking the jobs
+    this.alertsWaiting.clear()                                     // peek re-lists them under the new rules
+    if (this.cfg.wallForward) void this.forwardQueued().then(() => this.pump())
+    else queueMicrotask(() => this.pump())                         // recover() may still be walking the jobs
     if (this.take?.canReceive) this.peek?.reset()                  // what waits in Onsen is looked at again (WALL_FORWARD takes it on)
   }
   private clearWall(j: Job): void {
@@ -1871,7 +1880,7 @@ export class CodexRunner {
     for (const x of s.jobs) x.wall_probe = undefined
     if (this.take?.canReceive) this.peek!.reset()
   }
-  /** CODEX_RUNNER_WALL_FORWARD: one Call or alert, sent to this member while walled, goes to the forward member as a Call; the original's
+  /** CODEX_RUNNER_WALL_FORWARD: a critical alert sent while walled goes directly to the forward member as a Call; the original's
    *  result says so and its Item is completed. Not sent (no answer, a refusal): the row goes back to waiting */
   private async forwardRow(row: InboxItem): Promise<void> {
     if (!(await this.takeRows([row])).has(row.id)) return
@@ -1883,7 +1892,7 @@ export class CodexRunner {
   /** send it on and settle the original; false: not sent */
   private async forwardOne(itemId: string, from: string, kind: string, callId: string | null, at: string, text: string): Promise<boolean> {
     const to = this.cfg.wallForward!, until = this.state.walled_until ?? ''
-    const body = [`〔轉給你：原收件人 ${this.cfg.agent}，它的 Codex 用量到上限（到 ${until}），這段期間不領件〕`,
+    const body = [`〔轉給你：原收件人 ${this.cfg.agent}，它的 Codex 用量到上限（到 ${until}）〕`,
       `原寄件人 ${from}（${kind === 'alert' ? '警報' : '呼叫'}${callId ? ` Call ${callId}` : ''}，${at.slice(0, 16).replace('T', ' ')}Z）`, '', text].join('\n')
     let r: Answer = null
     try { r = await this.onsen.req('POST', '/send', { to, kind: 'peer_call', dedupe: `wall-forward:${itemId}`, payload: { text: cut(body, SEND_TEXT_MAX) } }) } catch (e) { this.stats.last_error = String(e) }
@@ -1899,9 +1908,18 @@ export class CodexRunner {
   /** CODEX_RUNNER_WALL_FORWARD, when the limit is hit: the Calls and alerts already taken and waiting to start go on too (the member's own wakes,
    *  schedules and mail stay) */
   private async forwardQueued(): Promise<void> {
-    for (const x of this.state.jobs.filter(y => y.state === 'queued' && y.item_id && y.call_id && !y.wake && !y.mail && (this.turnKind(y) === 'call' || (y.kind === 'alert' && critical(y.own_text ?? y.text))))) {
-      if (!(await this.forwardOne(x.item_id!, x.caller ?? '?', x.kind === 'alert' ? 'alert' : 'call', x.call_id ?? null, x.received_at, x.own_text ?? x.text))) continue
-      x.state = 'skipped'; x.why = `用量上限期間轉給 ${this.cfg.wallForward}`; this.changed(x)
+    const pending = this.state.jobs.filter(y => y.state === 'queued' && !y.wall_probe && !this.forwarding.has(y.id)
+      && y.item_id && y.call_id && !y.wake && !y.mail && (this.turnKind(y) === 'call' || (y.kind === 'alert' && critical(y.own_text ?? y.text))))
+    // More than one run can hit the first wall. Reserve the whole batch before the first network wait.
+    for (const x of pending) this.forwarding.add(x.id)
+    try {
+      for (const x of pending) {
+        if (this.stopped || x.state !== 'queued') continue
+        if (!(await this.forwardOne(x.item_id!, x.caller ?? '?', x.kind === 'alert' ? 'alert' : 'call', x.call_id ?? null, x.received_at, x.own_text ?? x.text))) continue
+        x.state = 'skipped'; x.why = `用量上限期間轉給 ${this.cfg.wallForward}`; this.changed(x)
+      }
+    } finally {
+      for (const x of pending) this.forwarding.delete(x.id)
     }
   }
   // ---------------------------------------------------------------- at most N at once, one per conversation
@@ -1911,7 +1929,7 @@ export class CodexRunner {
     const wall = this.walled()
     if (!wall && this.cfg.priority) this.collapseQueuedAlerts()
     const busy = this.busy()
-    if (wall && (busy.some(j => j.wall_probe) || codexHomeReady(this.cfg))) return
+    if (wall && (this.forwarding.size || busy.some(j => j.wall_probe) || codexHomeReady(this.cfg))) return
     const due = wall ? this.wallDue() : null
     const keys = new Set(busy.map(j => j.key))
     let free = this.cfg.max - busy.length

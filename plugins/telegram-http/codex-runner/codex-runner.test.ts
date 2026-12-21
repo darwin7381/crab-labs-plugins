@@ -2397,7 +2397,7 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     expect(r.state.wall_forwarded).toEqual([])
     expect(r.state.walled_until).toBeNull()
     await until(settled(onsen, a1), 3000, 'the waiting warning released')
-    expect(onsen.sends.filter(x => x.to === 'nestor')).toHaveLength(3)
+    expect(onsen.sends.filter(x => x.dedupe?.startsWith('wall-forward:'))).toHaveLength(3)
   }, 40_000)
 
   test('alerts already queued when the switch came on: one monitor\'s older ones are merged, never run; unset keeps first in, first out', async () => {
