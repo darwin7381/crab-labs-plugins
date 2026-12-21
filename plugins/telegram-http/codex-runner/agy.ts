@@ -23,6 +23,7 @@ export function readAgyEvents(file: string) {
     let e: any
     try { e = JSON.parse(line) } catch { continue } // a poll can see a partial line
     if (e?.event === 'init' && typeof e.conversation_id === 'string') session = e.conversation_id
+    if (e?.event === 'error') error = failureText(e) || 'agy failed'
     if (e?.event === 'result' && e.result) {
       const r = e.result
       status = r.status

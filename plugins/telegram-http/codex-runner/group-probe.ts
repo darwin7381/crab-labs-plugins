@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { agyArgv } from './agy.ts'
 import type { Cfg } from './codex-runner.ts'
-import { failureText, fingerprint, usageWall } from './runner-wall.ts'
+import { failureText, fingerprint, startupWall, usageWall } from './runner-wall.ts'
 
 const run = promisify(execFile)
 const TIMEOUT = 120_000
@@ -15,18 +15,24 @@ const PROMPT = 'Reply with the single word OK.'
 type Outcome = 'ok' | 'walled' | 'unknown'
 type Slot = { started: number; finished: number | null; result: Outcome | null }
 
-export function probeResult(engine: Cfg['engine'], lines: string, cleanExit: boolean): Outcome {
-  let answer = '', completed = false, failed = false
+export function probeResult(engine: Cfg['engine'], lines: string, cleanExit: boolean, stderr = ''): Outcome {
+  let answer = '', completed = false, failed = false, started = false
   for (const line of lines.split('\n')) {
     let e: any
     try { e = JSON.parse(line) } catch { continue }
     if (engine === 'agy') {
+      if (e?.event === 'init') started = true
+      if (e?.event === 'error') {
+        if (usageWall(failureText(e), 0)) return 'walled'
+        failed = true
+      }
       if (e?.event !== 'result') continue
       completed = e.result?.status === 'SUCCESS'
       if (!completed && usageWall(failureText(e.result), 0)) return 'walled'
       if (!completed) failed = true
       answer = String(e.result?.response ?? '')
     } else {
+      if (e?.type === 'thread.started' || e?.type === 'turn.started') started = true
       if (e?.type === 'turn.failed' || e?.type === 'error') {
         if (usageWall(failureText(e), 0)) return 'walled'
         failed = true
@@ -35,6 +41,7 @@ export function probeResult(engine: Cfg['engine'], lines: string, cleanExit: boo
       if (e?.type === 'item.completed' && e.item?.type === 'agent_message') answer = String(e.item.text ?? '')
     }
   }
+  if (!cleanExit && !started && !completed && startupWall(stderr, 0)) return 'walled'
   return cleanExit && completed && !failed && /^ok[.!]?$/i.test(answer.trim()) ? 'ok' : 'unknown'
 }
 
@@ -49,7 +56,7 @@ async function scratch(cfg: Cfg, env: NodeJS.ProcessEnv): Promise<Outcome> {
       { cwd, env, timeout: TIMEOUT, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 })
     return probeResult(cfg.engine, stdout, true)
   } catch (e: any) {
-    return probeResult(cfg.engine, String(e.stdout ?? ''), false)
+    return probeResult(cfg.engine, String(e.stdout ?? ''), false, String(e.stderr ?? ''))
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }

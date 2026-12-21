@@ -29,7 +29,25 @@ export function failureText(e: any): string {
   const message = typeof error === 'string' ? error : error?.message ?? e?.message
   const detail = [error?.code, e?.code, error?.type, error?.status, e?.status, e?.finished_reason, message]
     .filter(v => typeof v === 'number' || typeof v === 'string' && !!v).join(' ')
-  return typeof message === 'string' && message && !usageWall(detail, 0) ? message : detail
+  if (!usageWall(detail, 0)) return typeof message === 'string' && message ? message : detail
+  const reset = error?.resets_at ?? error?.resetsAt ?? e?.resets_at ?? e?.resetsAt
+  const at = typeof reset === 'number' ? reset * (reset < 1e11 ? 1000 : 1)
+    : typeof reset === 'string' ? Date.parse(reset) : NaN
+  if (at > 0 && at < 8.64e15) return 'usage limit resets at ' + new Date(at).toISOString()
+  const delay = error?.resets_in_seconds ?? error?.retry_after_seconds ?? e?.resets_in_seconds ?? e?.retry_after_seconds
+  if (Number.isSafeInteger(delay) && delay > 0) return 'usage limit retry in ' + delay + ' seconds'
+  return detail
+}
+
+/** Only a failed launch before a session exists can use a top-level CLI
+ * diagnostic. Never scan a job's tool logs or return the diagnostic text. */
+export function startupWall(stderr: string, now: number): number | null {
+  for (const line of stderr.split('\n')) {
+    if (!/^\s*(?:(?:fatal )?error:\s*)?(?:HTTP\b|429\b|API error:|resource[_ ]exhausted|usage[_ ]limit|rate[_ ]limit|quota\b|you've hit your usage limit)/i.test(line)) continue
+    const at = usageWall(line, now)
+    if (at) return at
+  }
+  return null
 }
 
 // Only inspect failed CLI events, never user prompts, tool output or assistant prose.

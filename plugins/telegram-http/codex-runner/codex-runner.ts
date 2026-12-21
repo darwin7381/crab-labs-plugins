@@ -59,7 +59,7 @@
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
 import { personCanProbe } from '../usage-wall.ts'
 import { groupProbe } from './group-probe.ts'
-import { canRotate, failureText, rotate, loginIdentity, newEpisode, publishWall, recordTransition, usageWall, type Episode } from './runner-wall.ts'
+import { canRotate, failureText, rotate, loginIdentity, newEpisode, publishWall, recordTransition, startupWall, usageWall, type Episode } from './runner-wall.ts'
 export { usageWall } from './runner-wall.ts'
 import { agyArgv, readAgyEvents } from './agy.ts'
 import { readRegs, writeReg, type WakeReg } from './codex-wake.ts'
@@ -757,7 +757,8 @@ export function readEvents(file: string): { session: string | null; completed: b
     else if (e?.type === 'turn.failed' || e?.type === 'error') {
       if (e.type === 'turn.failed') failed = true
       const msg = failureText(e)
-      if (!error || !usageWall(error, 0)) error = msg || error || 'turn failed'
+      if (!error || !usageWall(error, 0) || (e.type === 'turn.failed' && usageWall(msg, 0)
+        && /(?:try again|retry in|resets? (?:at|on|in))/i.test(msg))) error = msg || error || 'turn failed'
     }
   }
   return { session, completed: completed && !failed, failed, error }
@@ -2734,7 +2735,16 @@ export class CodexRunner {
         renameSync(tmp, lastFile)
       } catch (e) { j.why = `無法儲存 agy 最後答案（${e}）` }
     }
-    const wall = !ev.completed ? usageWall(ev.error, this.now()) : null
+    let wall = !ev.completed ? usageWall(ev.error, this.now()) : null
+    let stderr: string | undefined
+    const diagnostic = () => {
+      if (stderr === undefined) {
+        try { stderr = readFileSync(join(meta, `run-${j.n}.stderr`), 'utf8') } catch { stderr = '' }
+      }
+      return stderr
+    }
+    if (!wall && !ev.completed && !ev.session && !signal && code !== 0 && !j.timed_out)
+      wall = startupWall(diagnostic(), this.now())
     // #dev (Chiron mesh 13257): the first time its limit stops it, it goes on once in the same session instead of failing
     if (!wall && j.timed_out && j.dev && !j.dev.continued && !j.why && conv) {
       j.dev.continued = true
@@ -2789,12 +2799,10 @@ export class CodexRunner {
       j.skipped_files = [...big.map(r => `${r}（超過 ${size(this.cfg.maxFileBytes)}，沒有附上）`), ...over.map(r => `${r}（超過 ${this.cfg.maxFiles} 個，沒有附上）`)]
     } else {
       j.outcome = 'failed'
-      let stderr = ''
-      try { stderr = readFileSync(join(meta, `run-${j.n}.stderr`), 'utf8') } catch {}
       const why = j.why ?? (j.timed_out ? `超過 ${dur(this.limit(j))}沒結束，已停止`
         : adopted ? `codex-runner 重新啟動時，這一件的 ${this.cfg.engine} 程序已經不在，事件裡也沒有完成的紀錄`
           : signal ? `${this.cfg.engine} 被 ${signal} 結束` : code === 0 && noLast ? `${this.cfg.engine} 結束了，但沒有留下最後一則訊息` : `${this.cfg.engine} 結束碼 ${code}`)
-      const t = tail(stderr.trim(), 30, 3000)
+      const t = tail(diagnostic().trim(), 30, 3000)
       const sofar = agy?.last ?? lastAgentText(file)      // WO-235: what it had said so far goes out with the failure
       j.result_text = [`${this.name} 這一件沒做完：${why}。`, sofar ? `\n做到的最後一段：\n${cut(sofar, 4000)}` : '', ev.error ? `\n${this.name} 回報的錯誤：${cut(ev.error, 500)}` : '',
         t ? `\n錯誤輸出的最後幾行：\n\`\`\`\n${t}\n\`\`\`` : '\n（沒有錯誤輸出）'].join('\n').trim()
