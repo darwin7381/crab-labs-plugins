@@ -67,7 +67,7 @@ import { readRegs, writeReg, type WakeReg } from './codex-wake.ts'
 import { serviceJson, warnWrite } from '../outbound-log.ts'
 import { serviceFetch, stderrLog, type HttpLog } from '../service-http.ts'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, appendFileSync, lstatSync } from 'node:fs'
+import { fsyncSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, appendFileSync, lstatSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { basename, dirname, extname, join, relative } from 'node:path'
 import { OnsenInbox, OnsenPuller, itemKey, type HandResult, type PullItem } from '../onsen-inbox.ts'
@@ -519,6 +519,7 @@ export type Job = {
   own_text?: string
   /** Queued: a fresh item gets one attempt. Starting/running: only this job can clear the wall, even after restart. */
   wall_probe?: WallProbe
+  attempt?: string; generation?: number
   continuation?: string
   run_auth?: string | null
   run_model?: string | null
@@ -564,7 +565,7 @@ export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, S
   /** The reset time is a probe deadline. Keep the episode (and the bridge's blocker) until a probe gets through. */
   walled_until?: string | null; walled_since?: string | null; walled_note?: string | null
   wall_last_at?: string | null; wall_auth?: string | null
-  verified_at?: number
+  generation?: number; verified_at?: number
   episode?: Episode
   /** Saved with the transition. A lost acknowledgement replays the exact same Onsen write. */
   wall_notices?: Array<{ to?: string; conversation_id?: string; sender: 'system:alert'; body: string; idem_key: string; sent_at: string }>
@@ -937,6 +938,7 @@ export class CodexRunner {
   private sweeping = false
   private timers = new Set<ReturnType<typeof setTimeout>>()
   private wallTimer?: ReturnType<typeof setTimeout>
+  private storageFailed = false
   private sendingWallNotices = false
   private rotating?: { ep: Episode; refused: State['wall_auth'] }
   private checking?: { ep: Episode; auth: string | null; model: string | null; walls: number }
@@ -1014,12 +1016,14 @@ export class CodexRunner {
     try {
       const j = JSON.parse(readFileSync(join(this.cfg.stateDir, 'state.json'), 'utf8'))
       if (j && j.v === 1 && Array.isArray(j.jobs)) return { ...empty, ...j }
-    } catch {}
-    return empty
+    } catch (e: any) {
+      if (e?.code === 'ENOENT') return empty
+    }
+    throw new Error('Cannot validate runner journal, paused for inspection')
   }
   /** the state file (atomic, 0600). A stopped runner writes it once more (stop) and never again: the next one owns it */
-  save(force = false): void {
-    if (this.stopped && !force) return
+  save(force = false): boolean {
+    if (this.storageFailed || (this.stopped && !force)) return false
     const s = this.state
     const done = s.jobs.filter(j => !OPEN.has(j.state))
     if (done.length > KEEP_DONE) {
@@ -1030,7 +1034,19 @@ export class CodexRunner {
     if (s.says.length > 2000) s.says = s.says.slice(-2000)
     this.restoreEpisode()
     const f = join(this.cfg.stateDir, 'state.json'), tmp = f + '.tmp'
-    try { writeFileSync(tmp, JSON.stringify(s, null, 1), { mode: 0o600 }); renameSync(tmp, f) } catch (e) { this.log('error', `state not written: ${e}`) }
+    try {
+      const fd = openSync(tmp, 'w', 0o600)
+      try { writeFileSync(fd, JSON.stringify(s, null, 1)); fsyncSync(fd) } finally { closeSync(fd) }
+      renameSync(tmp, f)
+      const dir = openSync(this.cfg.stateDir, 'r')
+      try { fsyncSync(dir) } finally { closeSync(dir) }
+      return true
+    } catch {
+      this.storageFailed = true
+      this.log('error', 'journal unavailable, pausing intake and dispatch until restart')
+      void this.stop({ offline: false })
+      return false
+    }
   }
 
   // ---------------------------------------------------------------- life
@@ -1858,14 +1874,21 @@ export class CodexRunner {
     const s = this.state
     if (s.walled_until && !s.episode) {
       s.walled_since ??= s.wall_last_at ?? this.iso()
-      s.episode = { ...newEpisode(this.cfg.agent, s.walled_since), walls: 1, told: true,
-        pending: canRotate(this.cfg, s.wall_auth) }
+      const sent = s.wall_notices?.find(n => n.idem_key.endsWith(':enter'))
+      s.episode = { ...newEpisode(this.cfg.agent, s.walled_since, 'legacy:' + s.walled_until + ':' + s.seq),
+        walls: 1, told: !!sent }
+      if (sent) s.episode.id = sent.idem_key.split(':').at(-2) ?? s.episode.id
+      else this.tellWall()
       recordTransition(this.cfg, s, this.now())
     }
   }
   private publishWall(): void {
     if (this.stopped) return
-    try { publishWall(this.cfg, this.state, this.now()) }
+    try {
+      const retired = this.state.episode?.retired
+      publishWall(this.cfg, this.state, this.now())
+      if (!retired && this.state.episode?.retired) this.save()
+    }
     catch { this.log('warn', 'usage state unavailable, retrying on the next heartbeat') }
   }
   private wallHeartbeat(): void {
@@ -1918,6 +1941,7 @@ export class CodexRunner {
     ep.checked_at = this.iso()
     s.wall_auth = auth
     this.save()
+    if (this.stopped) return
     this.armWallCheck()
     if (result === 'walled') {
       // The live login may stay exhausted for a week while a spare resets
@@ -1946,6 +1970,16 @@ export class CodexRunner {
     j.state = 'held'
     j.why = why
     this.log('warn', `${j.id}: ${why}`)
+    const to = this.cfg.wallForward ?? this.cfg.owner ?? this.cfg.rowSetting?.('ONSEN_OWNER')?.trim()
+    const conversation_id = this.cfg.reportConversation
+    if (to || conversation_id) {
+      const key = `codex:review:${this.cfg.agent}:${j.id}:${j.attempt ?? j.n ?? 0}`
+      const outbox = this.state.wall_notices ??= []
+      if (!outbox.some(n => n.idem_key === key)) outbox.push({ ...(to ? { to } : { conversation_id: conversation_id! }),
+        sender: 'system:alert', body: `${this.cfg.agent} 暫停 ${j.id}${j.call_id ? ' (Call ' + j.call_id + ')' : ''}。${why}`,
+        idem_key: key, sent_at: this.iso() })
+      queueMicrotask(() => void this.flushWallNotices())
+    }
     this.closeSpanIfIdle('interrupted')
   }
   /** The refused jobs keep their claims. Restore each part of a merged run before saving the episode. */
@@ -1979,14 +2013,22 @@ export class CodexRunner {
     j.shared_ok = undefined
     // Another session may have already proved the replacement login. A
     // delayed refusal belongs to the old login, including its reset time.
-    if (current && j.run_auth !== undefined && j.run_auth !== current && prior && !same
-      && (first ? prior.confirmed_at : s.wall_auth === current)) {
+    if (j.run_auth === undefined || j.run_model === undefined || j.generation === undefined) {
+      // Pre-upgrade work has no trustworthy launch identity. Only a
+      // side-effect-free probe can give evidence about the current login.
+      if (j.state !== 'held') this.hold(j, '舊工作缺少啟動時的登入或模型資料，請核對進度。')
+      this.changed(j)
+      if (this.walled() && !this.stopped) void this.checkGroup()
+      return
+    }
+    if (j.generation !== (s.generation ?? 0) || j.run_model !== modelIdentity(this.cfg)
+        || j.run_auth !== current || (prior && !same)) {
       this.closeSpanIfIdle('interrupted')
       this.changed()
       queueMicrotask(() => this.pump())
       return
     }
-    const reopen = prior && provisional && this.now() - Date.parse(provisional) < 1800_000
+    const reopen = prior && provisional
     if (reopen) {
       prior.reopened++
       prior.cleared_at = prior.cleared_by = undefined
@@ -1996,7 +2038,7 @@ export class CodexRunner {
       if (prior.restarted_at) prior.blind_at = this.iso()
       else prior.restart_job = j.id
     } else if (first) {
-      const ep = newEpisode(this.cfg.agent, this.iso())
+      const ep = newEpisode(this.cfg.agent, this.iso(), j.attempt ?? j.id + ':' + j.n)
       ep.previous = s.episode?.id
       ep.events = s.episode?.events ?? []
       s.episode = ep
@@ -2005,7 +2047,8 @@ export class CodexRunner {
     s.walled_until = iso
     s.walled_note = 'usage_limit'
     s.wall_last_at = this.iso()
-    s.wall_auth = j.run_auth === undefined ? loginIdentity(this.cfg) : j.run_auth
+    s.wall_auth = j.run_auth
+    s.generation = (s.generation ?? 0) + 1
     s.episode!.walls++
     s.episode!.reset = resetKnown ? until / 1000 : undefined
     const switched = this.wallDue() === 'probe_after_switch'
@@ -2015,6 +2058,7 @@ export class CodexRunner {
     this.log('warn', `${j.id}: usage limit: waiting, reset ${iso}, next timed probe ${this.iso(this.nextWallProbe())}`)
     if (first || reopen) this.transition()
     else { this.changed(); this.publishWall() }
+    if (this.stopped) return
     this.armWallCheck()
     this.alertsWaiting.clear()                                     // peek re-lists them under the new rules
     void this.resolveWall()
@@ -2023,7 +2067,7 @@ export class CodexRunner {
    * The journal keeps pending=true across a restart or a lost helper response. */
   private async resolveWall(): Promise<void> {
     const s = this.state, ep = s.episode!
-    if (this.stopped) return
+    if (this.stopped || !this.save()) return
     if (ep.pending) {
       if (this.busy().length || this.checking) return
       const refused = s.wall_auth
@@ -2060,7 +2104,7 @@ export class CodexRunner {
     ep.confirmed_at = by === 'ok_turn' ? ep.cleared_at : undefined
     ep.blind_at = undefined
     ep.restart_job = undefined
-    this.wallNotice('clear', `✅ ${this.cfg.agent} 的 ${this.name} 用量上限解除，已恢復處理排隊的工作。`)
+    if (by === 'ok_turn') this.wallNotice('clear', `✅ ${this.cfg.agent} 的 ${this.name} 用量上限解除，已恢復處理排隊的工作。`)
     clearTimeout(this.wallTimer)
     s.walled_until = s.walled_since = s.walled_note = s.wall_last_at = s.wall_auth = null
     for (const x of s.jobs) { x.wall_probe = undefined; x.wall_fresh = undefined }
@@ -2077,14 +2121,18 @@ export class CodexRunner {
       return
     }
     const ep = this.state.episode!
-    const episode = ep.id + (event === 'clear' ? ':' + ep.cleared_at : '')
+    if (event === 'clear') {
+      if (ep.notified_clear) return
+      ep.notified_clear = true
+    }
+    const episode = ep.id
     ;(this.state.wall_notices ??= []).push({ ...(owner ? { to: owner } : { conversation_id: reportConversation! }),
       sender: 'system:alert', body, idem_key: `codex:wall:${agent}:${episode}:${event}`, sent_at: this.iso() })
     queueMicrotask(() => void this.flushWallNotices()) // changed() saves the transition before the first send
   }
   private async flushWallNotices(): Promise<void> {
     const pending = this.state.wall_notices
-    if (!pending?.length || this.sendingWallNotices) return
+    if (!pending?.length || this.sendingWallNotices || !this.save()) return
     this.sendingWallNotices = true
     try {
       while (pending.length && !this.stopped) {
@@ -2661,6 +2709,8 @@ export class CodexRunner {
     let child: ChildProcess
     try {
       mkdirSync(join(this.tmuxDir(j), 'tmp'), { recursive: true, mode: 0o700 })
+      j.attempt = crypto.randomUUID()
+      j.generation = this.state.generation ?? 0
       j.run_auth = loginIdentity(this.cfg)
       j.run_model = modelIdentity(this.cfg)
       j.run_walls = this.state.episode?.walls
@@ -2809,14 +2859,16 @@ export class CodexRunner {
     const ok = ev.completed && !ev.failed && !j.timed_out && !j.why && !noLast && (!agy || agy.completed) && (adopted ? ev.completed && !!last : code === 0)
     // Only a completed turn on the login and model we still use can release other jobs.
     const fresh = j.run_auth === loginIdentity(this.cfg) && j.run_model === modelIdentity(this.cfg)
-    if (ok && ev.completed && fresh) {
+    if (ok && fresh && j.generation === (this.state.generation ?? 0)) {
       this.state.verified_at = this.now() / 1000
+      this.state.generation = j.generation + 1
       const ep = this.state.episode
       const same = ep && ep.id === j.run_episode && ep.walls === j.run_walls
       if (same && j.wall_probe && this.walled()) this.clearWall('ok_turn')
       else if (same && ep.cleared_by === 'probe_retry' && !ep.confirmed_at) {
         ep.confirmed_at = this.iso()
-        this.publishWall()
+        this.wallNotice('clear', `✅ ${this.cfg.agent} 的 ${this.name} 用量上限解除，已恢復處理排隊的工作。`)
+        this.transition()
       }
     }
     if (ok) {
@@ -2850,6 +2902,7 @@ export class CodexRunner {
       j.files = []; j.skipped_files = []
     }
     j.state = 'finishing'
+    if (!this.save()) return
     if (j.dev) this.pushDev(j)                                   // whatever it committed goes up, also when the run failed
     this.log('info', `${j.id}: ${this.cfg.engine} ended (${code !== null ? `exit ${code}` : signal ?? 'gone'}${j.timed_out ? ', timed out' : ''}): ${j.outcome}${j.files?.length ? `, ${j.files.length} file(s)` : ''}`)
     this.changed(j)

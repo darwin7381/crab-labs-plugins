@@ -16,12 +16,12 @@ export type Episode = {
   cleared_at?: string; cleared_by?: 'ok_turn' | 'probe_retry'; confirmed_at?: string
   restarted_at?: string; blind_at?: string; restart_job?: string
   checked_at?: string; pending?: boolean; told?: boolean
-  previous?: string; retired?: boolean; reset?: number
+  previous?: string; retired?: boolean; notified_clear?: boolean; reset?: number
   events: ReturnType<typeof publicRow>[]
 }
 
-export function newEpisode(agent: string, since: string): Episode {
-  return { id: agent + '-' + crypto.randomUUID(), since, walls: 0, reopened: 0, events: [] }
+export function newEpisode(agent: string, since: string, seed: string = crypto.randomUUID()): Episode {
+  return { id: agent + '-' + fingerprint(seed), since, walls: 0, reopened: 0, events: [] }
 }
 
 // Keep codes even when the CLI also supplies generic prose such as "rejected".
