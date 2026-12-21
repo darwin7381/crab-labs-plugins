@@ -15,8 +15,10 @@ import { randomUUID } from 'crypto'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { startBotApiMock, dm, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until, freePort, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until, freePort, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 import { osProcStart } from './onsen-status.ts'
+
+const startTgDaemon = tgDaemonFixture()
 
 const JOEY = 1828
 const CRED = 'mesh_STEP3DAEMONsecretSECRETsecret0123456'

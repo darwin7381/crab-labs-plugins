@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -8,8 +8,10 @@ import { ChildrenReader, type MainOwner } from './children-view.ts'
 import { MainShellNotice } from './main-shell-notice.ts'
 import { osProcStart } from './onsen-status.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until } from './test-fixtures/tg-daemon.ts'
 import { hhmmTaipei } from './usage-wall.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 
 const titles = ['監看報價更新', '核對成交回報', '追蹤部位變動']
 const command = 'private-runner --private-line'

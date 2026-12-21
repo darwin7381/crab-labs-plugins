@@ -2,13 +2,15 @@
 // name, measured 11-23, so they are dropped first and the stored name is the shown one). When the worker lane is closed (the main's lane_close, Joey's
 // /lanes close, or, when a run was going, at that run's end) its topic gets the ✅ icon and one closing line; it is never deleted. A message typed later
 // in the finished topic goes to the main, and the main's answer lands in that topic.
-import { test, expect, afterAll } from 'bun:test'
+import { afterEach, test, expect, afterAll } from 'bun:test'
 import { mkdtempSync, copyFileSync, writeFileSync, chmodSync, readFileSync, existsSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { plainTopicName, stripEmoji, topicLink } from './lanes-topics.ts'
 import { startBotApiMock, dm, ICON_CHECK } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until as untilA } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until as untilA } from './test-fixtures/tg-daemon.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 process.env.LANES_FLOOD_CONTROL = '0'
 process.env.LANES_CLOSE_GRACE_MS = '30000'
 process.env.LANES_TOPIC_SWEEP_MS = '50'

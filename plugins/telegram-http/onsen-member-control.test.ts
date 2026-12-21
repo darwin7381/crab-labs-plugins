@@ -1,5 +1,8 @@
-import { expect, test } from 'bun:test'
+import { tgDaemonFixture, until } from './test-fixtures/tg-daemon.ts'
+import { afterEach, expect, test } from 'bun:test'
 import { MemberControls, SELF_CONTROL_TOOL } from './onsen-member-control.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 
 function fixture(command = '/clear') {
   const item = { id: '27', kind: 'control', from: 'pheme', member: 'pheme', session_id: 'main', state: 'waiting',
@@ -101,7 +104,6 @@ test('the registered MCP main requests its own restart and the daemon runs the n
   const { join } = await import('node:path')
   const { tmpdir } = await import('node:os')
   const { modelCommandEnv } = await import('./test-fixtures/model-command-env.ts')
-  const { startTgDaemon, until } = await import('./test-fixtures/tg-daemon.ts')
   const { startBotApiMock } = await import('./test-fixtures/tg-bot-api-mock.ts')
   const root = mkdtempSync(join(tmpdir(), 'member-control-'))
   const api = startBotApiMock()

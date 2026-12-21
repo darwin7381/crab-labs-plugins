@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -8,7 +8,9 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { LANE_TOOLS } from './lanes.ts'
 import { osProcStart } from './onsen-status.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 
 function receipt(d: TgDaemon, session: string, message: any) {
   const projects = join(d.home, '.claude', 'projects', d.ws.replace(/[^a-zA-Z0-9]/g, '-'))

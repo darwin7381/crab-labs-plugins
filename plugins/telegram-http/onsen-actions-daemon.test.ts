@@ -15,7 +15,9 @@ import { join } from 'path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { startBotApiMock, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until, freePort, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until, freePort, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+
+const startTgDaemon = tgDaemonFixture()
 
 const JOEY = 1828173984, TESTER = 6736970916
 const CRED = 'mesh_ACTIONSsecretSECRETsecretSECRET012345', CRED2 = 'mesh_ACTIONStwoSECRETsecretSECRET01234567'

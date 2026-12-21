@@ -9,6 +9,7 @@ import { createServer } from 'net'
 import { join } from 'path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { fixtureProcesses } from './fixture-process.ts'
 import type { BotApiMock } from './tg-bot-api-mock.ts'
 
 const PLUGIN = join(import.meta.dir, '..')
@@ -85,9 +86,19 @@ function handOver(api: BotApiMock, port: number): () => void {
   return () => { const i = list!.indexOf(t); if (i >= 0) list!.splice(i, 1) }
 }
 
+// Bind the cleanup hook to the calling suite, even if startup fails before a
+// caller gets its TgDaemon handle (including parallel starts in beforeAll).
+export function tgDaemonFixture(teardown?: Parameters<typeof fixtureProcesses>[0]) {
+  return launch.bind(null, fixtureProcesses(teardown))
+}
+
+// Standalone mem-history-replay.ts also loads this module from old checkouts.
+// It has no bun:test hooks and explicitly stops its daemon in finally.
+export const startTgDaemon = tgDaemonFixture(() => {})
+
 /** root: the test's temp dir (kept across a restart: the same root gives the same state); joey: the allowlisted Telegram user id. ready: by default a
  *  connector's /healthz answering, a roamer's long poll running */
-export async function startTgDaemon(api: BotApiMock, root: string, joey: number, env: Record<string, string> = {},
+async function launch(fixtures: ReturnType<typeof fixtureProcesses>, api: BotApiMock, root: string, joey: number, env: Record<string, string> = {},
   ready?: (h: any) => boolean, preload?: string): Promise<TgDaemon> {
   const roamer = env.ROAMER_MODE === '1'
   ready ??= roamer ? (h => h?.polling === true) : (h => h?.ok === true)
@@ -98,7 +109,7 @@ export async function startTgDaemon(api: BotApiMock, root: string, joey: number,
   const port = await freePort(), dead = await freePort()
   // a connector runs with test-fixtures/no-telegram-probe.ts preloaded: loading grammy or roamer-telegram.ts throws (its start fails), every daemon test
   // checks that no Telegram code is loaded
-  const proc = Bun.spawn([process.execPath, '--no-env-file', ...(roamer ? [] : ['--preload', join(PLUGIN, 'test-fixtures', 'no-telegram-probe.ts')]),
+  const proc = fixtures.spawn([...(roamer ? [] : ['--preload', join(PLUGIN, 'test-fixtures', 'no-telegram-probe.ts')]),
     ...(preload ? ['--preload', preload] : []), join(PLUGIN, env.CHANNEL_INBOX_ONLY === '1' ? '../agent-inbox/server.ts' : 'server.ts')], {
     cwd: PLUGIN,
     env: {
@@ -109,13 +120,16 @@ export async function startTgDaemon(api: BotApiMock, root: string, joey: number,
       GIT_ALLOW_PROTOCOL: 'file', // Keep the daemon's boot-time version check on local transports.
       TYPESAFE_KEY_FILE: '/nonexistent/typesafe.env', TYPESAFE_BASE_URL: `http://127.0.0.1:${dead}`, LANES_NOTIFY_PROFILE: 'default', ...env,
     },
-    stdout: 'ignore', stderr: 'ignore',
   })
   const health = () => fetch(`http://127.0.0.1:${port}/healthz`).then(r => r.json()).catch(() => null) as Promise<any>
-  if (!await until(async () => ready!(await health()), 20000)) {
-    proc.kill()
-    await proc.exited
-    throw new Error(roamer ? 'tg daemon (roamer) did not start polling' : 'tg daemon did not start')
+  try {
+    if (!await until(async () => {
+      if (proc.exitCode !== null || proc.signalCode !== null) throw Error('tg daemon exited during startup')
+      return ready!(await health())
+    }, 20000)) throw new Error(roamer ? 'tg daemon (roamer) did not start polling' : 'tg daemon did not start')
+  } catch (error) {
+    await fixtures.stop(proc)
+    throw error
   }
   const off = roamer ? () => {} : handOver(api, port)
   let c: Client | null = null
@@ -129,8 +143,8 @@ export async function startTgDaemon(api: BotApiMock, root: string, joey: number,
   return {
     port, stateDir, ws, home,
     log: () => { try { return readFileSync(join(stateDir, 'server.log'), 'utf8') } catch { return '' } },
-    stop: async () => { off(); try { await c?.close() } catch {}; c = null; proc.kill(); await proc.exited.catch(() => {}); await sleep(100) },
-    kill: async () => { off(); proc.kill(9); await proc.exited.catch(() => {}); c = null; await sleep(100) },
+    stop: async () => { off(); try { await c?.close() } catch {}; c = null; await fixtures.stop(proc); await sleep(100) },
+    kill: async () => { off(); await fixtures.stop(proc, true); c = null; await sleep(100) },
     client,
     call: async (name, args) => {
       const r: any = await (await client()).callTool({ name, arguments: args })

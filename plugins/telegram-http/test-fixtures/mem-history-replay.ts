@@ -35,6 +35,7 @@ makeWritable(work)
 writeFileSync(join(work, 'main-expected'), sid)
 const api = startBotApiMock()
 const d = await startTgDaemon(api, root, 1828, {
+  FIXTURE_MAX_AGE_MS: String((minutes + 1) * 60_000), // the standalone replay defaults to 15 minutes
   TEST_MAIN_PID: String(process.pid), LANES_CLAUDE_BIN: fakeLane, PROBE_DIR: root, MEM_HISTORY_OS_ONLY: osOnly ? '1' : '0',
   LANES_AGENT: agent, AGENT_INBOX_SELF: agent, ONSEN_BASE: 'http://127.0.0.1:1/api/onsen', FLEET_CORE_BASE: 'http://127.0.0.1:1', GENESIS_LOGOS_URL: '',
   TELEGRAM_STATE_DIR: join(root, 'test-state'), ONSEN_CREDENTIAL_FILE: join(root, 'absent'), ONSEN_RECORD: '1',

@@ -7,13 +7,15 @@
 // WO-148 (telegram-http 1.50.0): the block holds Joey's latest messages with the main's first reply to each, and the main's latest two (the selection's own
 // tests: lanes-wo148.test.ts); a resumed session gets only what is new. These tests reset the lane's memory of what its session was given (reset()), so
 // each one starts as a new session would.
-import { test, expect, afterAll, describe } from 'bun:test'
+import { afterEach, test, expect, afterAll, describe } from 'bun:test'
 import { mkdtempSync, mkdirSync, copyFileSync, readFileSync, writeFileSync, chmodSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { OnsenClient, inboundItem, outboundRecord, restartHead } from './onsen-client.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, freePort } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, freePort } from './test-fixtures/tg-daemon.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 process.env.LANES_FLOOD_CONTROL = '0'
 const L = await import('./lanes.ts?wo144') as typeof import('./lanes.ts')
 const B = await import('./lanes-boundary.ts')

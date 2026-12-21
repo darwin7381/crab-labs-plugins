@@ -3,9 +3,11 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { modelCommandEnv } from './test-fixtures/model-command-env.ts'
-import { startTgDaemon, freePort, until, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, freePort, until, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startOnsenStandin } from './test-fixtures/onsen-standin.ts'
+
+const startTgDaemon = tgDaemonFixture()
 
 const root = mkdtempSync(join(tmpdir(), 'model-command-')), chat = '1828'
 const identity = 'mesh_' + 'test'.repeat(8), fixture = join(root, 'identity')

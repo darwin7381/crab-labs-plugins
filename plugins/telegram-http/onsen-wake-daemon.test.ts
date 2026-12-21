@@ -14,8 +14,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileS
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { startBotApiMock, dm, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until, freePort, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until, freePort, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 import { HAND_RULES } from './onsen-wake.ts'
+
+const startTgDaemon = tgDaemonFixture()
 
 const JOEY = 1828
 const CRED_ON = 'mesh_WAKEonSECRETsecretSECRETsecret0123456', CRED_OFF = 'mesh_WAKEoffSECRETsecretSECRETsecret012345'

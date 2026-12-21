@@ -14,8 +14,10 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { startBotApiMock, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until, freePort, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until, freePort, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 import { startOnsenStandin, type OnsenStandin } from './test-fixtures/onsen-standin.ts'
+
+const startTgDaemon = tgDaemonFixture()
 
 const JOEY = 1828
 const CRED = { on: 'mesh_INBOUNDonSECRETsecretSECRETsecret01', off: 'mesh_INBOUNDoffSECRETsecretSECRETsecret1', lanes: 'mesh_INBOUNDlanesSECRETsecretSECRETsec1' }

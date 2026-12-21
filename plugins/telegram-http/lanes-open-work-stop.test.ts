@@ -4,8 +4,10 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { dm, startBotApiMock, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 import { startOnsenStandin, type OnsenStandin } from './test-fixtures/onsen-standin.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 
 const reminder = '這一則要你做的事，收下時就開成 Task；收工時程式會照這份清單檢查。'
 const agent = 'lab-relay', userId = 2043

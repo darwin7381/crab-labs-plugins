@@ -8,8 +8,10 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { startBotApiMock, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startOnsenStandin, type OnsenStandin } from './test-fixtures/onsen-standin.ts'
-import { startTgDaemon, freePort, until, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, freePort, until, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 import { HELD } from './onsen-connector.ts'
+
+const startTgDaemon = tgDaemonFixture()
 
 const JOEY = 1828
 const CRED = { c: 'mesh_CONNECTORsecretSECRETsecretSECRET01', s: 'mesh_CONNECTORswitchSECRETsecretSECRET1' }

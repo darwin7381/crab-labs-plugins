@@ -7,13 +7,15 @@
 //                (b) two handed over, killed, restarted, the third handed over: one tag with the three in Telegram's order (the kept two join it)
 // (1.59.0: the 「switch off, ONSEN_INBOUND on」 case, an album from Telegram written into Onsen by this daemon, is gone: no daemon but a roamer takes
 // Telegram updates, and a roamer records nothing into Onsen)
-import { test, expect, beforeAll, afterAll } from 'bun:test'
+import { afterEach, test, expect, beforeAll, afterAll } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { startBotApiMock, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startOnsenStandin, type OnsenStandin } from './test-fixtures/onsen-standin.ts'
-import { startTgDaemon, freePort, until, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, freePort, until, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 
 const JOEY = 1828
 const CRED = { c: 'mesh_ALBUMRESTARTconnSECRETsecretSECRET01', w: 'mesh_ALBUMRESTARToffSECRETsecretSECRET001' }

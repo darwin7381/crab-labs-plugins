@@ -15,8 +15,10 @@ import { spawnSync } from 'child_process'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { startBotApiMock, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until, freePort, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until, freePort, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 import { checkObservation } from './test-fixtures/status-v1-check.ts'
+
+const startTgDaemon = tgDaemonFixture()
 
 const HAS_TMUX = spawnSync('tmux', ['-V'], { encoding: 'utf8' }).status === 0
 const JOEY = 1828

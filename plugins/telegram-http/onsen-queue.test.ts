@@ -1,15 +1,17 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until } from './test-fixtures/tg-daemon.ts'
 import { DeliveryFacts } from './onsen-status.ts'
 import { queueOrigin, queueRank } from './onsen-queue.ts'
 import { ObservationAccepts } from './onsen-accepts.ts'
 import { Watch } from './watch-tool.ts'
 import { programRecord } from './screen-status.ts'
 import { checkObservation } from './test-fixtures/status-v1-check.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 
 const start = Date.parse('2026-12-11T14:50:00Z')
 const at = (i: number) => new Date(start + i * 1000).toISOString()

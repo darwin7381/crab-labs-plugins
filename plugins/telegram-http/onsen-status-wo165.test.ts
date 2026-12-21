@@ -21,7 +21,9 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { DeliveryFacts, TurnWatch, type JoeyOf } from './onsen-status.ts'
 import { OnsenClient, type DeliveryFact } from './onsen-client.ts'
 import { startBotApiMock, dm, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until, freePort, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until, freePort, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+
+const startTgDaemon = tgDaemonFixture()
 
 const AGENT = 'adam'
 const JOEY = 1828

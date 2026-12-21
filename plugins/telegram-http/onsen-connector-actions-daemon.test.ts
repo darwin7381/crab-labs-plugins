@@ -11,7 +11,9 @@ import { join } from 'path'
 import { spawnSync } from 'child_process'
 import { startBotApiMock, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startOnsenStandin, type OnsenStandin } from './test-fixtures/onsen-standin.ts'
-import { startTgDaemon, freePort, until, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, freePort, until, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+
+const startTgDaemon = tgDaemonFixture()
 
 const JOEY = 1828
 const CRED = { n: 'mesh_CONNACTIONSnamedSECRETsecretSECRET01', s: 'mesh_CONNACTIONSswitchSECRETsecretSECRE01' }

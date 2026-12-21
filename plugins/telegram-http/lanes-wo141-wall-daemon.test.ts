@@ -3,12 +3,14 @@
 // A mailbox ring's lane run walls (the lanes' wall up; their own probe 10 minutes away); the state file walls; a second ring waits; the state file clears
 // (probe_after_switch): server.ts onWallChange hands the clear to the lanes in the same step, their wall comes down and the queued run starts within
 // seconds (plutus 11-26: 6 minutes later, at the lanes' own probe). Mesh events reach the daemon as the agent-inbox daemon sends them: POST /lanes/route.
-import { test, expect, afterAll } from 'bun:test'
+import { afterEach, test, expect, afterAll } from 'bun:test'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 
 const root = mkdtempSync(join(tmpdir(), 'wo141-wall-d-'))
 const wallDir = join(root, 'usage-wall'), WALLED = join(root, 'walled'), GO = join(root, 'go'), bin = join(root, 'lane.py')

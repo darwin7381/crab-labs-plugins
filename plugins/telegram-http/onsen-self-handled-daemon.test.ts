@@ -13,8 +13,10 @@ import { join } from 'path'
 import { spawnSync } from 'child_process'
 import { startBotApiMock, dm, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startOnsenStandin, type OnsenStandin } from './test-fixtures/onsen-standin.ts'
-import { startTgDaemon, until, sleep, freePort, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until, sleep, freePort, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 import { HANDLED_HERE } from './onsen-status.ts'
+
+const startTgDaemon = tgDaemonFixture()
 
 const JOEY = 1828
 const CRED = 'mesh_SELFHANDLEDsecretSECRETsecretSECRET1'

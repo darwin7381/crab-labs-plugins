@@ -1,13 +1,15 @@
-import { expect, spyOn, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startOnsenStandin } from './test-fixtures/onsen-standin.ts'
-import { startTgDaemon, until, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 import { RoamerTelegram } from './roamer-telegram.ts'
 import { serviceFetch } from './service-http.ts'
 import { ipv4Handoff } from './test-fixtures/ipv4-handoff.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 
 test('30 seconds offline: every failed send is logged and the first reply after reconnect succeeds in each daemon', async () => {
   const root = mkdtempSync(join(tmpdir(), 'net-recover-'))

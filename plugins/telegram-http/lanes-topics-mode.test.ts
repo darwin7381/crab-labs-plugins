@@ -2,13 +2,15 @@
 // allows_users_to_create_topics true, and then every message Joey typed outside a topic opened a new topic (his chat that day). So
 // LANES_WORKER_TOPICS=enable sends both fields in one setMySettings call and checks both with getMe; auto changes nothing and, when getMe shows the
 // broken mode, warns once and opens no worker topic (the main does the work); the check is asked again when a worker opens.
-import { test, expect, afterAll } from 'bun:test'
+import { afterEach, test, expect, afterAll } from 'bun:test'
 import { mkdtempSync, copyFileSync, readFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { TOPIC_SETTINGS, USERS_CREATE_WHY, topicMode, topicModeAtStart, topicVerdict } from './lanes-topics.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until } from './test-fixtures/tg-daemon.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 
 test('topicVerdict: usable only with topics on AND only the bot opening them; the broken mode and topics off are not; a getMe that says neither is not known', () => {
   expect(topicVerdict({ has_topics_enabled: true, allows_users_to_create_topics: false }).usable).toBe(true)

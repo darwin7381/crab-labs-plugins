@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -6,7 +6,9 @@ import { MessageTool } from './message-tool.ts'
 import { handoffPreview, peerPreview, savedHandoffPreview } from './lanes-digest.ts'
 import { laneToolsFor } from './lanes.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture } from './test-fixtures/tg-daemon.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 
 const at = '2026-12-11T15:12:00.000Z'
 const body = '第二批對帳完成。\n兩筆差額已附在報表。'

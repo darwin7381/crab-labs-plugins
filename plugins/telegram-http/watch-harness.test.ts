@@ -1,12 +1,14 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CrawlHints, crawlReads } from './watch-harness.ts'
 import { Watch } from './watch-tool.ts'
-import { startTgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture } from './test-fixtures/tg-daemon.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 
 const sessionPath = '~/.claude/projects/-home-test-cc-workspaces-claude-iris/a.jsonl'
 const progress = '/work/cc-workspaces/claude-iris/run/progress.md'

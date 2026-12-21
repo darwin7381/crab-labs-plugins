@@ -6,14 +6,16 @@
 //   bea   ONSEN_OBSERVATION=* (env), Onsen answers 400 invalid_request: rejected counted, one line of run/screen-exceptions.jsonl (observation_rejected),
 //         the same one not sent again and again
 //   cyd   the machine config's ONSEN_OBSERVATION does not list it: nothing sent; the line changed to list it: sent, without a restart (re-read as JEV_SCREEN)
-import { test, expect, afterAll, beforeAll } from 'bun:test'
+import { afterEach, test, expect, afterAll, beforeAll } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { startBotApiMock, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until, freePort, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until, freePort, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 import { checkObservation } from './test-fixtures/status-v1-check.ts'
 import { changeKey } from './onsen-observation.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 
 const JOEY = 1828
 const CRED = 'mesh_OBSERVATIONsecretSECRETsecretSECRET01'

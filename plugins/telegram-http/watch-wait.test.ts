@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -10,7 +10,9 @@ import { memberView } from './watch-view.ts'
 import { conditions, evaluateWait, timeoutSeconds, waitForWatch } from './watch-wait.ts'
 import { watchAuthorized } from './watch-http.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture } from './test-fixtures/tg-daemon.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 
 const epoch = Date.parse('2026-12-11T08:00:00Z')
 const iso = (ms: number) => new Date(ms).toISOString()

@@ -6,7 +6,9 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { richToMarkdown, richText } from './rich-inbound.ts'
 import { startBotApiMock, dm, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+
+const startTgDaemon = tgDaemonFixture()
 
 const DOC = { blocks: [
   { type: 'heading', text: '需求', size: 2 },

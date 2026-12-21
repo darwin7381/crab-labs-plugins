@@ -7,7 +7,7 @@
 //   (c) a roamer against the Bot API stand-in: polls, an update reaches its target session only (roamer-state.json's current_target), a reply goes
 //       out to the stand-in; no target: told so on Telegram; no token: exits as before (code 1, the same lines); with the probe it cannot start
 //   (d) the agent-inbox daemon (the same engine, CHANNEL_INBOX_ONLY) starts with the probe: no Telegram code loaded
-import { test, expect, beforeAll, afterAll } from 'bun:test'
+import { afterEach, test, expect, beforeAll, afterAll } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join, relative } from 'path'
@@ -15,7 +15,9 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { startBotApiMock, dm, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { fakeItems } from './test-fixtures/onsen-items.ts'
-import { freePort, until, sleep, startTgDaemon } from './test-fixtures/tg-daemon.ts'
+import { freePort, until, sleep, tgDaemonFixture } from './test-fixtures/tg-daemon.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 
 const PLUGIN = import.meta.dir
 const PLUGINS = join(PLUGIN, '..')

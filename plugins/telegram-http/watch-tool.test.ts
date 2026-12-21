@@ -1,4 +1,4 @@
-import { test, expect } from 'bun:test'
+import { afterEach, test, expect } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,8 +7,10 @@ import { ObservationPut } from './onsen-observation.ts'
 import { osProcStart } from './onsen-status.ts'
 import { programRecord } from './screen-status.ts'
 import { Watch, PeekResponder } from './watch-tool.ts'
-import { startTgDaemon, until } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until } from './test-fixtures/tg-daemon.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 
 const now = Date.parse('2026-12-11T08:00:00Z'), at = (s: number) => new Date(now - s * 1000).toISOString()
 const child = { id: 'a7', kind: 'subagent', title: '核對佇列', parent: 'main', state: 'running', started_at: at(120), last_activity_at: at(12),

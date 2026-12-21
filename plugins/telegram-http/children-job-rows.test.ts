@@ -10,7 +10,9 @@ import { osProcStart } from './onsen-status.ts'
 import { programRecord } from './screen-status.ts'
 import { checkObservation } from './test-fixtures/status-v1-check.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until } from './test-fixtures/tg-daemon.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 
 let root: string
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'children-job-rows-')) })

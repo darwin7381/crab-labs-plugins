@@ -9,7 +9,9 @@ import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync } from '
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { startBotApiMock, dm, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+
+const startTgDaemon = tgDaemonFixture()
 
 const JOEY = 1828
 const BODY = (lane: string) => `## T3 完成 ${lane}\n\n| 項目 | 狀態 |\n|---|---|\n| 報表 | **完成** |\n\n下一步：**寄出**`

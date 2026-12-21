@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { childLaneOwners } from './children-daemon.ts'
 import { osProcStart } from './onsen-status.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until } from './test-fixtures/tg-daemon.ts'
+import { tgDaemonFixture, until } from './test-fixtures/tg-daemon.ts'
 import { validAgentRow } from './onsen-agent-rows.ts'
 import { BackgroundAgents } from './background-agents.ts'
 import { formatStatusLine } from './onsen-visible.ts'
@@ -14,6 +14,8 @@ import { checkObservation } from './test-fixtures/status-v1-check.ts'
 import { ChildUsage, USAGE_BYTES_PER_COMPOSITION } from './children-usage.ts'
 import { ChildTranscripts } from './children-transcript.ts'
 import { ChildrenReader, type ChildLane, type MainOwner } from './children-view.ts'
+
+const startTgDaemon = tgDaemonFixture(afterEach)
 
 import { featureOn } from './onsen-accepts.ts'
 const detailed = { detail: true, job: false, shell: false, member: 'self' }
