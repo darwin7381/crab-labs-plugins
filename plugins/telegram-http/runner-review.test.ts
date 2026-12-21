@@ -551,3 +551,57 @@ for (const problem of ['expired','offline','changed','closed']) test('R13 blocks
   await r.resolveWall()
   expect(f.calls.some(x=>x[1]==='/send')).toBe(false)
 })
+
+test('R1 migration inspects queued v1 attempts before sending anything', async () => {
+  const f=fixture(), old=f.open(), j=f.queue(old,'act repeat')
+  const dir=join(f.home,'previous')
+  mkdirSync(join(dir,'.codex-runner'),{recursive:true})
+  Object.assign(j,{n:1,dir,started_at:iso()})
+  old.state.sessions[j.key]={dir,runs:1,session_id:'thread'}
+  writeFileSync(join(dir,'.codex-runner','run-1.jsonl'),nd(
+    {type:'thread.started',thread_id:'thread'},{type:'turn.started'},
+    {type:'item.started',item:{type:'command_execution'}},{type:'turn.failed',error:{status:429}}))
+  f.wall(old)
+  old.save()
+  f.switchLogin()
+  const next=f.open()
+  next.recover()
+  next.pump()
+  await until(()=>next.stats.completed===1)
+  expect(f.effects()).toHaveLength(0)
+  expect(f.runs()).toEqual([[true,expect.stringContaining('不要重做')]])
+})
+
+test('R1 agy with possible tool use and no conversation requires a human check', async () => {
+  const f=fixture('agy'), r=f.open(), j=f.queue(r,'act refuse')
+  f.cfg.wallForward='peer'
+  writeFileSync(f.cfg.agyBin,cli.replace("conversation_id='thread'","conversation_id=None"))
+  r.pump()
+  await until(()=>r.walled())
+  f.switchLogin()
+  r.pump()
+  await Bun.sleep(150)
+  expect(j.state).toBe('held')
+  expect(f.effects()).toHaveLength(1)
+  expect(f.calls.some(x=>x[1]==='/send')).toBe(false)
+  expect(f.notice.some(x=>x.to==='peer' && x.body.includes('核對'))).toBe(true)
+})
+
+test('R12 recovery with a granted attempt but no terminal stream holds the job for inspection',async()=>{
+  const f=fixture(), r=f.open(), j=f.queue(r)
+  Object.assign(j,{dir:f.home,state:'running',pid:null,n:1,started_at:iso(),attempt:crypto.randomUUID()})
+  r.recover()
+  await Bun.sleep(50)
+  expect(j.state).toBe('held')
+  expect(r.state.items[j.item_id].end).toBeUndefined()
+  expect(f.runs()).toEqual([])
+})
+
+test('R14 a changed provider config during a scratch probe invalidates the result',async()=>{
+  const f=fixture(), r=f.open()
+  writeFileSync(f.cfg.codexBin,cli.replace("log('probes',model)","log('probes',model); time.sleep(.2)"))
+  const checking=groupProbe(f.cfg,r.childEnv(),loginIdentity(f.cfg),0)
+  await until(()=>existsSync(join(f.home,'probes')))
+  writeFileSync(join(f.cfg.codexHome,'config.toml'),'model_provider="new"')
+  expect(await checking).toBe('unknown')
+})

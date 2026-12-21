@@ -53,8 +53,7 @@
 //             no_reply means the caller owes Codex no answer, never that Codex's answer is kept back. With Onsen 0.29.2 Codex takes work
 //             (members.takes_work, declared at start): a reply to its answer is a Call like any other (accepted, running, completed, its files).
 //   codex     its own Codex home (Chiron's note 2): CODEX_HOME=~/onsen-codex/.codex-home and HOME=<it>/home for the child, a config.toml with no MCP
-//             servers, no plugins, no skills, no hooks, no memories, no personal instructions; the login is the personal home's auth.json through a
-//             symlink (one login, one refresh token; Codex writes through the link and locks auth.lock, linked too). `--setup` makes it.
+//             servers, plugins, skills, hooks or memories. --setup installs a private login and lock.
 //
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
 import { personCanProbe } from '../usage-wall.ts'
@@ -107,9 +106,9 @@ export type Cfg = {
   /** CODEX_RUNNER_ALERT_TO: the member told (a peer_call) when an answer still did not reach its person after being written again */
   alertTo?: string | null
   maxFiles: number; maxFileBytes: number; lookupDelayMs: number; retryMs: number; adoptPollMs: number
-  /** Codex's own home (CODEX_HOME for the child) and the HOME it runs with; null: the inherited ones (CODEX_RUNNER_CODEX_HOME=inherit) */
+  /** Codex's own home (CODEX_HOME for the child) and the HOME it runs with; null only for agy */
   codexHome: string | null; childHome: string | null
-  /** --setup: the personal Codex home whose login (auth.json) is linked */
+  /** --setup: initial source for a private login copy */
   authFrom: string
   /** WO-243 (Joey TG mnemosyne:334): the fleet's rules every Claude member reads each turn, linked as <root>/AGENTS.md so Codex reads them too
    *  (CODEX_RUNNER_FLEET_RULES, default ~/.claude/CLAUDE.md; off: none) */
@@ -345,10 +344,9 @@ export function worldConfig(text: string, root: string): { text: string; added: 
   }
   return { text: lines.join('\n'), added }
 }
-/** make (or check) Codex's own home: the folders, config.toml, auth.json and auth.lock linked to the personal home's (the login is never read or
- *  printed here), and the rollouts of the sessions the runner already has, so they resume. Returns the lines to print. */
+/** make (or check) Codex's own home: the folders, config.toml, a private auth.json and auth.lock, and the rollouts of the sessions the runner already has, so they resume. Returns the lines to print. */
 export function setupCodexHome(cfg: Cfg, o: { force?: boolean } = {}): string[] {
-  if (!cfg.codexHome || !cfg.childHome) return ['CODEX_RUNNER_CODEX_HOME=inherit: Codex runs with the inherited home; nothing to set up']
+  if (!cfg.codexHome || !cfg.childHome) throw new Error('Codex runner requires a dedicated home')
   const out: string[] = []
   for (const d of [cfg.codexHome, cfg.childHome]) mkdirSync(d, { recursive: true, mode: 0o700 })
   if (!privateHome(cfg)) throw new Error('Codex runner needs a separate home')
@@ -789,6 +787,11 @@ function processStart(pid: number, attempt: string): string | null {
   const match = /^\s*(\d+)\s+(.{24})\s+(.*)$/m.exec(ps.stdout ?? '')
   return ps.status === 0 && match && Number(match[1]) === pid && match[3]!.trim().endsWith('/runner-gate.py ' + attempt)
     ? match[2]! : null
+}
+
+function processPresent(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid < 2) return false
+  try { process.kill(pid, 0); return true } catch (e: any) { return e?.code !== 'ESRCH' }
 }
 
 function ownsProcess(j: Job): boolean {
@@ -2243,7 +2246,7 @@ export class CodexRunner {
         if (!busy.length && !this.rotating) void this.resolveWall()
         return
       }
-      // Another runner or an operator changed the machine login. The
+      // A refresh or operator changed this runner’s login. The
       // helper rechecks the refused version before writing. Leave it to
       // finish safely but revoke its right to act on this queue.
       this.rotating = undefined
@@ -2507,7 +2510,6 @@ export class CodexRunner {
       }
       else void this.facts(j, ['in_session', 'seen'])
       if (this.stopped) return
-      if (!await this.authorized(this.participants(j))) return this.deferLaunch(j)
       this.spawnRun(j)
     } catch (e) {
       this.log('error', `${j.id}: could not start: ${e instanceof Error ? e.message : e}`)
@@ -2969,8 +2971,9 @@ export class CodexRunner {
       return this.hitWall(j, wall, /resets? (?:at|on|in)|try again (?:at|in)|retry in/i.test(ev.error ?? ''))
     }
     const adopted = code === null && signal === null && !j.why
-    if (!j.timed_out && !signal && !j.why && (ev.ambiguous || (code === 0 && !ev.failed && (!ev.completed || !last))
-      || (code === 0 && agy && ev.error === 'missing agy result'))) {
+    const incomplete = (!ev.completed && !ev.failed) || (ev.completed && !last) || (agy && ev.error === 'missing agy result')
+    if (!j.timed_out && !signal && !j.why && (ev.ambiguous || (incomplete && (adopted || code === 0 || code === 125))
+        || (ev.completed && !adopted && code !== 0))) {
       this.hold(j, '執行結果不完整或互相矛盾，請核對工作進度。')
       this.changed(j)
       this.pump()
@@ -3216,17 +3219,17 @@ export class CodexRunner {
   }
   /** WO-212: this job's Call goes the take way: it came from an Item, or Onsen last said take (a pull job finishing after the switch) */
   private takeCall(j: Job): boolean { return !!j.item_id || this.onTake }
-  /** accepted / running: a Call already over is 'gone' (it is not started); no answer: on we go (the end is what must land) */
+  /** Only a known open Call may advance to launch. */
   private async callState(j: Job, state: 'accepted' | 'running'): Promise<'ok' | 'gone' | 'retry'> {
     if (!j.call_id || this.takeCall(j)) return 'ok'
     const r = await this.put(j, state)
-    if (r === 'invalid') return 'ok'                        // no body here: nothing of ours to shrink (as before, it goes on)
+    if (r === 'invalid') return (await this.callRecord(j.call_id))?.state === 'running' ? 'ok' : 'retry'                        // no body here: nothing of ours to shrink (as before, it goes on)
     if (r === 'gone' && state === 'accepted') {
       let c: Answer = null
       try { c = await this.onsen.req('GET', `/v1/calls/${encodeURIComponent(j.call_id)}`) } catch {}
       const st = c?.status === 200 ? c.json?.data?.state : null
       if (st && ['completed', 'failed', 'cancelled'].includes(st)) return 'gone'
-      return 'ok'
+      return 'retry'
     }
     return r
   }
@@ -3520,7 +3523,19 @@ export class CodexRunner {
   }
 
   // ---------------------------------------------------------------- restart
-  /** what the last process left: a job half started goes back to the queue; a run still going is followed; one gone is settled; reports go again */
+  /** Older versions unconditionally requeued refused attempts. Inspect
+   * their stream before granting a retry or considering forwarding. */
+  private migrateRetry(j: Job): void {
+    if (!j.dir || !j.n || j.continuation || j.attempt) return
+    const file = join(j.dir, '.codex-runner', `run-${j.n}.jsonl`)
+    const ev = this.cfg.engine === 'agy' ? readAgyEvents(file) : readEvents(file)
+    if (ev.ambiguous || ev.completed) return this.hold(j, '舊工作有互相矛盾或已完成的紀錄，請先核對結果。')
+    if (ev.effects === 'none') return
+    j.continuation = ev.session ?? j.resumed ?? undefined
+    if (!j.continuation) this.hold(j, '舊工作缺少可接續的對話，請先核對進度。')
+  }
+
+  /** A started attempt is never returned to the ordinary input queue. */
   recover(): void {
     let n = 0
     this.retryForwards()
@@ -3537,7 +3552,8 @@ export class CodexRunner {
     for (const j of this.state.jobs) if (j.delivery && !j.delivery.done)      // WO-235: a delivery check a restart cut off is done now / when due
       this.later(Math.max(0, Date.parse(j.delivery.due) - this.now()), () => void this.checkDelivered(j))
     for (const j of this.state.jobs) {
-      if (j.state === 'starting') {
+      if (j.state === 'queued') this.migrateRetry(j)
+      else if (j.state === 'starting') {
         // A previous binary could have spawned before saving running.
         // Never infer permission to execute again from a missing PID.
         n++
@@ -3553,6 +3569,8 @@ export class CodexRunner {
           const poll = (): void => { if (j.state !== 'running') return; if (ownsProcess(j)) this.later(this.cfg.adoptPollMs, poll); else this.exited(j, null, null) }
           this.later(this.cfg.adoptPollMs, poll)
           if (this.cfg.progress && j.source === 'person' && j.conversation_id) this.watchProgress(j, j.n)   // WO-235: a restart keeps the notes going
+        } else if (j.pid && processPresent(j.pid)) {
+          this.hold(j, '無法驗證既有程序的身分，請核對進度。')
         } else this.exited(j, null, null)
       } else if (j.state === 'finishing') { n++; void this.report(j) }
     }

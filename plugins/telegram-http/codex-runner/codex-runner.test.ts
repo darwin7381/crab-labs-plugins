@@ -1441,7 +1441,7 @@ describe('restart', () => {
     expect(onsen.sends).toHaveLength(1)                                       // once: the stopped runner sent nothing
   })
 
-  test('a run whose process is gone: completed when its events show it finished, else failed with a note', async () => {
+  test('a run whose process is gone: complete only on a verified terminal result, otherwise hold', async () => {
     const { onsen, cfg } = setup()
     onsen.call('401', 'chiron', 1101); onsen.call('402', 'athena', 1102)
     onsen.calls.get('401')!.state = 'running'; onsen.calls.get('402')!.state = 'running'
@@ -1463,11 +1463,11 @@ describe('restart', () => {
       says: [], span: { id: 'codex-turn-1', started_at: t, trigger: { kind: 'other' } }, last_turn: null, idle_since: null, last_activity_at: t }))
     const r = runner(cfg)
     await r.start()
-    await until(() => done(onsen, '401')() && done(onsen, '402')(), 10_000, 'both settled')
+    await until(() => done(onsen, '401')() && r.state.jobs[1]?.state === 'held', 10_000, 'both settled')
     expect(onsen.statesOf('401')).toEqual(['completed'])
     expect(onsen.puts.find(p => p.call === '401')!.result.body.text).toBe('finished while the runner was down\n\n（Codex 對話串 codex#t-000000000001：要它在同一段接著做，reply_to 這一則，或送的時候帶 thread=codex#t-000000000001；不帶的是新的一段）')
-    expect(onsen.statesOf('402')).toEqual(['failed'])
-    expect(onsen.puts.find(p => p.call === '402')!.result.body.text).toContain('codex-runner 重新啟動時，這一件的 codex 程序已經不在')
+    expect(onsen.statesOf('402')).toEqual([])
+    expect(r.state.jobs[1]?.why).toContain('核對')
     expect(r.state.sessions['t:codex#t-000000000001']!.session_id).toBe('s-1')
     await until(() => onsen.observations.at(-1)?.sessions[0].activity === 'idle', 3_000, 'idle')
   })
