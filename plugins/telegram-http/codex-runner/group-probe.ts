@@ -66,7 +66,9 @@ export async function groupProbe(cfg: Cfg, env: NodeJS.ProcessEnv, login: string
       const old = db.query('SELECT started,finished,result FROM probes WHERE id=?').get(key) as Slot | null
       if (old && now >= old.started) {
         if (!old.finished && now - old.started < TIMEOUT + 5000) return 'busy'
-        if (old.result && old.started >= since && now - old.started < cfg.wallProbeMs) return old.result
+        // A slow probe must still serve its waiters. Refusals newer than
+        // its launch invalidate it, even if it has only just finished.
+        if (old.result && old.finished && old.started >= since && now - old.finished < cfg.wallProbeMs) return old.result
       }
       db.run('DELETE FROM probes WHERE started < ?', [now - 86400_000])
       db.run('INSERT OR REPLACE INTO probes(id,started) VALUES (?,?)', [key, now])

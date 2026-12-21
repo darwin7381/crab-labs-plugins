@@ -26,9 +26,10 @@ export function newEpisode(agent: string, since: string): Episode {
 // Real turns and group probes interpret the same failure fields.
 export function failureText(e: any): string {
   const error = e?.error
-  return [error?.code, e?.code, error?.type, error?.status, e?.status, e?.finished_reason,
-    typeof error === 'string' ? error : error?.message ?? e?.message]
+  const message = typeof error === 'string' ? error : error?.message ?? e?.message
+  const detail = [error?.code, e?.code, error?.type, error?.status, e?.status, e?.finished_reason, message]
     .filter(v => typeof v === 'number' || typeof v === 'string' && !!v).join(' ')
+  return typeof message === 'string' && message && !usageWall(detail, 0) ? message : detail
 }
 
 // Only inspect failed CLI events, never user prompts, tool output or assistant prose.
