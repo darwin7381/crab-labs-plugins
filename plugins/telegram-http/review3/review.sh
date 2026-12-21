@@ -36,7 +36,7 @@ if [[ $group = baseline || $group = all ]]; then
  (cd jcs/tools/harness/tests && run_local python3 -B -W ignore::ResourceWarning -m unittest test_usage_wall_review test_usage_wall_runner)
 fi
 if [[ $group = runner || $group = all ]]; then
- (cd "$plugin" && run_local bun test --timeout 15000 ./runner-round3.test.ts)
+ (cd "$plugin" && run_local bun test --timeout 15000 ./runner-round3.test.ts ./runner-round4.test.ts)
 fi
 if [[ $group = keeper || $group = all ]]; then
  run_local python3 -B -m unittest -v jcs.tools.harness.tests.test_usage_wall_round3

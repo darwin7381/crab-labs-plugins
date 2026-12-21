@@ -2568,7 +2568,7 @@ export class CodexRunner {
   /** CODEX_RUNNER_MERGE_CALLS=1: the Calls of this session still queued join this run, in the order they came, each its own section; each is
    *  answered with this run's last message (report: its result, its reply, its Item) */
   private mergeCalls(j: Job): void {
-    const more = this.state.jobs.filter(x => x !== j && !x.interrupted && !x.continuation && !x.merged?.length && x.key === j.key && x.state === 'queued' && this.mergeable(x))
+    const more = this.state.jobs.filter(x => x !== j && !x.interrupted && !x.continuation && !x.merged?.length && x.key === j.key && x.state === 'queued' && j.caller && j.caller === x.caller && this.mergeable(x))
     if (!more.length) return
     const head = (x: Job) => `── ${x.caller ?? '?'}${x.call_id ? `（Call ${x.call_id}` : '（'}，${x.received_at.slice(11, 16)}Z）──`
     j.own_text ??= j.text
@@ -2625,7 +2625,7 @@ export class CodexRunner {
     await this.pullLow(j)
     if (this.cfg.priority) this.collapseQueuedAlerts()
     const more = this.state.jobs.filter(x => x !== j && !x.interrupted && !x.continuation && !x.merged?.length && x.key === j.key && x.state === 'queued'
-      && !x.attachments.length && !j.attachments.length && this.turnKind(x))
+      && !!j.caller && x.caller === j.caller && !x.attachments.length && !j.attachments.length && this.turnKind(x))
     if (!more.length) return
     const kinds = ['call', 'wake', 'schedule', 'alert'] as const
     const all = [j, ...more]

@@ -2283,7 +2283,7 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     expect(onsen.resultPuts.find(p => p.call === '601')!.body.result.body.text).toContain('同一個排程較新的一輪（Call 602）')
   }, 40_000)
 
-  test('CODEX_RUNNER_MERGE_CALLS=1: Calls that come in while the session runs are taken at once (no slot limit) and run together in its next run; each gets that run\'s answer as its result and reply, its Item completed', async () => {
+  test('CODEX_RUNNER_MERGE_CALLS=1: Calls are taken at once but different recipients get separate runs', async () => {
     const H = 'codex#t-0a0b0c0d'
     const { onsen, cfg, codexLog } = take({ max: 1, homeThread: H, priority: true, mergeCalls: true })
     expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_MERGE_CALLS: '1' }).mergeCalls).toBe(true)
@@ -2298,11 +2298,13 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     await until(() => onsen.items.get(c2)?.state === 'claimed' && onsen.items.get(c3)?.state === 'claimed', 3_000, 'both taken while the first runs (max 1)')
     await until(() => [c1, c2, c3].every(id => settled(onsen, id)()), 20_000, 'all three settled')
     const ran = starts(codexLog).map((x: any) => String(x.text ?? ''))
-    expect(ran).toHaveLength(2)                                                 // two runs, not three
-    for (const w of ['〔這一跑一起處理 2 件', 'Call 822', '放行令 55199', 'Call 823', '公爵的問題', 'nestor、sandwich-duke']) expect(ran[1]).toContain(w)
+    expect(ran).toHaveLength(3)
+    expect(ran[1]).toContain('放行令 55199')
+    expect(ran[1]).not.toContain('公爵的問題')
+    expect(ran[2]).toContain('公爵的問題')
     const body = (call: string) => onsen.resultPuts.find(p => p.call === call)?.body.result.body.text
     expect(body('822')).toBeTruthy()
-    expect(body('823')).toBe(body('822'))                                       // the same answer, each its own result
+    expect(body('823')).toBeTruthy()
     expect(onsen.sends.map(x => x.to).sort()).toEqual(['nestor', 'nestor', 'sandwich-duke'])
     for (const id of [c2, c3]) expect(onsen.reportsOf(id)).toEqual(['in_session', 'completed'])
   }, 40_000)
@@ -2350,12 +2352,13 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     const c2 = onsen.addItem('call', { text: '新的令', msg_id: 8460 }, { from: 'nestor', call_id: '846' })
     await until(() => [c1, a1, a2, s1, s2, c2].every(id => settled(onsen, id)()), 25_000, 'all settled')
     const ran = starts(codexLog).map((x: any) => String(x.text ?? ''))
-    expect(ran).toHaveLength(2)                                                  // everything waiting went into the second run
-    const t = ran[1]
+    expect(ran).toHaveLength(4)
+    const t = ran.slice(1).join('\n')
+    expect(ran[1]).not.toContain('排程 900')
     for (const w of ['新的令', '排程 900 的事', '排程 901 的事', 'alert 502']) expect(t).toContain(w)
     expect(t).not.toContain('alert 501')                                        // the monitor's older alert merged, not read
     expect(t.indexOf('新的令')).toBeLessThan(t.indexOf('排程 900'))              // Calls first
-    expect(t.indexOf('排程 901')).toBeLessThan(t.indexOf('alert 502'))           // schedules before alerts
+    expect(ran.some(text => text.includes('排程 900') && text.includes('排程 901'))).toBe(true)
     expect(onsen.resultPuts.find(p => p.call === '842')!.body.result.body.text).toContain('Call 843')
     for (const c of ['844', '845', '846']) expect(onsen.resultPuts.find(p => p.call === c)).toBeTruthy()
   }, 40_000)
