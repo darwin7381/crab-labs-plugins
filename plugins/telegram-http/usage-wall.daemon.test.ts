@@ -6,6 +6,9 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
+
+const fixtures = fixtureProcesses()
 
 const root = mkdtempSync(join(tmpdir(), 'uw-daemon-'))
 const home = join(root, 'home')
@@ -20,7 +23,6 @@ const heldFile = join(wallDir, 'claude-wallbot.held-inbox.json')
 const EPISODE = 'wallbot-20261123T080000Z'
 
 let port = 0
-let proc: { kill(): void } | null = null
 let client: Client | null = null
 const received: string[] = []
 
@@ -54,14 +56,13 @@ beforeAll(async () => {
   for (const d of [home, stateDir, wallDir, tdir]) mkdirSync(d, { recursive: true })
   writeFileSync(transcript, JSON.stringify({ type: 'user', timestamp: new Date(Date.now() - 60_000).toISOString(), message: { content: 'hi' } }) + '\n')
   port = await freePort()
-  proc = Bun.spawn(['bun', join(import.meta.dir, 'server.ts')], {
+  fixtures.spawn([join(import.meta.dir, 'server.ts')], {
     cwd: import.meta.dir,
     env: {
       PATH: process.env.PATH ?? '', HOME: home, CHANNEL_INBOX_ONLY: '1', TELEGRAM_HTTP_PORT: String(port),
       TELEGRAM_STATE_DIR: stateDir, AGENT_INBOX_SELF: 'wallbot', USAGE_WALL_DIR: wallDir, USAGE_WALL_CACHE_MS: '200',
       MCP_READY_DELAY_MS: '200', CRAB_LABS_PLUGINS_ENV: join(root, 'no-machine-config'), HUB_SYNC: '0',
     },
-    stdout: 'ignore', stderr: 'ignore',
   })
   expect(await until(async () => (await health())?.ok === true, 15000)).toBe(true)
   client = new Client({ name: 'wo120-test', version: '0' }, { capabilities: {} })
@@ -75,7 +76,6 @@ beforeAll(async () => {
 
 afterAll(async () => {
   try { await client?.close() } catch {}
-  try { proc?.kill() } catch {}
   await sleep(100)
   if (process.env.WO120_KEEP_TMP === '1') console.log(`kept ${root}`)
   else try { rmSync(root, { recursive: true, force: true }) } catch {}

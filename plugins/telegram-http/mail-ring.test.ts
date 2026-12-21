@@ -10,6 +10,9 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
+
+const fixtures = fixtureProcesses()
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 async function until(fn: () => boolean | Promise<boolean>, ms = 8000): Promise<boolean> {
@@ -95,7 +98,7 @@ describe('router', () => {
 })
 
 // ------------------------------------------------------------------ the agent-inbox daemon (server.ts /inject)
-type Daemon = { port: number; proc: { kill(): void }; client: Client; received: string[] }
+type Daemon = { port: number; client: Client; received: string[] }
 const root = mkdtempSync(join(tmpdir(), 'mail-ring-daemon-'))
 const comms: any[] = [], routed: any[] = []
 let stub: any, tg: any, off: Daemon, on: Daemon
@@ -104,7 +107,7 @@ async function boot(name: string, extra: Record<string, string>): Promise<Daemon
   const home = join(root, name, 'home'), ws = join(root, name, 'ws'), stateDir = join(ws, '.agent-inbox-state'), tokDir = join(root, name, 'tok')
   for (const d of [home, ws, stateDir, tokDir]) mkdirSync(d, { recursive: true })
   const port = await freePort()
-  const proc = Bun.spawn(['bun', join(import.meta.dir, 'server.ts')], {
+  fixtures.spawn([join(import.meta.dir, 'server.ts')], {
     cwd: import.meta.dir,
     env: {
       PATH: process.env.PATH ?? '', HOME: home, CHANNEL_INBOX_ONLY: '1', TELEGRAM_HTTP_PORT: String(port), TELEGRAM_STATE_DIR: stateDir,
@@ -112,7 +115,6 @@ async function boot(name: string, extra: Record<string, string>): Promise<Daemon
       FLEET_CORE_BASE: `http://127.0.0.1:${stub.port}`, MCP_READY_DELAY_MS: '200', CRAB_LABS_PLUGINS_ENV: join(root, 'no-machine-config'),
       HUB_SYNC: '0', USAGE_WALL_READ: '0', TYPESAFE_KEY_FILE: '/nonexistent/typesafe.env', ...extra,
     },
-    stdout: 'ignore', stderr: 'ignore',
   })
   const health = () => fetch(`http://127.0.0.1:${port}/healthz`).then(r => r.json()).catch(() => null)
   expect(await until(async () => (await health())?.ok === true, 15000)).toBe(true)
@@ -124,7 +126,7 @@ async function boot(name: string, extra: Record<string, string>): Promise<Daemon
   await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`)))
   expect(await until(async () => (await health())?.sessions_with_open_sse === 1)).toBe(true)
   await sleep(400)                                            // past MCP_READY_DELAY_MS
-  return { port, proc, client, received }
+  return { port, client, received }
 }
 const inject = (d: Daemon, body: Record<string, unknown>) => fetch(`http://127.0.0.1:${d.port}/inject`, {
   method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then(r => r.json())
@@ -147,7 +149,7 @@ beforeAll(async () => {
 }, 45000)
 
 afterAll(async () => {
-  for (const d of [off, on]) { try { await d?.client.close() } catch {}; try { d?.proc.kill() } catch {} }
+  for (const d of [off, on]) { try { await d?.client.close() } catch {} }
   stub?.stop(true); tg?.stop(true)
   try { writeFileSync(GO, 'ok') } catch {}
   L.__setClaudeBin(restoreBin); L.__setMailTool(null); delete process.env.LANES_FLOOD_CONTROL

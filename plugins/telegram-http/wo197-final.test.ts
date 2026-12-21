@@ -16,6 +16,9 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { startBotApiMock, dm, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { fakeItems } from './test-fixtures/onsen-items.ts'
 import { freePort, until, sleep, tgDaemonFixture } from './test-fixtures/tg-daemon.ts'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
+
+const fixtures = fixtureProcesses(afterEach)
 
 const startTgDaemon = tgDaemonFixture(afterEach)
 
@@ -31,20 +34,19 @@ afterAll(async () => { for (const p of procs) { try { p.kill() } catch {} } awai
 
 const health = (port: number) => fetch(`http://127.0.0.1:${port}/healthz`).then(r => r.json()).catch(() => null) as Promise<any>
 /** a daemon as launchd runs it (no fixture defaults): its env exactly `env` plus PATH and HOME */
-async function spawnDaemon(name: string, entry: string, env: Record<string, string>, o: { probe?: boolean; preload?: string; machine?: string; stateEnv?: string } = {}) {
+async function spawnDaemon(name: string, entry: string, env: Record<string, string>, o: { probe?: boolean; captureError?: boolean; preload?: string; machine?: string; stateEnv?: string } = {}) {
   const dir = join(root, name), home = join(dir, 'home'), ws = join(dir, 'ws'), state = join(ws, '.telegram-state')
   for (const d of [home, ws, state]) mkdirSync(d, { recursive: true })
   writeFileSync(join(state, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: [String(JOEY)], groups: {}, pending: {}, ackReaction: '' }))
   if (o.machine != null) writeFileSync(join(dir, 'machine.env'), o.machine)
   if (o.stateEnv != null) writeFileSync(join(state, '.env'), o.stateEnv)
   const port = await freePort(), probeOut = join(dir, 'probe.txt')
-  const proc = Bun.spawn(['bun', ...(o.probe ? ['--preload', PROBE] : []), ...(o.preload ? ['--preload', o.preload] : []), entry], {
-    cwd: PLUGIN, stdout: 'pipe', stderr: 'pipe',
+  const proc = fixtures.spawn([...(o.probe ? ['--preload', PROBE] : []), ...(o.preload ? ['--preload', o.preload] : []), entry], {
+    cwd: PLUGIN, stderr: o.captureError ? 'pipe' : 'ignore',
     env: { PATH: process.env.PATH ?? '', HOME: home, TELEGRAM_HTTP_PORT: String(port), TELEGRAM_STATE_DIR: state, AGENT_WORKSPACE_DIR: ws,
       CRAB_LABS_PLUGINS_ENV: join(dir, 'machine.env'), HUB_SYNC: '0', USAGE_WALL_READ: '0', MCP_TOKEN_DIR: join(dir, 'tok'), PROBE_OUT: probeOut,
       TMUX_TMPDIR: join(dir, 'tmux'), ...env },
   })
-  procs.push(proc)
   return { dir, home, ws, state, port, proc, probeOut, log: () => { try { return readFileSync(join(state, 'server.log'), 'utf8') } catch { return '' } } }
 }
 
@@ -191,7 +193,7 @@ test('(c) a roamer: polls the stand-in, an update reaches its target session onl
 }, 60000)
 
 test('(c) a roamer with no bot token exits as before (code 1, the same lines); with the probe it cannot start (the probe sees Telegram code load)', async () => {
-  const none = await spawnDaemon('c2', join(PLUGIN, 'server.ts'), { ROAMER_MODE: '1', GENESIS_LANES: '0' })
+  const none = await spawnDaemon('c2', join(PLUGIN, 'server.ts'), { ROAMER_MODE: '1', GENESIS_LANES: '0' }, { captureError: true })
   expect(await none.proc.exited).toBe(1)
   const err = await new Response(none.proc.stderr as ReadableStream).text()
   expect(err).toContain('telegram channel: TELEGRAM_BOT_TOKEN required')

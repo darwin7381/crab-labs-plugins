@@ -16,6 +16,9 @@ import { join } from 'path'
 import { startBotApiMock, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { tgDaemonFixture, until, freePort, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 import { startOnsenStandin, type OnsenStandin } from './test-fixtures/onsen-standin.ts'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
+
+const fixtures = fixtureProcesses()
 
 const startTgDaemon = tgDaemonFixture()
 
@@ -24,23 +27,20 @@ const CRED = { on: 'mesh_INBOUNDonSECRETsecretSECRETsecret01', off: 'mesh_INBOUN
 type Got = { at: number; content: string; meta: Record<string, string> }
 let onsen: OnsenStandin, root = '', apiOn: BotApiMock, apiLanes: BotApiMock, on: TgDaemon, lanes: TgDaemon
 const got: Record<string, Got[]> = { on: [] }
-const procs: Array<{ kill(): void }> = []
 
 async function bootInbox(name: string, cred: string, tgPort: number, extra: Record<string, string> = {}): Promise<() => string> {
   const home = join(root, name, 'ihome'), ws = join(root, name, 'iws'), stateDir = join(ws, '.agent-inbox-state')
   for (const d of [home, ws, stateDir]) mkdirSync(d, { recursive: true })
   writeFileSync(join(stateDir, 'mesh-credential'), cred + '\n')
   const port = await freePort()
-  const proc = Bun.spawn(['bun', join(import.meta.dir, 'server.ts')], {
+  fixtures.spawn([join(import.meta.dir, 'server.ts')], {
     cwd: import.meta.dir,
     env: { PATH: process.env.PATH ?? '', HOME: home, CHANNEL_INBOX_ONLY: '1', TELEGRAM_HTTP_PORT: String(port), TELEGRAM_STATE_DIR: stateDir, AGENT_WORKSPACE_DIR: ws,
       MCP_READY_DELAY_MS: '200', CRAB_LABS_PLUGINS_ENV: join(root, 'no-machine-config'), HUB_SYNC: '0', USAGE_WALL_READ: '0', TYPESAFE_KEY_FILE: '/nonexistent/typesafe.env',
       MESH_CREDENTIALS_TABLE: join(root, 'mesh-credentials.json'), ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_PULL_WAIT_S: '1', ONSEN_PULL_BACKOFF_MS: '150',
       ONSEN_HOST: 'lab-host', MCP_TOKEN_DIR: join(root, name, 'tok'), AGENT_INBOX_REGISTRY: join(root, 'registry.json'), AGENT_INBOX_SELF: 'adam', ONSEN_PULL: 'adam',
       LANES_TG_PORT: String(tgPort), ...extra },
-    stdout: 'ignore', stderr: 'ignore',
   })
-  procs.push(proc)
   const health = () => fetch(`http://127.0.0.1:${port}/healthz`).then(r => r.json()).catch(() => null) as Promise<any>
   if (!await until(async () => (await health())?.ok === true, 20000)) throw new Error(`inbox daemon ${name} did not start`)
   return () => { try { return readFileSync(join(stateDir, 'server.log'), 'utf8') } catch { return '' } }
@@ -69,7 +69,6 @@ beforeAll(async () => {
   await listen(on, got.on)
 }, 120000)
 afterAll(async () => {
-  for (const p of procs) { try { p.kill() } catch {} }
   await Promise.all([on?.stop(), lanes?.stop()]); apiOn?.stop(); apiLanes?.stop(); onsen?.stop()
 })
 

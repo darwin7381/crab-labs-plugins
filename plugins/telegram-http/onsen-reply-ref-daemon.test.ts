@@ -16,6 +16,9 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { until, freePort } from './test-fixtures/tg-daemon.ts'
 import { callTool, peekOwnMail } from './fleet-mail.ts'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
+
+const fixtures = fixtureProcesses()
 
 const CRED = 'mesh_REPLYREFsecretSECRETsecretSECRET012345'
 const REF_KEYS = ['btcc_msg_id', 'run_id', 'ticket', 'alert', 'thread', 'op', 'form', 'schedule', 'run', 'incident', 'conversation']
@@ -29,7 +32,7 @@ const sends: any[] = [], asked: any[] = [], mails: any[] = [], checked: number[]
 let seq = 0
 const callOf: Record<string, string> = { '12601': '424', 'm-mwxajn16-1': '431' }      // what the router answers for a reply_to (as the main gave it)
 let onsen: ReturnType<typeof Bun.serve>, tg: ReturnType<typeof Bun.serve>
-let root = '', port = 0, proc: { kill(): void; exited: Promise<number> } | null = null, client: Client | null = null
+let root = '', port = 0, client: Client | null = null
 const logOf = () => { try { return readFileSync(join(root, 'ws', '.agent-inbox-state', 'server.log'), 'utf8') } catch { return '' } }
 const health = () => fetch(`http://127.0.0.1:${port}/healthz`).then(r => r.json()).catch(() => null) as Promise<any>
 
@@ -108,19 +111,18 @@ beforeAll(async () => {
   writeFileSync(join(stateDir, 'mesh-credential'), CRED + '\n')
   writeFileSync(join(root, 'registry.json'), JSON.stringify({ chiron: { url: 'http://127.0.0.1:9/inject' }, eve: { url: 'http://127.0.0.1:9/inject' }, kot: { url: 'http://127.0.0.1:9/inject' } }))
   port = await freePort()
-  proc = Bun.spawn(['bun', join(import.meta.dir, 'server.ts')], {
+  fixtures.spawn([join(import.meta.dir, 'server.ts')], {
     cwd: import.meta.dir,
     env: { PATH: process.env.PATH ?? '', HOME: home, CHANNEL_INBOX_ONLY: '1', TELEGRAM_HTTP_PORT: String(port), TELEGRAM_STATE_DIR: stateDir, AGENT_WORKSPACE_DIR: ws,
       MCP_READY_DELAY_MS: '200', CRAB_LABS_PLUGINS_ENV: join(root, 'no-machine-config'), HUB_SYNC: '0', USAGE_WALL_READ: '0', TYPESAFE_KEY_FILE: '/nonexistent/typesafe.env',
       ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_SEND: 'kot', MAIL_ONSEN: '1', FLEET_CORE_BASE: `http://127.0.0.1:${onsen.port}`, AGENT_INBOX_SELF: 'kot', GENESIS_LANES: '1', LANES_AGENT: 'kot',
       LANES_TG_PORT: String(tg.port), LANES_DIR: join(root, 'lanes'), MCP_TOKEN_DIR: join(root, 'tok'), AGENT_INBOX_REGISTRY: join(root, 'registry.json') },
-    stdout: 'ignore', stderr: 'ignore',
   })
   if (!await until(async () => (await health())?.ok === true, 20000)) throw new Error('the agent-inbox daemon did not start')
   client = new Client({ name: 'reply-ref-main', version: '0' }, { capabilities: {} })
   await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`)))
 }, 60000)
-afterAll(async () => { try { await client?.close() } catch {}; try { proc?.kill() } catch {}; onsen?.stop(true); tg?.stop(true) })
+afterAll(async () => { try { await client?.close() } catch {}; onsen?.stop(true); tg?.stop(true) })
 
 /** what the Telegram daemon's router sends for a lane's reply_agent (lanes.ts reply_agent → laneMeshSend → /lanes/send) */
 async function inboxRpc(path: string, body: Record<string, unknown>): Promise<any> {

@@ -21,6 +21,9 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { startBotApiMock, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { tgDaemonFixture, until, freePort, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
+
+const fixtures = fixtureProcesses()
 
 const startTgDaemon = tgDaemonFixture()
 
@@ -102,7 +105,7 @@ const enqueue = (sender: string, relay: string | null, kind: string, payload: an
 
 // ------------------------------------------------------------------ the daemons
 let root = '', apiOn: BotApiMock, apiOff: BotApiMock, on: TgDaemon, off: TgDaemon
-type Inbox = { port: number; stateDir: string; proc: { kill(): void; exited: Promise<number> }; log: () => string; health: () => Promise<any> }
+type Inbox = { port: number; stateDir: string; log: () => string; health: () => Promise<any> }
 let inOn: Inbox, inOff: Inbox, snd: Inbox, sndClient: Client, pat: Inbox, patClient: Client
 let eveStub: ReturnType<typeof Bun.serve>, btccStub: ReturnType<typeof Bun.serve>
 let pushRoute: 'main' | 'ledger' | 'lane' = 'main'
@@ -117,7 +120,7 @@ async function bootInbox(name: string, env: Record<string, string>, cred: string
   for (const d of [home, ws, stateDir]) mkdirSync(d, { recursive: true })
   if (cred) writeFileSync(join(stateDir, 'mesh-credential'), cred + '\n')
   const port = await freePort()
-  const proc = Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, 'server.ts')], {
+  fixtures.spawn([join(import.meta.dir, 'server.ts')], {
     cwd: import.meta.dir,
     env: {
       PATH: process.env.PATH ?? '', HOME: home, CHANNEL_INBOX_ONLY: '1', TELEGRAM_HTTP_PORT: String(port), TELEGRAM_STATE_DIR: stateDir, AGENT_WORKSPACE_DIR: ws,
@@ -125,11 +128,10 @@ async function bootInbox(name: string, env: Record<string, string>, cred: string
       MESH_CREDENTIALS_TABLE: join(root, 'mesh-credentials.json'), ONSEN_BASE: `http://127.0.0.1:${onsenPort}/api/onsen`, ONSEN_PULL_WAIT_S: '1', ONSEN_PULL_BACKOFF_MS: '150',
       ONSEN_HOST: 'lab-host', ...env,
     },
-    stdout: 'ignore', stderr: 'ignore',
   })
   const health = () => fetch(`http://127.0.0.1:${port}/healthz`).then(r => r.json()).catch(() => null) as Promise<any>
   if (!await until(async () => (await health())?.ok === true, 20000)) throw new Error(`inbox daemon ${name} did not start`)
-  return { port, stateDir, proc, health, log: () => { try { return readFileSync(join(stateDir, 'server.log'), 'utf8') } catch { return '' } } }
+  return { port, stateDir, health, log: () => { try { return readFileSync(join(stateDir, 'server.log'), 'utf8') } catch { return '' } } }
 }
 const inject = (d: Inbox, body: Record<string, unknown>, cred?: string) => fetch(`http://127.0.0.1:${d.port}/inject`, {
   method: 'POST', headers: { 'content-type': 'application/json', ...(cred ? { authorization: `Bearer ${cred}` } : {}) }, body: JSON.stringify(body) }).then(r => r.json()) as Promise<any>
@@ -195,7 +197,6 @@ beforeAll(async () => {
 afterAll(async () => {
   try { await sndClient?.close() } catch {}
   try { await patClient?.close() } catch {}
-  for (const d of [inOn, inOff, snd, pat]) { try { d?.proc.kill() } catch {} }
   await on?.stop(); await off?.stop(); apiOn?.stop(); apiOff?.stop()
   onsenSrv?.stop(true); eveStub?.stop(true); btccStub?.stop(true)
 })

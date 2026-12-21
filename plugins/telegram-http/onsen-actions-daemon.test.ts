@@ -8,7 +8,7 @@
 //                        Telegram pressed: applied with what Telegram pressed. The session closed: cancelled. Onsen down or slow: nothing waits for it.
 //   inbox                an action_control item is handed to the Telegram daemon, never to a session; not taken: tried 3 times, then acked and the
 //                        Action cancelled ("daemon could not apply"); the next message is delivered either way
-import { test, expect, afterAll, beforeAll } from 'bun:test'
+import { afterEach, test, expect, afterAll, beforeAll } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -16,6 +16,9 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { startBotApiMock, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { tgDaemonFixture, until, freePort, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
+
+const fixtures = fixtureProcesses(afterEach)
 
 const startTgDaemon = tgDaemonFixture()
 
@@ -155,26 +158,22 @@ const tap = (from: number, data: string, message_id: number, text: string) => ap
   from: { id: from, is_bot: false, first_name: 'J' }, message: { message_id, date: Math.floor(Date.now() / 1000), chat: { id: from, type: 'private' }, text } } })
 const control = (body: unknown, token = tok) => fetch(`http://127.0.0.1:${tg.port}/onsen/action`, { method: 'POST',
   headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify(body) })
-type Inbox = { port: number; proc: { kill(): void; exited: Promise<number> }; log: () => string; health: () => Promise<any> }
-const inboxes: Inbox[] = []
+type Inbox = { port: number; log: () => string; health: () => Promise<any> }
 async function bootInbox(name: string, cred: string, env: Record<string, string>): Promise<Inbox> {
   const home = join(root, name, 'ihome'), ws = join(root, name, 'iws'), stateDir = join(ws, '.agent-inbox-state')
   for (const d of [home, ws, stateDir]) mkdirSync(d, { recursive: true })
   writeFileSync(join(stateDir, 'mesh-credential'), cred + '\n')
   const port = await freePort()
-  const proc = Bun.spawn(['bun', join(import.meta.dir, 'server.ts')], {
+  fixtures.spawn([join(import.meta.dir, 'server.ts')], {
     cwd: import.meta.dir,
     env: { PATH: process.env.PATH ?? '', HOME: home, CHANNEL_INBOX_ONLY: '1', TELEGRAM_HTTP_PORT: String(port), TELEGRAM_STATE_DIR: stateDir, AGENT_WORKSPACE_DIR: ws,
       MCP_READY_DELAY_MS: '200', CRAB_LABS_PLUGINS_ENV: join(root, 'no-machine-config'), HUB_SYNC: '0', USAGE_WALL_READ: '0', TYPESAFE_KEY_FILE: '/nonexistent/typesafe.env',
       MESH_CREDENTIALS_TABLE: join(root, 'mesh-credentials.json'), ONSEN_BASE: `http://127.0.0.1:${onsenPort}/api/onsen`, ONSEN_PULL_WAIT_S: '1', ONSEN_PULL_BACKOFF_MS: '150',
       ONSEN_HOST: 'lab-host', MCP_TOKEN_DIR: join(root, 'tg', 'tok'), AGENT_INBOX_REGISTRY: join(root, 'registry.json'), ...env },
-    stdout: 'ignore', stderr: 'ignore',
   })
   const health = () => fetch(`http://127.0.0.1:${port}/healthz`).then(r => r.json()).catch(() => null) as Promise<any>
   if (!await until(async () => (await health())?.ok === true, 20000)) throw new Error(`inbox daemon ${name} did not start`)
-  const d = { port, proc, health, log: () => { try { return readFileSync(join(stateDir, 'server.log'), 'utf8') } catch { return '' } } }
-  inboxes.push(d)
-  return d
+  return { port, health, log: () => { try { return readFileSync(join(stateDir, 'server.log'), 'utf8') } catch { return '' } } }
 }
 
 beforeAll(async () => {
@@ -194,7 +193,6 @@ beforeAll(async () => {
 }, 60000)
 afterAll(async () => {
   for (const s of sessions) { try { await s.client.close() } catch {} }
-  for (const d of inboxes) { try { d.proc.kill() } catch {} }
   await tg?.stop(); api?.stop(); onsenSrv?.stop(true)
 })
 

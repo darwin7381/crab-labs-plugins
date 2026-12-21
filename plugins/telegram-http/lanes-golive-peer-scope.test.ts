@@ -13,6 +13,9 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
+
+const fixtures = fixtureProcesses()
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 async function until(fn: () => boolean | Promise<boolean>, ms = 8000): Promise<boolean> {
@@ -54,7 +57,7 @@ let jev: any[] = []                                   // the disclosure check's 
 let tgBodies: any[] = []                              // what the agent-inbox daemon sent to /lanes/peer-check
 let btcc: { method: string; path: string; body: any }[] = []
 let mailId = 500
-let jevServer: any, tgServer: any, stub: any, proc: { kill(): void } | null = null, client: Client | null = null
+let jevServer: any, tgServer: any, stub: any, client: Client | null = null
 const reset = () => { jev = []; tgBodies = []; btcc = []; L.__clearPeerRefused() }
 const sentTo = (p: RegExp) => btcc.filter(r => p.test(`${r.method} ${r.path}`))
 
@@ -94,7 +97,7 @@ beforeAll(async () => {
   } })
   const registry = join(root, 'registry.json')
   writeFileSync(registry, JSON.stringify({ eve: { url: `http://127.0.0.1:${stub.port}/inject` }, adam: { url: `http://127.0.0.1:${inboxPort}/inject` } }))
-  proc = Bun.spawn(['bun', join(import.meta.dir, 'server.ts')], {
+  fixtures.spawn([join(import.meta.dir, 'server.ts')], {
     cwd: import.meta.dir,
     env: {
       PATH: process.env.PATH ?? '', HOME: home, CHANNEL_INBOX_ONLY: '1', TELEGRAM_HTTP_PORT: String(inboxPort), TELEGRAM_STATE_DIR: stateDir,
@@ -104,7 +107,6 @@ beforeAll(async () => {
       TYPESAFE_BASE_URL: `http://127.0.0.1:${jevServer.port}`, TYPESAFE_KEY_FILE: '/nonexistent/typesafe.env',
       MCP_READY_DELAY_MS: '200', CRAB_LABS_PLUGINS_ENV: join(root, 'no-machine-config'), HUB_SYNC: '0', USAGE_WALL_READ: '0',
     },
-    stdout: 'ignore', stderr: 'ignore',
   })
   const health = () => fetch(`http://127.0.0.1:${inboxPort}/healthz`).then(r => r.json()).catch(() => null)
   expect(await until(async () => (await health())?.ok === true, 15000)).toBe(true)
@@ -115,7 +117,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   try { await client?.close() } catch {}
-  proc?.kill(); jevServer?.stop(true); tgServer?.stop(true); stub?.stop(true)
+  jevServer?.stop(true); tgServer?.stop(true); stub?.stop(true)
   for (const k of ENV_KEYS) { if (savedEnv[k] === undefined) delete process.env[k]; else process.env[k] = savedEnv[k] }
 })
 

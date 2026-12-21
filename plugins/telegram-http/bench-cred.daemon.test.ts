@@ -1,8 +1,11 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { freePort, until } from './test-fixtures/tg-daemon.ts'
+import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
+
+const fixtures = fixtureProcesses(afterEach)
 
 const mesh = 'mesh_' + 'm'.repeat(32)
 const bench = 'mesh_' + 'b'.repeat(32)
@@ -51,8 +54,8 @@ test.each([
     relay: { url: fleet + '/relay/inject' },
     mailbox: { url: gateway.base + '/api/mesh/mailbox/mailbox/inject' },
   }))
-  const proc = Bun.spawn(['bun', '--no-env-file', join(import.meta.dir, '..', 'agent-inbox', 'server.ts')], {
-    cwd: import.meta.dir, stdout: 'ignore', stderr: 'ignore',
+  const proc = fixtures.spawn([join(import.meta.dir, '..', 'agent-inbox', 'server.ts')], {
+    cwd: import.meta.dir,
     env: {
       PATH: process.env.PATH, HOME: root, TMPDIR: root, GIT_ALLOW_PROTOCOL: '', CRAB_LABS_PLUGINS_ENV: join(root, 'machine-config'),
       TELEGRAM_HTTP_PORT: String(port), TELEGRAM_STATE_DIR: state, MCP_TOKEN_DIR: tokens, AGENT_WORKSPACE_DIR: root,
@@ -112,8 +115,7 @@ test.each([
       expect(gateway.headers.get(mailPath + '/list')?.get('authorization')).toBeNull()
     }
   } finally {
-    proc.kill()
-    await proc.exited
+    await fixtures.stop(proc)
     inbox.server.stop(true)
     gateway.server.stop(true)
     rmSync(root, { recursive: true, force: true })
