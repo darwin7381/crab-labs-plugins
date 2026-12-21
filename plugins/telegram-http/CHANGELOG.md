@@ -1,12 +1,12 @@
 ## 1.59.64 — 2026-12-22
 
-- Telegram、agent-inbox 和 Discord 升級時保留仍在執行的舊版鎖。不同時區、`ps` 失敗或舊版還沒寫完 `bot.lock` 都不會讓第二個程序接管。
-  - 新版用 Bun 內建 SQLite 鎖住同一個 `bot.lock.guard`，程序退出或崩潰時由系統釋放。目錄支援 `flock` 時一併上鎖。請保留 `bot.lock.guard`。
-  - 可回收已退出的 PID、Linux 重新分配給執行緒的 PID，以及能確認是在鎖檔寫入後才啟動的程序所占用的舊 PID。
-- Telegram、Onsen 和 `onsen-history` 建立連線時，A、AAAA 哪邊先有可用位址就先連，同時可用時優先 IPv4。解析結果共用 5 秒，無須設定 `BUN_OPTIONS=--dns-result-order=ipv4first`。
-  - DNS、代理 CONNECT 和 TLS 共用連線期限，呼叫端取消時立即中止。代理斷線不會反覆送出 CONNECT。TLS 仍以原主機名稱驗證憑證。
-  - 只有在送出 HTTP 請求前連線失敗才換位址，慢速握手不再被一秒截斷。`ETIMEOUT` 也計入連續失敗的連線池重設門檻。
-  - POST、PATCH 等非冪等請求預設回傳重新導向的回應，只有明確指定 `redirect: 'follow'` 才跟隨。
+- Telegram、agent-inbox 和 Discord 的每個 `STATE_DIR` 同時只允許一個新版程序。所有程序都對 `bot.lock.guard` 取得 SQLite 獨占鎖，支援 `flock` 時再鎖住專用的 `bot.lock.flock`。退出或崩潰時核心釋放鎖。請保留這兩個檔案。`bot.lock` 原子更新，保留 PID、啟動時間與新版標記，供舊版及人員查看。
+  - **升降版必須停機交接。** 在 launchd 和 systemd 排除舊啟動器、自動重啟、手動啟動與尚在執行的前置腳本，停止原程序，確認原 PID 已退出，才可啟動另一版。不要依賴 `bot.lock` 消失或前置腳本判定交接完成。
+  - 1.59.63 沒有核心鎖。新版只在無標記的舊記錄有存活 PID 且 `ps` 啟動時間相符時拒絕接手。空檔、毀損記錄、EPERM、`ps` 無結果或時間不同均可接手。跨版重疊啟動仍可能雙主。詳見[切換與離線修復](docs/bot-lock.md)。
+- Telegram、Onsen 和 `onsen-history` 先解析 A，依序嘗試 IPv4。只有沒有可用 A 或全部 IPv4 在送出 HTTP 前連線失敗，才解析 AAAA。解析結果共用最多 5 秒，地址用盡後下一個請求重新解析。
+  - DNS、代理 CONNECT 和 TLS 共用原連線期限。仍有後備地址或另一個位址族可試時，單址 TCP 建連上限一秒，接通即取消，TLS 保留剩餘時間並以原主機名驗證。明文 HTTP 透過轉送代理直接送完整 URL。
+  - 修正冷、暖連線的取消與 Onsen POST、PUT 的外部取消。閒置連線不再保留呼叫者的 signal，閒置 60 秒後移除該來源的連線池。連續失敗重設也計入 `ETIMEOUT`。
+  - POST、PATCH 等非冪等請求預設回傳重新導向，只有明確指定 `redirect: 'follow'` 才跟隨。Telegram bridge 和 roamer 只在 Telegram 明確拒絕 rich 格式時改送純文字。收到 3xx、斷線或收據不明時，bridge 回報失敗，保留已確認的訊息 ID，停止重送。
 - 修正常駐程式和 telegram-bridge 拒收錯誤或過大的附件時，Bun 1.3、1.4 可能拋出未捕捉的 `ERR_INVALID_STATE`。
 
 ## 1.59.63 — 2026-12-22
