@@ -595,7 +595,7 @@ describe('compare', () => {
 })
 
 describe('stale', () => {
-  test.each(['set', 'unset'])('the ps fallback parses the same instant across runtime zone changes with TZ %s', state => {
+  test.each(['set', 'cleared'])('the ps fallback parses the same instant across runtime zone changes with TZ %s', state => {
     const bin = tmp('fl-ps-')
     writeFileSync(join(bin, 'ps'), `#!/bin/sh
 case "$TZ" in
@@ -610,10 +610,11 @@ esac
       process.env.PATH = bin
       for (const zone of ['UTC', 'Asia/Taipei', 'UTC']) {
         process.env.TZ = zone
-        if (state === 'unset') {
-          // Bun 1.3.11 keeps the active zone when TZ is set to undefined. Deleting TZ also removes its setter.
+        if (state === 'cleared') {
+          // Assignment preserves the active zone. Bun 1.4+ stringifies undefined,
+          // while deleting TZ resets the zone or removes the setter on Bun 1.3.
           process.env.TZ = undefined
-          expect(process.env.TZ).toBeUndefined()
+          expect([undefined, 'undefined']).toContain(process.env.TZ)
           expect(Intl.DateTimeFormat().resolvedOptions().timeZone).toBe(zone)
         }
         expect(processStartEpoch(123, 'darwin')).toBe(Date.parse('2026-12-03T01:31:47Z') / 1000)
@@ -622,6 +623,7 @@ esac
       if (PATH === undefined) delete process.env.PATH; else process.env.PATH = PATH
       process.env.TZ = originalZone
       process.env.TZ = TZ
+      if (TZ === undefined && process.env.TZ === 'undefined') delete process.env.TZ
     }
   })
 
