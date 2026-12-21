@@ -46,4 +46,4 @@ if [[ $group = deploy || $group = all ]]; then
  run_local python3 -B accounts/tests/deploy.py
  (cd accounts/tests && run_local python3 -B -m unittest -v test_runner_profiles)
 fi
-if [[ $group = crash || $group = all ]]; then run_local python3 -B "$review/crash.py"; fi
+if [[ $group = crash || $group = all ]]; then run_local python3 -B "$review/crash.py"; run_local python3 -B "$review/../review4/gate.py"; fi

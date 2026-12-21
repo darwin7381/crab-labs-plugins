@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import select
 import subprocess
 import sys
 import time
@@ -43,6 +44,36 @@ def job_lock(path):
     return fd
 
 
+def watch_group(request):
+    """Hold both locks independently of the CLI, including wrappers that close fds.
+
+    The watcher is a member of this newly created group. Its own membership
+    pins the group id until the last signal. EOF without a positive handoff
+    means the gate died. No process enumeration or PID guessing is needed.
+    """
+    read, write = os.pipe()
+    pid = os.fork()
+    if pid:
+        os.close(read)
+        return pid, write
+    os.close(write)
+    try:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        for fd in (0, 1, 2):
+            os.close(fd)
+        # The normal timeout belongs to the runner. Also bound an orphan
+        # if both the runner and its original supervisor stop responding.
+        if select.select([read], [], [], request['limit'] + request['grace'] + 1)[0]:
+            if os.read(read, 1) == b'1':
+                os._exit(0)
+            time.sleep(min(0.5, request['limit']/2))
+        os.killpg(os.getpgrp(), signal.SIGTERM)
+        time.sleep(min(request['grace'], 1))
+        os.killpg(os.getpgrp(), signal.SIGKILL)
+    finally:
+        os._exit(125)
+
+
 def main():
     pid = os.getpid()
     if pid != os.getpgrp():
@@ -68,11 +99,17 @@ def main():
     # runner can verify it again before escalating a timeout to KILL.
     signal.signal(signal.SIGTERM, lambda *_: None)
     with open(request['output'], 'xb') as output:
+        watcher, done = watch_group(request)
         if time.monotonic() >= request['deadline']:
+            os.write(done, b'1')
+            os.waitpid(watcher, 0)
             return 125
         child = subprocess.Popen(request['argv'], stdin=subprocess.DEVNULL, stdout=output,
                                  pass_fds=(lock, attempt_lock))
         status = child.wait()
+        os.write(done, b'1')
+        os.close(done)
+        os.waitpid(watcher, 0)
         os.fsync(output.fileno())
         with open(attempt_path + '.exit', 'x') as record:
             json.dump({'attempt': sys.argv[1], 'status': status}, record)
