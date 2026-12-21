@@ -935,8 +935,8 @@ export class CodexRunner {
   private timers = new Set<ReturnType<typeof setTimeout>>()
   private wallTimer?: ReturnType<typeof setTimeout>
   private sendingWallNotices = false
-  private rotating = false
-  private checking = false
+  private rotating?: { ep: Episode; refused: State['wall_auth'] }
+  private checking?: { ep: Episode; auth: string | null; model: string | null; walls: number }
   private forwarding = new Set<string>()
   private reporting = new Set<string>()
   private stopped = false
@@ -1899,13 +1899,15 @@ export class CodexRunner {
    * release siblings or tell the owner. No job here: remember the provisional
    * clear so the next real refusal can still reopen this same episode. */
   private async checkGroup(): Promise<void> {
-    if (this.checking) return
-    this.checking = true
     const s = this.state, ep = s.episode!, walls = ep.walls
     const auth = loginIdentity(this.cfg), model = this.cfg.model
+    const current = this.checking
+    if (current?.ep === ep && current.auth === auth && current.model === model && current.walls === walls) return
+    const attempt = this.checking = { ep, auth, model, walls }
     const since = Date.parse(s.wall_last_at ?? '') || 0
     const result = await groupProbe(this.cfg, this.childEnv(), auth, since).catch(() => 'unknown' as const)
-    this.checking = false
+    if (this.checking !== attempt) return
+    this.checking = undefined
     if (this.stopped || !this.walled() || ep !== s.episode || ep.walls !== walls || ep.blind_at
       || model !== this.cfg.model || loginIdentity(this.cfg) !== auth || this.busy().some(j => j.wall_probe)) return
     ep.checked_at = this.iso()
@@ -2000,12 +2002,13 @@ export class CodexRunner {
    * The journal keeps pending=true across a restart or a lost helper response. */
   private async resolveWall(): Promise<void> {
     const s = this.state, ep = s.episode!
-    if (this.rotating) return
     if (ep.pending) {
       const refused = s.wall_auth
-      this.rotating = true
+      if (this.rotating?.ep === ep && this.rotating.refused === refused) return
+      const attempt = this.rotating = { ep, refused }
       const outcome = refused ? await rotate(this.cfg, refused) : 'unknown'
-      this.rotating = false
+      if (this.rotating !== attempt) return
+      this.rotating = undefined
       if (this.stopped || s.episode !== ep || !this.walled()) return
       if (refused !== s.wall_auth) return this.resolveWall()
       ep.pending = false
@@ -2125,8 +2128,19 @@ export class CodexRunner {
     const wall = this.walled()
     if (!wall && this.cfg.priority) this.collapseQueuedAlerts()
     const busy = this.busy()
-    if (wall && (this.state.episode?.pending || this.forwarding.size || busy.some(j => j.wall_probe) || codexHomeReady(this.cfg))) return
     const ep = this.state.episode
+    if (wall && ep?.pending) {
+      if (this.wallDue() !== 'probe_after_switch') return
+      // Another runner or an operator changed the machine login. The
+      // helper rechecks the refused version before writing. Leave it to
+      // finish safely but revoke its right to act on this queue.
+      this.rotating = undefined
+      ep.pending = false
+      this.tellWall('登入已變更，立即重試。')
+      this.changed()
+      if (this.take?.canReceive) this.peek?.reset()
+    }
+    if (wall && (this.forwarding.size || busy.some(j => j.wall_probe) || codexHomeReady(this.cfg))) return
     const restart = wall && ep?.restart_job ? this.state.jobs.find(j => j.id === ep.restart_job) : undefined
     if (wall && ep?.restart_job && restart?.state !== 'queued') {
       // The Call may have been withdrawn during shutdown. A different
