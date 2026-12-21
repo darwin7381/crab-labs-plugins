@@ -43,7 +43,7 @@ async function sandbox() {
 
 // Run a real bun test. Its fixture is in a different session, so killing the
 // runner cannot deliver a signal to the fixture by accident.
-async function nested(mode: 'kill' | 'fail' | 'timeout') {
+async function nested(mode: 'kill' | 'setup' | 'fail' | 'timeout') {
   const { root, env, ready } = await sandbox()
   const file = join(root, 'owner.test.ts'), pidFile = join(root, 'group')
   const stubborn = `
@@ -51,19 +51,26 @@ async function nested(mode: 'kill' | 'fail' | 'timeout') {
     setInterval(() => {}, 1000)
   `
   writeFileSync(file, `
-    import { afterEach, test } from 'bun:test'
+    import { afterAll, afterEach, beforeAll, describe, test } from 'bun:test'
     import { readFileSync, writeFileSync } from 'node:fs'
     import { fixtureProcesses } from ${JSON.stringify(join(import.meta.dir, 'test-fixtures/fixture-process.ts'))}
-    const fixtures = fixtureProcesses(afterEach)
-    test('owner', async () => {
-      const p = fixtures.spawn(${JSON.stringify(mode === 'kill' ? daemon : ['-e', stubborn])}, { env: ${JSON.stringify(env)} })
-      writeFileSync('group', String(p.pid))
-      if ('${mode}' === 'fail') {
-        while (!await Bun.file('ready').exists()) await Bun.sleep(10)
-        throw Error('intentional failure')
+    describe('suite', () => {
+      const setup = ${mode === 'setup'}
+      const fixtures = fixtureProcesses(setup ? afterAll : afterEach)
+      const start = async () => {
+        const p = fixtures.spawn(${JSON.stringify(mode === 'kill' ? daemon : ['-e', stubborn])}, { env: ${JSON.stringify(env)} })
+        writeFileSync('group', String(p.pid))
+        if (setup || '${mode}' === 'fail') {
+          while (!await Bun.file('ready').exists()) await Bun.sleep(10)
+          throw Error('intentional failure')
+        }
+        await Bun.sleep(20000)
       }
-      await Bun.sleep(20000)
-    }, ${mode === 'timeout' ? 1000 : 25000})
+      if (setup) {
+        beforeAll(start)
+        test('requires setup', () => {})
+      } else test('owner', start, ${mode === 'timeout' ? 1000 : 25000})
+    })
     test('same runner, next case', () => {
       const pid = Number(readFileSync('group', 'utf8'))
       try { process.kill(-pid, 0) } catch (e) { if (e.code === 'ESRCH') writeFileSync('reaped', 'yes') }
@@ -88,14 +95,46 @@ test('a detached item daemon exits within three seconds of SIGKILL of bun test',
   expect(await until(() => gone(pid), 3000)).toBe(true)
 }, 18000)
 
-for (const mode of ['fail', 'timeout'] as const) test(mode + ': afterEach reaps even a descendant ignoring TERM before the next case', async () => {
+for (const mode of ['setup', 'fail', 'timeout'] as const) test(mode + ': teardown reaps even a descendant ignoring TERM before the next case', async () => {
   const { owner, root, pid } = await nested(mode)
   expect(await owner.exited).toBe(1)
   const output = await new Response(owner.stderr).text()
-  expect(output).toContain(mode === 'fail' ? 'intentional failure' : 'timed out')
+  expect(output).toContain(mode === 'timeout' ? 'timed out' : 'intentional failure')
   expect(existsSync(join(root, 'ready'))).toBe(true)
   expect(existsSync(join(root, 'reaped'))).toBe(true)
   expect(gone(pid)).toBe(true)
+}, 12000)
+
+test.skipIf(!Bun.which('tmux'))('a private tmux server and its pane exit when bun test dies', async () => {
+  const { root, env } = await sandbox()
+  const file = join(root, 'owner.test.ts'), socket = join(root, 'tm'), ids = join(root, 'ids')
+  writeFileSync(file, `
+    import { test } from 'bun:test'
+    import { fixtureTmux, idlePane } from ${JSON.stringify(join(import.meta.dir, 'test-fixtures/fixture-tmux.ts'))}
+    const tm = fixtureTmux()
+    test('owner', async () => {
+      const r = tm(${JSON.stringify(socket)}, 'new-session', '-d', '-P', '-F', '#{pid} #{pane_pid}', ...idlePane('ready'))
+      if (r.status) throw Error(r.stderr)
+      await Bun.write('ids', r.stdout)
+      await Bun.sleep(20000)
+    }, 25000)
+  `)
+  const owner = fixtures.spawn(['test', file], { cwd: root, env, stderr: 'pipe' })
+  try {
+    expect(await until(() => existsSync(ids) || owner.exitCode !== null, 4000)).toBe(true)
+    if (!existsSync(ids)) throw Error(await new Response(owner.stderr).text())
+    const pids = readFileSync(ids, 'utf8').trim().split(' ').map(Number)
+    expect(pids).toHaveLength(2)
+    expect(pids.every(p => Number.isSafeInteger(p) && p > 1)).toBe(true)
+    for (const pid of pids) process.kill(pid, 0)
+    owner.kill('SIGKILL')
+    await owner.exited
+    expect(await until(() => pids.every(pid => {
+      try { process.kill(pid, 0); return false } catch (e) { return (e as NodeJS.ErrnoException).code === 'ESRCH' }
+    }), 3000)).toBe(true)
+  } finally {
+    Bun.spawnSync(['tmux', '-S', socket, 'kill-server'], { env, stderr: 'ignore' })
+  }
 }, 12000)
 
 test('an idle item daemon survives SIGPIPE without logging it back and exits cleanly on TERM', async () => {
