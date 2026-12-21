@@ -3320,6 +3320,34 @@ exec -a agy /bin/bash -c 'echo "{\\"event\\":\\"init\\",\\"conversation_id\\":\\
     expect(bound(cfg)?.cleared_by).toBe('ok_turn')
   })
 
+  for (const engine of ['codex', 'agy'] as const) test('1/3 ' + engine + ' explicit startup refusal before the JSON stream holds the job', async () => {
+    const now = Date.now()
+    const { cfg, onsen, log } = setup({ engine, owner: 'ops', now: () => now })
+    onsen.pushPerson(pm(9493, { text: 'STARTUP_REFUSAL' }))
+    const r = await start(cfg)
+    await refused(r)
+    expect(snapshot(cfg).resets_at).toBe(new Date(now + 120_000).toISOString())
+    expect(r.state.jobs[0]?.state).toBe('queued')
+    expect(JSON.stringify([log, onsen.records, snapshot(cfg)])).not.toContain('PRIVATE_DETAIL')
+  })
+
+  test('1/3 the final structured deadline wins over a brief 429 and never comes from normal replies', () => {
+    const { dir } = setup()
+    const file = join(dir, 'events')
+    const reset = Date.parse('2099-01-02T00:00:00Z')
+    writeFileSync(file, [
+      { type: 'error', message: 'HTTP 429' },
+      { type: 'turn.failed', error: { code: 'usage_limit_reached', resets_at: reset / 1000 } },
+    ].map(e => JSON.stringify(e)).join('\n'))
+    expect(usageWall(readEvents(file).error, 100)).toBe(reset)
+    const agy = JSON.stringify({ event: 'error', error: { status: 'RESOURCE_EXHAUSTED', retry_after_seconds: 90 } })
+    writeFileSync(file, agy)
+    expect(usageWall(readAgyEvents(file).error, 100)).toBe(90100)
+    expect(probeResult('agy', agy, false)).toBe('walled')
+    writeFileSync(file, JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'ERROR: HTTP 429' } }))
+    expect(readAgyEvents(file).error).toBeNull()
+  })
+
   test('1/10 keep structured quota codes when the error also has unrelated prose', () => {
     const { dir } = setup()
     const file = join(dir, 'events')

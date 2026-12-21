@@ -29,6 +29,10 @@ if (text === 'Reply with the single word OK.') {
   process.exit(0)
 }
 log('start')
+if (text.includes('STARTUP_REFUSAL')) {
+  console.error('Error: RESOURCE_EXHAUSTED. PRIVATE_DETAIL. Retry in 2 minutes')
+  process.exit(1)
+}
 emit({ event: 'init', conversation_id, init: { cwd: process.cwd(), model: arg('--model') } })
 step('user_input', 'DONE')
 if (text.includes('AGY_LIMIT') && (!resume || text.includes('ALWAYS'))) {
