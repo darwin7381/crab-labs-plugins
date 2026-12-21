@@ -57,7 +57,7 @@
 //             symlink (one login, one refresh token; Codex writes through the link and locks auth.lock, linked too). `--setup` makes it.
 //
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
-import { loginIdentity, newEpisode, publishWall, recordTransition, usageWall, type Episode } from './runner-wall.ts'
+import { canRotate, rotate, loginIdentity, newEpisode, publishWall, recordTransition, usageWall, type Episode } from './runner-wall.ts'
 export { usageWall } from './runner-wall.ts'
 import { agyArgv, readAgyEvents } from './agy.ts'
 import { readRegs, writeReg, type WakeReg } from './codex-wake.ts'
@@ -930,6 +930,7 @@ export class CodexRunner {
   private timers = new Set<ReturnType<typeof setTimeout>>()
   private wallTimer?: ReturnType<typeof setTimeout>
   private sendingWallNotices = false
+  private rotating = false
   private forwarding = new Set<string>()
   private reporting = new Set<string>()
   private stopped = false
@@ -1066,7 +1067,10 @@ export class CodexRunner {
     if (this.cfg.keepMs > 0) this.later(60_000, () => void this.sweepLoop())
     if (this.cfg.wake) this.later(this.cfg.wakePollMs ?? 3000, () => this.wakeLoop())
     this.later(2_000, () => this.controlLoop())
-    if (this.walled()) this.armWallCheck()
+    if (this.walled()) {
+      this.armWallCheck()
+      if (this.state.episode?.pending) void this.resolveWall()
+    }
   }
   // ---------------------------------------------------------------- the operator's cancel (--cancel-queued)
   /** <stateDir>/control/cancel-*.json, written by `--cancel-queued <sender>` (12-20, Nestor mesh 55222: his queued Calls carried orders he
@@ -1695,6 +1699,7 @@ export class CodexRunner {
     }
     const wall = this.walled()
     if (wall) {
+      if (this.state.episode?.pending) return
       // Jobs waiting on quota can occupy every ordinary slot. Allow a fresh message or Call through
       // to pump's single probe slot. Other work stays in Onsen unless a timed or login probe is due.
       if (row.kind !== 'message' && row.kind !== 'control' && row.kind !== 'call' && !this.wallDue()) {
@@ -1908,16 +1913,40 @@ export class CodexRunner {
     s.wall_last_at = this.iso()
     s.wall_auth = j.run_auth === undefined ? loginIdentity(this.cfg) : j.run_auth
     s.episode!.walls++
-    if (first) this.tellWall()
+    const switched = this.wallDue() === 'probe_after_switch'
+    if (canRotate(this.cfg, s.wall_auth)) s.episode!.pending = true
+    if (!s.episode!.pending) this.tellWall(switched ? '登入已變更，立即重試。' : '')
     this.closeSpanIfIdle('interrupted')
     this.log('warn', `${j.id}: usage limit: ${back.length} job(s) wait, reset ${iso}, next timed probe ${this.iso(this.nextWallProbe())}`)
     if (first) this.transition()
     else { this.changed(); this.publishWall() }
     this.armWallCheck()
     this.alertsWaiting.clear()                                     // peek re-lists them under the new rules
-    if (this.cfg.wallForward) void this.forwardQueued().then(() => this.pump())
-    else queueMicrotask(() => this.pump())                         // recover() may still be walking the jobs
-    if (this.take?.canReceive) this.peek?.reset()                  // what waits in Onsen is looked at again (WALL_FORWARD takes it on)
+    void this.resolveWall()
+  }
+  /** Defer forwarding until the refused login has had its chance to rotate.
+   * The journal keeps pending=true across a restart or a lost helper response. */
+  private async resolveWall(): Promise<void> {
+    const s = this.state, ep = s.episode!
+    if (this.rotating) return
+    if (ep.pending) {
+      const refused = s.wall_auth
+      this.rotating = true
+      const outcome = refused ? await rotate(this.cfg, refused) : 'unknown'
+      this.rotating = false
+      if (this.stopped || s.episode !== ep || !this.walled()) return
+      if (refused !== s.wall_auth) return this.resolveWall()
+      ep.pending = false
+      const changed = this.wallDue() === 'probe_after_switch'
+      this.tellWall(changed ? '登入已變更，立即重試。' : outcome === 'full'
+        ? '本機可用帳號的額度全滿。' : '無法確認有可用的備援帳號。')
+      this.log('info', `local account check: ${outcome}`)
+      this.changed()
+    }
+    if (this.cfg.wallForward && this.wallDue() !== 'probe_after_switch') await this.forwardQueued()
+    if (this.stopped) return
+    queueMicrotask(() => this.pump())
+    if (this.take?.canReceive) this.peek?.reset()
   }
   private tellWall(note = ''): void {
     const s = this.state, ep = s.episode!
@@ -2021,7 +2050,7 @@ export class CodexRunner {
     const wall = this.walled()
     if (!wall && this.cfg.priority) this.collapseQueuedAlerts()
     const busy = this.busy()
-    if (wall && (this.forwarding.size || busy.some(j => j.wall_probe) || codexHomeReady(this.cfg))) return
+    if (wall && (this.state.episode?.pending || this.forwarding.size || busy.some(j => j.wall_probe) || codexHomeReady(this.cfg))) return
     const due = wall ? this.wallDue() : null
     const keys = new Set(busy.map(j => j.key))
     let free = this.cfg.max - busy.length

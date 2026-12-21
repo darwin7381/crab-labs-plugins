@@ -1,10 +1,14 @@
 // The runner journal is the only decision maker. The public record is a
 // projection for usage-wall.ts and usage_wall.py, never another input to it.
 import { createHash } from 'node:crypto'
-import { mkdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { existsSync, mkdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { wallKey } from '../usage-wall.ts'
 import type { Cfg, State } from './codex-runner.ts'
+
+const runFile = promisify(execFile)
 
 export type Episode = {
   id: string; since: string; walls: number; reopened: number
@@ -77,4 +81,32 @@ export function publishWall(cfg: Cfg, s: State, now: number) {
   const tmp = path + '.' + process.pid + '.tmp'
   writeFileSync(tmp, JSON.stringify({ ...row, runner_events: ep.events }), { mode: 0o600 })
   renameSync(tmp, path)
+}
+
+/** No rotation for agy, isolated test logins or a different CODEX_HOME.
+ * Only the existing local swap program may change the machine login. */
+export function canRotate(cfg: Cfg, version: string | null | undefined): boolean {
+  if (!version || cfg.engine !== 'codex' || !cfg.swapTool || !existsSync(cfg.swapTool)) return false
+  try {
+    const child = statSync(join(cfg.codexHome ?? cfg.inheritedHome, 'auth.json'), { bigint: true })
+    const live = statSync(join(cfg.runnerHome, '.codex', 'auth.json'), { bigint: true })
+    return child.ino === live.ino && child.dev === live.dev && version === loginIdentity(cfg)
+  } catch { return false }
+}
+
+type Rotation = 'switched' | 'changed' | 'full' | 'unknown'
+export async function rotate(cfg: Cfg, version: string): Promise<Rotation> {
+  if (version !== loginIdentity(cfg)) return 'changed'
+  if (!canRotate(cfg, version)) return 'unknown'
+  try {
+    // No inherited runner, Onsen or BTCC settings. Never log the child streams
+    // or the exception (which can include stderr).
+    const { stdout } = await runFile('python3', ['-B', cfg.swapTool, 'auto', version], {
+      cwd: cfg.runnerHome, maxBuffer: 4096,
+      env: { HOME: cfg.runnerHome, PATH: process.env.PATH, CODEX_BIN: cfg.codexBin },
+    })
+    const status = JSON.parse(stdout).status
+    if (status === 'switched' || status === 'changed' || status === 'full') return status
+  } catch {}
+  return 'unknown'
 }
