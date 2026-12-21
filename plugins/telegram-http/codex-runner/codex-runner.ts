@@ -1839,10 +1839,19 @@ export class CodexRunner {
     const to = this.cfg.wallForward!, until = this.state.walled_until ?? ''
     const body = [`〔轉給你：原收件人 ${this.cfg.agent}，它的 Codex 用量到上限（到 ${until}），這段期間不領件〕`,
       `原寄件人 ${from}（${kind === 'alert' ? '警報' : '呼叫'}${callId ? ` Call ${callId}` : ''}，${at.slice(0, 16).replace('T', ' ')}Z）`, '', text].join('\n')
+    // a warning alert goes as a mail (its reader takes them in batches; a Call each would ring Joey through the forward member's lanes, Nestor
+    // mesh 55487: 07:33, 08:01, 08:05); a critical alert and a Call to this member go as a Call
+    const severity = /【警報\s*([^】\s]*)/.exec(text)?.[1] ?? ''
+    const asMail = kind === 'alert' && severity !== 'critical'
     let r: Answer = null
-    try { r = await this.onsen.req('POST', '/send', { to, kind: 'peer_call', dedupe: `wall-forward:${itemId}`, payload: { text: cut(body, SEND_TEXT_MAX) } }) } catch (e) { this.stats.last_error = String(e) }
-    if (r?.status !== 200) { this.log('warn', `item ${itemId}: forward to ${to}: ${r ? `HTTP ${r.status}` : 'no answer'}; left waiting`); return false }
-    const seq = r.json?.results?.[0]?.seq ?? r.json?.results?.[0]?.call_id ?? ''
+    try {
+      r = asMail
+        ? await this.onsen.req('POST', '/mail/send', { to, title: cut(`轉給你：${this.cfg.agent} 停擺期間的${severity || ''}警報${callId ? ` Call ${callId}` : ''}`, 50),
+            ask: `${this.cfg.agent} 用量到上限期間收到的警報，看要不要處理`, body: cut(body, 3400), no_reply: true })
+        : await this.onsen.req('POST', '/send', { to, kind: 'peer_call', dedupe: `wall-forward:${itemId}`, payload: { text: cut(body, SEND_TEXT_MAX) } })
+    } catch (e) { this.stats.last_error = String(e) }
+    if (r?.status !== 200) { this.log('warn', `item ${itemId}: forward to ${to}${asMail ? ' (mail)' : ''}: ${r ? `HTTP ${r.status} ${JSON.stringify(r.json?.detail ?? '').slice(0, 160)}` : 'no answer'}; left waiting`); return false }
+    const seq = asMail ? `信 ${r.json?.id ?? ''}` : r.json?.results?.[0]?.seq ?? r.json?.results?.[0]?.call_id ?? ''
     await this.settleUnrun(itemId, callId, `（codex-runner）${this.cfg.agent} 的 Codex 用量到上限（到 ${until}），這一件轉給 ${to}${seq ? `（#${seq}）` : ''}處理。`,
       `codex-runner: forwarded to ${to} during the usage limit`)
     ;(this.state.wall_forwarded ??= []).push({ at: this.iso(), from, kind, call_id: callId, line: cut(text.split('\n').find(l => l.trim()) ?? '', 120), to, until })

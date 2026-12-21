@@ -89,7 +89,13 @@ class FakeOnsen {
     const item = this.addItem('mail', { text: `【信】${ml.title}\n${ml.body}`, msg_id: Number(id), line: 'mail' }, { from: ml.from, mail_id: id, ...extra })
     return { mail: id, item }
   }
+  mailSends: Array<{ body: any; at: number }> = []
   private async mailRoutes(req: Request, p: string, m: string): Promise<Response | null> {
+    if (p === '/mail/send' && m === 'POST') {                                  // a mail this member sends (CODEX_RUNNER_WALL_FORWARD: a warning alert)
+      const body = await req.json()
+      this.mailSends.push({ body, at: Date.now() })
+      return this.j(200, { id: ++this.mailSeq, stored: true })
+    }
     let mm = /^\/mail\/(\d+)$/.exec(p)
     if (m === 'GET' && mm) {
       this.mailOpens.push({ id: mm[1]!, at: Date.now() })
@@ -2357,10 +2363,13 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     const a1 = onsen.addItem('alert', { text: alert(601, 'gm', 'n', 'c') }, { from: 'alert-dispatcher', call_id: '863' })
     await until(() => settled(onsen, c2)() && settled(onsen, a1)(), 10_000, 'both forwarded and settled')
     const fw = onsen.sends.filter(x => x.to === 'nestor')
-    expect(fw).toHaveLength(3)                                                  // the held Call too (its own job was waiting for the limit)
+    expect(fw).toHaveLength(2)                                                  // the held Call too (its own job was waiting for the limit)
+    expect(onsen.mailSends).toHaveLength(1)                                     // the warning alert as a mail (Nestor mesh 55487: a Call each rang Joey)
+    expect(onsen.mailSends[0]!.body).toMatchObject({ to: 'nestor', no_reply: true })
+    expect(onsen.mailSends[0]!.body.body).toContain('alert 601')
     const t = fw.map(x => String(x.payload.text)).join('\n----\n')
     expect(t).toContain('原收件人 codex'); expect(t).toContain('原寄件人 sandwich-duke（呼叫 Call 862'); expect(t).toContain('公爵的急事')
-    expect(t).toContain('alert 601'); expect(t).toContain('原寄件人 nestor（呼叫 Call 861')
+    expect(t).toContain('原寄件人 nestor（呼叫 Call 861')
     expect(onsen.resultPuts.find(p => p.call === '862')!.body.result.body.text).toContain('轉給 nestor')
     expect(settled(onsen, c1)()).toBe(true)
     expect(r.state.wall_forwarded).toHaveLength(3)
