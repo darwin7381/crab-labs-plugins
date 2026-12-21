@@ -91,7 +91,7 @@ const RESULT_MAX = 4000               // a Call's result body: Onsen's result.bo
 const RESULT_ATTACH_AT = 3500         // an answer longer than this goes along whole as a file (the body keeps room for the notes)
 const SAY_MAX = 100_000               // an answer recorded in Joey's conversation (Onsen keeps up to 200 000)
 
-type RowSetting = 'ONSEN_JOB_ROWS' | 'ONSEN_AGENT_ROWS' | 'ONSEN_WORK'
+type RowSetting = 'ONSEN_JOB_ROWS' | 'ONSEN_AGENT_ROWS' | 'ONSEN_WORK' | 'ONSEN_OWNER'
 export type Cfg = {
   engine: 'codex' | 'agy'; agyBin: string
   agent: string; base: string; credentialFile: string; host: string; root: string; stateDir: string; logFile: string
@@ -223,6 +223,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     return switches.get(key)!.value()
   }
   const legacy = fixed('ONSEN_WORK')
+  const owner = fixed('ONSEN_OWNER')?.trim()
   return {
     engine, agyBin: env.AGY_BIN || 'agy', agent, rowSetting, workRows: legacy?.trim() ? featureOn(false, legacy, agent) : undefined,
     base: ((env.ONSEN_BASE ?? '').trim() || 'https://core.kbro.ai/api/onsen').replace(/\/+$/, ''),
@@ -246,7 +247,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     alertTo: MEMBER_NAME_RE.test((env.CODEX_RUNNER_ALERT_TO ?? '').trim()) ? env.CODEX_RUNNER_ALERT_TO!.trim() : null,
     homeThreadBad: (env.CODEX_RUNNER_HOME_THREAD ?? '').trim() && !THREAD_RE.test(env.CODEX_RUNNER_HOME_THREAD!.trim()) ? env.CODEX_RUNNER_HOME_THREAD!.trim().slice(0, 60) : null,
     reportConversation: /^[A-Za-z0-9_-]{1,64}$/.test((env.CODEX_RUNNER_REPORT_CONVERSATION ?? '').trim()) ? env.CODEX_RUNNER_REPORT_CONVERSATION!.trim() : null,
-    owner: MEMBER_NAME_RE.test((env.ONSEN_OWNER ?? '').trim()) ? env.ONSEN_OWNER!.trim() : null,
+    owner: owner && MEMBER_NAME_RE.test(owner) ? owner : null,
     take: switchOn(env.ONSEN_TAKE, agent),
     mail: (env.CODEX_RUNNER_MAIL ?? '').trim() === '1',
     mailBad: /^(0|1)?$/.test((env.CODEX_RUNNER_MAIL ?? '').trim()) ? null : env.CODEX_RUNNER_MAIL!.trim().slice(0, 60),
@@ -2042,7 +2043,9 @@ export class CodexRunner {
   }
   /** The bridge updates its existing status pin from observation(). Only the two transitions need messages. */
   private wallNotice(event: 'enter' | 'clear', body: string): void {
-    const { agent, owner, reportConversation } = this.cfg
+    const { agent, reportConversation } = this.cfg
+    const configured = this.cfg.owner ?? this.cfg.rowSetting?.('ONSEN_OWNER')?.trim()
+    const owner = configured && MEMBER_NAME_RE.test(configured) ? configured : null
     if (!owner && !reportConversation) {
       this.log('warn', `usage limit ${event}: no ONSEN_OWNER or CODEX_RUNNER_REPORT_CONVERSATION for the notice`)
       return
