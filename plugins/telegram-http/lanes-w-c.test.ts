@@ -3,6 +3,7 @@
 // (it asks for nothing: it cannot extend the loop). The tg daemon's /lanes/ routes run behind a real HTTP server here, and an inbox-role instance asks
 // it the way the inbox daemon does (checkMainSend). Each test names the path and the gap of DUTY-INVENTORY.md. A fake lane binary, a mesh stub; no model.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, copyFileSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -21,7 +22,7 @@ const dir = mkdtempSync(join(tmpdir(), 'lanes-w-c-'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json', join(dir, 'router.json'))
 const GO = join(dir, 'go'), bin = join(dir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, time
 t0 = time.time()
 while time.time() - t0 < 60 and not os.path.exists('${GO}'): time.sleep(0.02)

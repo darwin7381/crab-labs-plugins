@@ -8,6 +8,7 @@
 // The lane process is a stand-in: it prints the stream-json lines the test hands it, runs the lane's steering hook (lane-steer-hook.py) at a "tool
 // boundary" when told, and ends when told. The main is a stand-in process driven through its hook events.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, existsSync, renameSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
@@ -26,7 +27,7 @@ process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER!, join(dir, 'router.json'))
 const HOOKS = join(import.meta.dir, 'lanes-hooks')
 const ARGV = join(tmp, 'argv.jsonl'), bin = join(tmp, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, sys, time, subprocess
 lid = os.environ.get('LANE_ID', 'x')
 with open('${ARGV}', 'a') as f: f.write(json.dumps({'lane': lid, 'argv': sys.argv[1:]}) + '\\n')

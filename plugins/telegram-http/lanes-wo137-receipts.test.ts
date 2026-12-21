@@ -11,6 +11,7 @@
 // The scheduler is a stand-in that answers as BTCC does (ok | nothing-to-do | failed; 409 once completed) in server.ts schedulerCall's words; the main is a
 // stand-in process driven through its hook events.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
@@ -43,7 +44,7 @@ mkdirSync(join(tmp, 'tr'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER!, join(dir, 'router.json'))
 const ARGV = join(tmp, 'argv.jsonl'), bin = join(tmp, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, sys, time
 lid = os.environ.get('LANE_ID', 'x')
 with open('${ARGV}', 'a') as f: f.write(json.dumps({'lane': lid, 'argv': sys.argv[1:]}) + '\\n')
@@ -66,7 +67,7 @@ const boots: string[] = []
 afterAll(() => { for (const f of Object.keys(L.__lanesState().lanes)) try { writeFileSync(join(tmp, `go-${f}`), 'ok') } catch {}
   schedSrv.close(); L.__setClaudeBin(restore)
   for (const k of ['LANES_FLOOD_CONTROL', 'LANES_RECEIPT_RESTORE']) delete process.env[k]
-  for (const d of boots) { Bun.spawnSync(['pkill', '-f', d]); rmSync(d, { recursive: true, force: true }) }
+  for (const d of boots) rmSync(d, { recursive: true, force: true })
   rmSync(ws, { recursive: true, force: true }); rmSync(tmp, { recursive: true, force: true }) })
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))

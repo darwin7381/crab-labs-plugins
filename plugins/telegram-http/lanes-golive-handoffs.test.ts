@@ -2,6 +2,7 @@
 // obligation (a lane's hand-over, an item routed to the main): event｜來自 from｜handoff id｜what｜自 since｜期限 due, rewritten on every change of them.
 // The fleet's re-anchor hook reads it (not edited here).
 import { test, expect } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, statSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -10,7 +11,7 @@ const dir = mkdtempSync(join(tmpdir(), 'lanes-golive-handoffs-'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json', join(dir, 'router.json'))
 const GO = join(dir, 'go'), bin = join(dir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, time
 t0 = time.time()
 while time.time() - t0 < 30 and not os.path.exists('${GO}'): time.sleep(0.02)

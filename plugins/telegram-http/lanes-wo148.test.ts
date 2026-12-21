@@ -9,6 +9,7 @@
 // The router runs in this process: a real OnsenClient against a stand-in Onsen (a fake fetch), a stand-in lane binary that records each run's argv (and waits
 // for the test when told to), a stand-in Jev, the mailbox and the mesh stubbed, the main a stand-in process driven through its hook events.
 import { test, expect, afterAll, describe } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, mkdirSync, copyFileSync, readFileSync, writeFileSync, chmodSync, rmSync, existsSync } from 'fs'
 import { tmpdir } from 'os'
@@ -42,7 +43,7 @@ const tmp = mkdtempSync(join(tmpdir(), 'lanes-wo148-'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER!, join(dir, 'router.json'))
 const ARGV = join(tmp, 'argv.jsonl'), bin = join(tmp, 'lane.py'), HOLD = join(tmp, 'hold')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, sys, time
 with open('${ARGV}', 'a') as f: f.write(json.dumps(sys.argv[1:]) + '\\n')
 end = os.path.join('${tmp}', 'end-' + os.environ.get('LANE_ID', 'x'))

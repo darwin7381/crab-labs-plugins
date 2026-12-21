@@ -4,6 +4,7 @@
 // answers through fleet-mail.ts) and a stand-in main (its hook events). Every test ends with: the rows = the state journal's event-keyed wake lines, each
 // joined by (event id, ts), and the item-keyed lines sent nowhere.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
@@ -20,7 +21,7 @@ mkdirSync(join(tmp, 'tr'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER!, join(dir, 'router.json'))
 const bin = join(tmp, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, time
 lid = os.environ.get('LANE_ID', 'x')
 go = os.path.join('${tmp}', 'go-' + lid)

@@ -2,6 +2,7 @@
 // was there stays byte for byte; Write, Edit and shell writes to a declared file are refused for every lane kind; an undeclared file is refused as
 // before; what is never declarable stays closed even when declared; two writers at once lose no line; no declaration = today's behaviour.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, existsSync, chmodSync, copyFileSync } from 'fs'
 import { spawn, spawnSync } from 'child_process'
 import { tmpdir } from 'os'
@@ -98,7 +99,7 @@ const ldir = mkdtempSync(join(tmpdir(), 'lanes-append-run-'))
 process.env.LANES_DIR = join(ldir, '.lanes'); mkdirSync(join(ldir, '.lanes'), { recursive: true }); mkdirSync(join(ldir, 'state'), { recursive: true })
 copyFileSync(process.env.LANES_TEST_ROUTER ?? join(import.meta.dir, 'lanes-router.fleet.json'), join(ldir, '.lanes', 'router.json'))
 const GO = join(ldir, 'go'), bin = join(ldir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, time
 t0 = time.time()
 while time.time() - t0 < 30 and not os.path.exists('${GO}'): time.sleep(0.02)

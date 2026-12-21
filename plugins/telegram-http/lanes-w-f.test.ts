@@ -3,6 +3,7 @@
 // reply_agent and notify_joey, the main's send_to_agent and Telegram reply) and puts a promise on the event's M3 record, not only the ledger; and the C16
 // claims check runs on the main's send_to_agent as on its reply. Jev is a local stand-in; a waiting lane script; no model. Each test names its path and gap.
 import { test, expect, beforeAll, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
@@ -26,7 +27,7 @@ const dir = mkdtempSync(join(tmpdir(), 'lanes-w-f-'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json', join(dir, 'router.json'))
 const GO = join(dir, 'go'), bin = join(dir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, time
 t0 = time.time()
 while time.time() - t0 < 60 and not os.path.exists('${GO}'): time.sleep(0.02)

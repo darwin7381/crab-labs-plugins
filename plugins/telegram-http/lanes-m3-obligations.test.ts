@@ -4,6 +4,7 @@
 // one due sweep acts on what nobody met in time. The failures of class B (and J's due timers) of 002j–002n are played here. The lane is a script that
 // waits for the test to say how its run ends (normal, cut at --max-turns, killed); its tool calls are made through the run's own token. No model.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
@@ -37,7 +38,7 @@ process.env.LANES_DIR = dir
 copyFileSync(ROUTER, join(dir, 'router.json'))
 const GO = join(dir, 'go')
 const bin = join(dir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, sys, time
 t0 = time.time()
 mode = 'ok'

@@ -5,6 +5,7 @@
 //   the main's turn ends it; the main: accepted → running (bound) → completed once the record shows the turn over; cut and put back → accepted;
 //   recorded only → accepted (no session) + completed 「只記錄…」; a scheduled run's receipt outcome; the two old start receipts are gone
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
 import { createServer } from 'http'
 import { tmpdir } from 'os'
@@ -31,7 +32,7 @@ writeFileSync(join(dir, 'router.json'), readFileSync(join(import.meta.dir, 'lane
 const GO = join(dir, 'go')
 const bin = join(dir, 'lane.py')
 // each run waits for its own lane's go file (the lane id is in its prompt's 〔車道資訊〕)
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, re, sys, time
 a = sys.argv
 p = a[a.index('-p') + 1] if '-p' in a else ''

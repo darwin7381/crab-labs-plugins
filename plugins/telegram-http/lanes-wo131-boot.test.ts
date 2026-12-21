@@ -2,6 +2,7 @@
 // reminder opens a fresh one (no wait for the budget, no main call). A lane from before 1.38.3 has no last_fresh on its record: its last exit row in
 // lanes.jsonl says it (chiron.mail.1.r17: tokens_fresh 138,489). A reminder the previous daemon had queued for it runs on the fresh lane. Reflex lanes stay.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -15,7 +16,7 @@ const tr = join(tmp, 'tr'); mkdirSync(tr)
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER!, join(dir, 'router.json'))
 const ARGV = join(tmp, 'argv.jsonl'), bin = join(tmp, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, sys, time
 lid = os.environ.get('LANE_ID', 'x')
 with open('${ARGV}', 'a') as f: f.write(json.dumps({'lane': lid, 'argv': sys.argv[1:]}) + '\\n')

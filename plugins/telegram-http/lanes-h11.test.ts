@@ -1,6 +1,7 @@
 // Universe 002k (H11): the thread budget is checked after every assistant turn of a run (not only before it starts), and each lane kind has a --max-turns and
 // a --max-budget-usd backstop. The lane process is a script that prints stream-json. No network, no model.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -15,7 +16,7 @@ copyFileSync(ROUTER, join(dir, 'router.json'))
 writeFileSync(join(dir, 'main.json'), JSON.stringify({ session_id: 'a20fb7c0-f35a-4365-9a21-9e16e9f78fed', transcript_path: join(dir, 'main.jsonl'), claude_pid: 1, registered_at: new Date().toISOString() }))
 writeFileSync(join(dir, 'mode'), 'loop')
 const bin = join(dir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import sys, json, time
 argv = sys.argv[1:]
 open('${dir}/argv.jsonl', 'a').write(json.dumps(argv) + '\\n')

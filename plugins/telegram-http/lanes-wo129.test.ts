@@ -8,6 +8,7 @@
 // ends with the steps line when steps were not done. The tests follow the ticket's acceptance list (1-9). The scheduler is a stand-in that records
 // completions; the guard hook runs as a real process against the daemon's /lane-receipt; the main is a stand-in process driven through its hook events.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
@@ -30,7 +31,7 @@ mkdirSync(join(tmp, 'tr'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER!, join(dir, 'router.json'))
 const ARGV = join(tmp, 'argv.jsonl'), bin = join(tmp, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, sys, time
 lid = os.environ.get('LANE_ID', 'x')
 keys = ['LANE_KIND', 'LANE_ID', 'LANES_DIR', 'LANES_WORKSPACE', 'LANES_MEMORY_DIR', 'LANE_RUN_TOKEN', 'LANES_BLOCK_FACTS', 'LANES_RECEIPT_STEPS']

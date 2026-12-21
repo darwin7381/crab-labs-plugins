@@ -5,6 +5,7 @@
 // without it, or when the daemon stopped with the run. One restart is one entry in ledger_query (runbook §4 counts them). The lane is a script
 // printing stream-json; no model, no network.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -16,7 +17,7 @@ process.env.LANES_DIR = dir
 copyFileSync(ROUTER, join(dir, 'router.json'))
 writeFileSync(join(dir, 'main.json'), JSON.stringify({ session_id: 'c40fb7c0-f35a-4365-9a21-9e16e9f78fed', transcript_path: join(dir, 'main.jsonl'), claude_pid: 1, registered_at: new Date().toISOString() }))
 const bin = join(dir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, time, sys
 mode = open('${dir}/mode').read().strip()
 if mode == 'after':

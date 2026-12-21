@@ -3,6 +3,7 @@
 // mailbox is its work queue; it has the mailbox tools (list, open, check, reply) through the agent-inbox daemon; an opened mail owes Joey the run's one
 // line; reply_agent is mail by default and a call only with a because (or as the answer to a call); the main's mail and feed pass the lanes checks too.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -13,7 +14,7 @@ const dir = mkdtempSync(join(tmpdir(), 'lanes-mail-handover-'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json', join(dir, 'router.json'))
 const GO = join(dir, 'go'), bin = join(dir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, time
 t0 = time.time()
 while time.time() - t0 < 30 and not os.path.exists('${GO}'): time.sleep(0.02)

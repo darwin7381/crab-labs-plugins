@@ -2,6 +2,7 @@
 // that item. Everything else is information and rides the next offer or pull (the digest). The failures of class C (002b, 002d, 002m aid c, 002n E02,
 // inv C(4)) are played here with a stand-in main process (its hook events) and a lane script. No model, no network.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
@@ -21,7 +22,7 @@ const dir = mkdtempSync(join(tmpdir(), 'lanes-m4-'))
 process.env.LANES_DIR = dir
 copyFileSync(ROUTER, join(dir, 'router.json'))
 const GO = join(dir, 'go'), bin = join(dir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, sys, time
 t0 = time.time()
 while time.time() - t0 < 30 and not os.path.exists('${GO}'): time.sleep(0.02)

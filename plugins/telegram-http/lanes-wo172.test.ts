@@ -2,6 +2,7 @@
 // turn is asked of the tg daemon by the inbox daemon (its send_to_agent) through /lanes/turn. The tg daemon's /lanes/ routes run behind a real HTTP
 // server here and an inbox-role instance asks them as the inbox daemon does. A fake lane binary that waits, a mesh stub; no model.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, copyFileSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -19,7 +20,7 @@ const dir = mkdtempSync(join(tmpdir(), 'lanes-wo172-'))
 process.env.LANES_DIR = dir
 copyFileSync(join(import.meta.dir, 'lanes-router.fleet.json'), join(dir, 'router.json'))
 const GO = join(dir, 'go'), bin = join(dir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, time
 t0 = time.time()
 while time.time() - t0 < 60 and not os.path.exists('${GO}'): time.sleep(0.02)

@@ -5,6 +5,7 @@
 //      carrying message_id N, events whose record tg.message_id is N): a lane's hand-over of N and Joey's edit of N in one turn are both met.
 //  (3) server.ts: an edit's lanes event id carries a per-process counter. No test here: see the note at the end of this file.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
@@ -17,7 +18,7 @@ process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER!, join(dir, 'router.json'))
 // a lane run (2b): waits for the GO file, then ends with a success result (lanes-golive-replyto.test.ts)
 const GO = join(dir, 'go'), bin = join(dir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, time
 t0 = time.time()
 while time.time() - t0 < 30 and not os.path.exists('${GO}'): time.sleep(0.02)

@@ -4,6 +4,7 @@
 // the card its session got; a resumed run whose session got another card (or none recorded: a lane from before 1.36.2) carries the current card once,
 // inside its 〔車道資訊〕 block. The stand-in lane binary records the argv of every run.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -13,7 +14,7 @@ const dir = mkdtempSync(join(tmpdir(), 'lanes-card-update-'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json', join(dir, 'router.json'))
 const GO = join(dir, 'go'), bin = join(dir, 'lane.py'), ARGV = join(dir, 'argv.jsonl')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, sys, time
 with open('${ARGV}', 'a') as f: f.write(json.dumps(sys.argv[1:]) + '\\n')
 t0 = time.time()

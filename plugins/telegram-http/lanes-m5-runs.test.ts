@@ -6,6 +6,7 @@ import { test, expect, afterAll } from 'bun:test'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { freePort } from './test-fixtures/tg-daemon.ts'
 process.env.LANES_FLOOD_CONTROL = '0'
 const L = await import('./lanes.ts?m5-test') as typeof import('./lanes.ts')
@@ -17,7 +18,10 @@ const script = (name: string, body: string) => { const p = join(dir, name); writ
 const OK = script('ok.sh', `sleep 0.05\necho '{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","result":"done"}'\nexit 0`)
 const WALLED = script('walled.sh', `sleep 0.05\necho '{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","api_error_status":429,"result":"API Error: Request rejected (429)"}'\nexit 1`)
 const DIE = script('die.sh', 'exit 3')
-const HANG = script('hang.sh', `exec python3 -c 'import time; time.sleep(30)' "$@"`)   // keeps its arguments (the run's mcp config) in its command line
+// Keep the arguments (including the run's MCP config) visible to the restart tests.
+const owners = [L]
+const HANG = join(dir, 'hang.py')
+writeFileSync(HANG, `${pythonLaneHeader({ runningLanes: () => owners.flatMap(l => l.runningLanes()) })}\ntime.sleep(30)\n`, { mode: 0o755 })
 const restore = L.__setClaudeBin(OK)
 L.__setRetryBackoff(20); L.__setWallProbe(300)
 const sent: string[] = []
@@ -125,6 +129,7 @@ test('002k G11: at boot a run left running died with the daemon: exited(died, da
   ].map(x => JSON.stringify(x)).join('\n') + '\n')
   process.env.LANES_DIR = d2
   const B = await import('./lanes.ts?m5-boot') as typeof import('./lanes.ts')
+  owners.push(B)
   B.__setClaudeBin(HANG)
   B.__setLaneMaxRun(3000)
   B.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: d2, transcriptDir: d2, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => [] } as any)
@@ -170,6 +175,7 @@ test('002q T6-R: at boot a run the daemon restart cut is run again only while it
   writeFileSync(join(d2, 'lanes', 'state.jsonl'), lines.map(x => JSON.stringify(x)).join('\n') + '\n')
   process.env.LANES_DIR = d2
   const B = await import('./lanes.ts?m5-t6') as typeof import('./lanes.ts')
+  owners.push(B)
   B.__setClaudeBin(HANG)
   B.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: d2, transcriptDir: d2, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => [] } as any)
   process.env.LANES_DIR = dir
@@ -244,6 +250,7 @@ test('an interrupted lane before discovery keeps its real exit, backoff and hand
     B.__setRetryBackoff(50)
     B.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: root, transcriptDir: root, httpPort: await freePort(),
       log: () => {}, authOk: () => false, registryNames: () => [] } as any)
+    owners.push(B)
     const init = `echo '{"type":"system","subtype":"init","session_id":"started"}'`
     const run = async (bin: string) => {
       B.__setClaudeBin(bin)
@@ -271,7 +278,7 @@ exit 1`))
     expect(cap.text).toContain('到了回合上限')
     B.__setLaneMaxRun(200)
     const timeout = await run(script('init-timeout.sh', `${init}
-exec sleep 30`))
+exec "${HANG}"`))
     expect(timeout.reasons).toEqual(['timeout', 'timeout', 'timeout'])
     expect(timeout.retries).toHaveLength(2)
     expect(timeout.text).toContain('被 daemon 停下')

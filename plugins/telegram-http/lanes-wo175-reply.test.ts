@@ -9,6 +9,7 @@
 //   names the event → no call; the main's own send (callAnswered from its delivery's did, or the BTCC number) → the Call; the fact read is the event's
 //   record in the journal (a fresh fold of the file has it: a daemon restart keeps it)
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -36,7 +37,7 @@ process.env.LANES_DIR = dir
 writeFileSync(join(dir, 'router.json'), readFileSync(join(import.meta.dir, 'lanes-router.fleet.json'), 'utf8'))
 const GO = join(dir, 'go')
 const bin = join(dir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, re, sys, time
 a = sys.argv
 p = a[a.index('-p') + 1] if '-p' in a else ''

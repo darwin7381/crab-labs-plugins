@@ -3,6 +3,7 @@
 // (the hand-over item carries the lane's text, not Joey's message), so the Joey line stayed owed: the Stop check held the turn and the main sent Joey
 // the same answer again without reply_to. A reply that quotes the event's own Telegram message meets that event's Joey line.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
@@ -15,7 +16,7 @@ const dir = mkdtempSync(join(tmpdir(), 'lanes-golive-replyto-'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json', join(dir, 'router.json'))
 const GO = join(dir, 'go'), bin = join(dir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, time
 t0 = time.time()
 while time.time() - t0 < 30 and not os.path.exists('${GO}'): time.sleep(0.02)

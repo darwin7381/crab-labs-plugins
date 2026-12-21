@@ -8,6 +8,7 @@
 // the scheduler is a stand-in that counts completions. The five 11-23 runs that reported a refused write as done (Chiron's evidence-runs.md, 乙-1…乙-5)
 // are replayed with their literal commands, the workspace path put in for theirs.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, existsSync, renameSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -29,7 +30,7 @@ mkdirSync(join(tmp, 'tr'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json', join(dir, 'router.json'))
 const GO = join(tmp, 'go'), ARGV = join(tmp, 'argv.jsonl'), bin = join(tmp, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, sys, time
 keys = ['LANES_BLOCK_FACTS', 'LANE_KIND', 'LANE_ID', 'LANES_DIR', 'LANES_WORKSPACE', 'LANES_MEMORY_DIR', 'LANE_RUN_TOKEN']
 with open('${ARGV}', 'a') as f: f.write(json.dumps({'argv': sys.argv[1:], 'env': {k: os.environ[k] for k in keys if k in os.environ}}) + '\\n')

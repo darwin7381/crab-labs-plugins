@@ -3,6 +3,7 @@
 // it, kept over re-runs): the re-run, the lanes' wall, a task lane's own duty (fan-out part, synthesis, curator) and the exit rule. Each test names the path
 // and the gap of DUTY-INVENTORY.md it closes. The lane process is a script (it runs the lane's steer hook at its "tool boundaries"); no model, no network.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, existsSync, rmSync, mkdirSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -16,22 +17,18 @@ const HOOKS = join(import.meta.dir, 'lanes-hooks')
 const bin = join(dir, 'lane.py')
 // mode (read at start): tool = runs the steer hook at its tool boundaries until released; none = no tool boundary; called = like tool, after one model call;
 // quick = ends at once. end (read when it ends): ok | die | wall
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import sys, os, json, time, subprocess
 D = '${dir}'; H = '${HOOKS}'
 argv = sys.argv[1:]
 mode = open(D + '/mode').read().strip()
 open(D + '/prompts.jsonl', 'a').write(json.dumps({'prompt': argv[argv.index('-p') + 1]}) + '\\n')
-open(D + '/pids', 'a').write(str(os.getpid()) + '\\n')
 if mode == 'called':
     print(json.dumps({'type': 'assistant', 'message': {'id': 'msg-1', 'usage': {'input_tokens': 10, 'output_tokens': 5}, 'content': [{'type': 'text', 'text': 'looking'}]}}), flush=True)
 if mode != 'quick':
     open(D + '/started', 'w').write('1')
-    P0 = os.getppid(); T0 = time.time()
     while not os.path.exists(D + '/release'):
         time.sleep(0.1)
-        if os.getppid() != P0 or time.time() - T0 > 120:
-            sys.exit(1)
         if mode in ('tool', 'called'):
             subprocess.run(['python3', H + '/lane-steer-hook.py'], input=json.dumps({'hook_event_name': 'PostToolUse', 'tool_name': 'Bash', 'session_id': 's1'}), capture_output=True, text=True, env=os.environ)
     os.remove(D + '/release')
@@ -47,11 +44,7 @@ print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 're
 chmodSync(bin, 0o755)
 const restore = L.__setClaudeBin(bin)
 L.__setRetryBackoff(20)
-function killFakes(d: string): void {
-  let pids: number[] = []; try { pids = readFileSync(join(d, 'pids'), 'utf8').split('\n').map(Number).filter(n => n > 1) } catch {}
-  for (const pid of pids) { let cmd = ''; try { cmd = readFileSync(`/proc/${pid}/cmdline`, 'utf8') } catch { continue }; if (cmd.includes(d)) try { process.kill(pid, 'SIGKILL') } catch {} }
-}
-afterAll(() => { try { writeFileSync(join(dir, 'release'), '1') } catch {}; killFakes(dir); L.__setClaudeBin(restore); L.__setRetryBackoff(5000); L.__setWallProbe(300_000); delete process.env.LANES_FLOOD_CONTROL })
+afterAll(() => { L.__setClaudeBin(restore); L.__setRetryBackoff(5000); L.__setWallProbe(300_000); delete process.env.LANES_FLOOD_CONTROL })
 const sent: Array<{ text: string; replyTo?: number }> = []
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => ['eve'],
   sendBot: async (_c: string, text: string, o: any) => { sent.push({ text, replyTo: o?.replyTo }); return 7700 + sent.length }, joeyChatId: () => '1' } as any)

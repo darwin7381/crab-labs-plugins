@@ -4,6 +4,7 @@
 // no BTCC comms row, the session sees nothing, while the watchdog's 讀信箱 reminder (wake mail, no ring) still reaches the session; lanes on → the
 // router gets the event with wake and ring; router unreachable → not delivered (no fallback to the session), answered not injected.
 import { test, expect, beforeAll, afterAll, describe } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, readFileSync, chmodSync } from 'fs'
 import { createServer } from 'net'
 import { tmpdir } from 'os'
@@ -37,7 +38,7 @@ const dir = mkdtempSync(join(tmpdir(), 'mail-ring-'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json', join(dir, 'router.json'))
 const GO = join(dir, 'go'), bin = join(dir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, time
 open('${dir}/prompts.log', 'a').write('run\\n')
 t0 = time.time()

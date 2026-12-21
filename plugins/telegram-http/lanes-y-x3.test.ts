@@ -3,6 +3,7 @@
 // and the main owes that answer, in either order of the two calls. Before: the lane's reply came first and met the answer, the hand-over found nothing
 // owed, the interim was skipped; Eve never got the time and the main never owed her an answer. The lane is a script that waits for the test; no model.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, copyFileSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -14,7 +15,7 @@ process.env.LANES_DIR = dir
 copyFileSync(ROUTER, join(dir, 'router.json'))
 const GO = join(dir, 'go')
 const bin = join(dir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, time
 t0 = time.time()
 while time.time() - t0 < 30:

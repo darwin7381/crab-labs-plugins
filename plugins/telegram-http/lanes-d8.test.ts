@@ -1,6 +1,7 @@
 // Universe 002l (D8, RV3 H05/F03; N4, RV2 E02): a lane knows its limits, is told before it is cut, and a cut run keeps its hand-over. design/identity rule 6
 // 「超過就停、升級主線」; design/stability 「每個回合結束前要回報一句，做不到就擋下來」. The lane process is a script that prints stream-json; no model.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync } from 'fs'
 import { spawnSync } from 'child_process'
 import { tmpdir } from 'os'
@@ -17,7 +18,7 @@ copyFileSync(ROUTER, join(dir, 'router.json'))
 writeFileSync(join(dir, 'main.json'), JSON.stringify({ session_id: 'a20fb7c0-f35a-4365-9a21-9e16e9f78fed', transcript_path: join(dir, 'main.jsonl'), claude_pid: 1, registered_at: new Date().toISOString() }))
 const bin = join(dir, 'lane.py')
 // each call: one assistant message with a Bash tool_use, then its tool result; the script looks at its steer file the way the hook does and notes what it saw
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import sys, json, time, os
 mode = open('${dir}/mode').read().strip()
 lane = os.environ.get('LANE_ID')

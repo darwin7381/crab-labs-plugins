@@ -2,6 +2,7 @@
 // high-frequency 只打回執). The lab's tiers (silent scheduled / peer / board / routine alert lines, a frequency cap, a quiet follow-up, a quiet line after
 // a ring, a quiet main reply) are not the fleet default: the default profile pushes every line; `tiered` stays an explicit switch (/lanes notify).
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, copyFileSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -15,7 +16,7 @@ const dir = mkdtempSync(join(tmpdir(), 'lanes-golive-c6-'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json', join(dir, 'router.json'))      // the lab table: silent classes
 const GO = join(dir, 'go'), bin = join(dir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, time
 t0 = time.time()
 while time.time() - t0 < 30 and not os.path.exists('${GO}'): time.sleep(0.02)

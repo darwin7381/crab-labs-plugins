@@ -1,6 +1,7 @@
 // Universe 002k: file claims (F04), fan-out with a synthesis lane (F05), curator lane with the memory write right (D04).
-// Lane processes are a shell script that sleeps (no model); tool calls are made directly with run tokens, as other lanes tests do.
+// Lane processes are a script that sleeps (no model); tool calls are made directly with run tokens, as other lanes tests do.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -12,14 +13,15 @@ process.env.LANES_DIR = join(dir, '.lanes')
 mkdirSync(join(dir, '.lanes'), { recursive: true })
 copyFileSync(ROUTER, join(dir, '.lanes', 'router.json'))
 writeFileSync(join(dir, '.lanes', 'main.json'), JSON.stringify({ session_id: 'a20fb7c0-f35a-4365-9a21-9e16e9f78fed', transcript_path: join(dir, 'main.jsonl'), claude_pid: 1, registered_at: new Date().toISOString() }))
-const bin = join(dir, 'slow.sh'); writeFileSync(bin, '#!/bin/sh\nsleep 20\n'); chmodSync(bin, 0o755)
+const bin = join(dir, 'slow.py'); writeFileSync(bin, `${pythonLaneHeader(L)}
+time.sleep(20)\n`); chmodSync(bin, 0o755)
 const restore = L.__setClaudeBin(bin)
 const sent: string[] = [], delivered: Array<{ content: string; meta: any }> = []
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {},
   deliverToMain: () => {}, authOk: () => false, registryNames: () => ['eve', 'cain'],
   sendBot: async (_c: string, text: string) => { sent.push(text); return 9100 + sent.length }, joeyChatId: () => '1' } as any)
 L.__setMainConnected('mcp-main')
-afterAll(() => { L.__setClaudeBin(restore); spawnSync('pkill', ['-f', bin]) })
+afterAll(() => { L.__setClaudeBin(restore) })
 const st = L.__lanesState()
 const led = (): any[] => { try { return readFileSync(join(dir, '.lanes', 'ledger.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) } catch { return [] } }
 const tok = (lane: string, extra: object = {}) => ({ runId: `${lane}.r1`, lane, evId: `ev-${lane}`, closers: [], critical: false, trigger: 'peer', cls: 'peer', escalated: false, pushed: false, ...extra }) as any

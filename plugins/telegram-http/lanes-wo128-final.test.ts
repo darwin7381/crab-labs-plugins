@@ -11,6 +11,7 @@
 // is the mail's, else mail_deadline_h; /due lists undecided cards within the window); the mail lane's mailbox_card goes through the real fleet-mail.ts as the
 // agent-inbox daemon's mailTool sends it (server.ts). The main is a stand-in process whose Telegram stream is open (an idle main is offered items: a wake).
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
@@ -29,7 +30,7 @@ mkdirSync(join(tmp, 'tr'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER!, join(dir, 'router.json'))
 const ARGV = join(tmp, 'argv.jsonl'), bin = join(tmp, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, sys, time
 lid = os.environ.get('LANE_ID', 'x')
 with open('${ARGV}', 'a') as f: f.write(json.dumps({'lane': lid, 'argv': sys.argv[1:]}) + '\\n')

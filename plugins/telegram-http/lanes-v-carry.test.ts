@@ -3,6 +3,7 @@
 // last-words check as `context`. C04 (u002s-C04-s2-r2-20261119-215937): the turn that took in the last message of a conversation the thread gate stopped
 // answers that peer with no_reply set by the router (PreToolUse mark_no_reply). A fake lane binary and a mesh stub; no model, no network.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
@@ -14,7 +15,7 @@ const dir = mkdtempSync(join(tmpdir(), 'lanes-v-carry-'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json', join(dir, 'router.json'))
 const GO = join(dir, 'go'), bin = join(dir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, time
 t0 = time.time()
 while time.time() - t0 < 30 and not os.path.exists('${GO}'): time.sleep(0.02)

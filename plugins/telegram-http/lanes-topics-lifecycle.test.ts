@@ -3,6 +3,7 @@
 // /lanes close, or, when a run was going, at that run's end) its topic gets the ✅ icon and one closing line; it is never deleted. A message typed later
 // in the finished topic goes to the main, and the main's answer lands in that topic.
 import { afterEach, test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, writeFileSync, chmodSync, readFileSync, existsSync } from 'fs'
 import { tmpdir } from 'os'
@@ -20,7 +21,7 @@ const dir = mkdtempSync(join(tmpdir(), 'lanes-topics-lifecycle-'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json', join(dir, 'router.json'))
 const GO = join(dir, 'go'), bin = join(dir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, time
 t0 = time.time()
 gate = '${GO}.' + os.environ['LANE_ID']

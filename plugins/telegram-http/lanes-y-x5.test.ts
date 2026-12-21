@@ -95,7 +95,7 @@ onLinux('002y X-5 (Linux, this machine\'s /proc): the same facts as before: a lo
   await new Promise<void>(r => srv.listen(0, '127.0.0.1', () => r()))
   const port = (srv.address() as any).port as number
   const sid = '6a1f0b2c-4444-4c44-9e0a-2f6d1b7c9a10'
-  const child = Bun.spawn(['python3', '-c', `import socket,time; s=socket.create_connection(('127.0.0.1', ${port})); time.sleep(20)`, '--resume', sid])
+  const child = Bun.spawn(['python3', '-c', `import socket; s=socket.create_connection(('127.0.0.1', ${port}), timeout=20); s.recv(1)`, '--resume', sid])
   try {
     const t0 = Date.now(); while (!remote && Date.now() - t0 < 4000) await new Promise(r => setTimeout(r, 20))
     expect(remote).toBeGreaterThan(0)
@@ -106,7 +106,7 @@ onLinux('002y X-5 (Linux, this machine\'s /proc): the same facts as before: a lo
     expect(P.exe(child.pid)).toMatch(/python/)
     expect(P.sessionPids().get(sid)).toBe(child.pid)
     expect(P.argv(2 ** 22 + 7)).toBeNull(); expect(P.parentPid(2 ** 22 + 7)).toBeNull()
-  } finally { child.kill('SIGKILL'); srv.close() }
+  } finally { child.kill('SIGKILL'); await child.exited; srv.close() }
 })
 
 // ---- the wiring: lanes on a Mac (the platform layer swapped for the darwin one over the recorded output)

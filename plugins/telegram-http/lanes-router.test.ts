@@ -2,6 +2,7 @@
 // rule), and the row carries the owner's thread (the conversation the event belongs to after routing; `peer_thread` is what the sender supplied).
 // A Logos stand-in collects the mirror. No model, no network.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -17,7 +18,7 @@ const dir = mkdtempSync(join(tmpdir(), 'lanes-router-'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json', join(dir, 'router.json'))
 const GO = join(dir, 'go'), bin = join(dir, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, time
 t0 = time.time()
 mine = '${GO}.' + os.environ.get('LANE_ID', '-')

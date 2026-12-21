@@ -5,6 +5,7 @@
 // and subject; the subject of a mail-lane action is the mail as the lane saw it). The main is a stand-in process driven through its hook events; Jev is a local
 // stand-in that answers 「same matter」 when the event is about the 週報 (the lab's matter); the mailbox is a stand-in with the lab's two mails.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { fixtureProcesses } from './test-fixtures/fixture-process.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
@@ -40,7 +41,7 @@ process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER!, join(dir, 'router.json'))
 // the lane process: a stand-in that waits until the test says END
 const bin = join(tmp, 'lane.py')
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, time
 lid = os.environ.get('LANE_ID', 'x')
 end = os.path.join('${tmp}', 'end-' + lid)

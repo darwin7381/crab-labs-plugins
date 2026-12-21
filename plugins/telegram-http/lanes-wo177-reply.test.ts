@@ -7,6 +7,7 @@
 // - lab-relay.reflex.21 at 01:29:44Z / 01:29:46Z: the hop is advanced by a delivered call only, and the ledger says an attempt did not go through.
 // The lane is a script that waits for the test to say how its run ends; its tool calls are made through the run's own token. No model.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, existsSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -18,7 +19,7 @@ copyFileSync(process.env.LANES_TEST_ROUTER!, join(dir, 'router.json'))
 const GO = join(dir, 'go')
 const bin = join(dir, 'lane.py')
 // the run's prompt (argv after -p) is kept per run, for the event header
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, sys, time
 a = sys.argv
 p = a[a.index('-p') + 1] if '-p' in a else ''

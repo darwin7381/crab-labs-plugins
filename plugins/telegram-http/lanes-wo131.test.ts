@@ -9,6 +9,7 @@
 // The lane process is a stand-in: it records its argv, prints the assistant messages (usage, tool calls) the test hands it, and ends when told; the
 // mailbox is a stand-in that answers as BTCC does through fleet-mail.ts.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, renameSync, rmSync, existsSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -26,7 +27,7 @@ copyFileSync(process.env.LANES_TEST_ROUTER!, join(dir, 'router.json'))
 const ARGV = join(tmp, 'argv.jsonl'), bin = join(tmp, 'lane.py')
 // the lane process: records its argv; prints each assistant message the test drops in use-<lane id> (usage, tool calls); ends on go-<lane id>.
 // A SIGTERM (the daemon's budget stop) ends it as a signal, as claude's does.
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, sys, time
 lid = os.environ.get('LANE_ID', 'x')
 with open('${ARGV}', 'a') as f: f.write(json.dumps({'lane': lid, 'argv': sys.argv[1:]}) + '\\n')

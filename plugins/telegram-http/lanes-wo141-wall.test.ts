@@ -5,6 +5,7 @@
 // Now the clear ends the lanes' wall in the same step and the queued mail lane starts within seconds; while the daemon says walled the lanes probe
 // nothing of their own; a clear nothing backs makes them probe at once; each clear is followed once. The lane process is a script; no model, no network.
 import { test, expect, afterAll } from 'bun:test'
+import { pythonLaneHeader } from './test-fixtures/python-lane.ts'
 import { mkdirSync, mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, existsSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -21,7 +22,7 @@ process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json', join(dir, 'router.json'))
 const GO = join(dir, 'go'), bin = join(dir, 'lane.py')
 // one model call (an assistant record), then waits for GO, then a normal result: a run that reached the model
-writeFileSync(bin, `#!/usr/bin/env python3
+writeFileSync(bin, `${pythonLaneHeader(L)}
 import json, os, sys, time
 argv = sys.argv[1:]
 with open('${dir}/argv.jsonl', 'a') as f: f.write(json.dumps(argv) + '\\n')
