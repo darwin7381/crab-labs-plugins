@@ -1,10 +1,16 @@
-## 1.59.63 — 2026-12-21
+## 1.59.64 — 2026-12-22
 
-- 修正 Bun 把 IPv6 排第一、機器卻沒有對外 IPv6 路由時，Telegram 和 Onsen 會一起斷線的問題。
-  - 常駐程式和 `onsen-history` 建立連線時先試 IPv4，再試 IPv6。連不上就逐一換位址，送出請求後不會因為換址而重送。
-  - TLS 一律用原主機名稱驗證憑證。使用代理時先連到代理，再由代理解析目的地主機。
-  - 不再需要 `BUN_OPTIONS=--dns-result-order=ipv4first`。
-- 修正 Telegram、agent-inbox 和 Discord 遇到超出範圍的舊 PID 時可能無法啟動的問題。若 `ps` 無法執行，只有取得狀態目錄的 `flock` 才會接手鎖檔。
+- Telegram、agent-inbox 和 Discord 升級時保留仍在執行的舊版鎖。不同時區、`ps` 失敗或舊版還沒寫完 `bot.lock` 都不會讓第二個程序接管。
+  - 新版用 Bun 內建 SQLite 鎖住同一個 `bot.lock.guard`，程序退出或崩潰時由系統釋放。目錄支援 `flock` 時一併上鎖。請保留 `bot.lock.guard`。
+  - 可回收已退出的 PID、Linux 重新分配給執行緒的 PID，以及能確認是在鎖檔寫入後才啟動的程序所占用的舊 PID。
+- Telegram、Onsen 和 `onsen-history` 建立連線時，A、AAAA 哪邊先有可用位址就先連，同時可用時優先 IPv4。解析結果共用 5 秒，無須設定 `BUN_OPTIONS=--dns-result-order=ipv4first`。
+  - DNS、代理 CONNECT 和 TLS 共用連線期限，呼叫端取消時立即中止。代理斷線不會反覆送出 CONNECT。TLS 仍以原主機名稱驗證憑證。
+  - 只有在送出 HTTP 請求前連線失敗才換位址，慢速握手不再被一秒截斷。`ETIMEOUT` 也計入連續失敗的連線池重設門檻。
+  - POST、PATCH 等非冪等請求預設回傳重新導向的回應，只有明確指定 `redirect: 'follow'` 才跟隨。
+- 修正常駐程式和 telegram-bridge 拒收錯誤或過大的附件時，Bun 1.3、1.4 可能拋出未捕捉的 `ERR_INVALID_STATE`。
+
+## 1.59.63 — 2026-12-22
+
 - 修正 Bun 1.4 和 1.5 上車道查詢漏報 SQLite 故障的問題。讀者遇到 `SQLITE_IOERR_VNODE` 時會標記連線失效，同程序的寫入者會回滾交易並停止寫入。
 
 ## 1.59.62 — 2026-12-21
