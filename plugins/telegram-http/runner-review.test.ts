@@ -659,3 +659,51 @@ for(const path of ['.runner-owner.lock','.jobs.lock']) test('P0-4 setup refuses 
     expect(readFileSync(f.login,'utf8')).toBe('private')
   } finally { closeSync(fd) }
 })
+
+test('R16 migrating a first-round provisional release does not repeat its clear',async()=>{
+  const f=fixture(), r=f.open()
+  f.wall(r)
+  const ep=r.state.episode
+  delete ep.notified_clear
+  Object.assign(ep,{cleared_by:'probe_retry',cleared_at:iso(Date.now()-3600000)})
+  Object.assign(r.state,{walled_until:null,wall_auth:null})
+  writeFileSync(f.journal,str(r.state))
+  const n=f.open(), j=f.queue(n,'refuse')
+  n.pump()
+  await until(()=>j.state==='done')
+  expect(n.state.episode.id).toBe(ep.id)
+  expect(n.state.episode.confirmed_at).toBeTruthy()
+  expect(f.notice).toHaveLength(0)
+})
+
+test('R4 an invalid provider reset is a probe deadline only, never a trustworthy account reset',async()=>{
+  const f=fixture(),r=f.open()
+  const dir=join(f.home,'old-run'),meta=join(dir,'.codex-runner')
+  mkdirSync(meta,{recursive:true})
+  const j=f.queue(r,'refuse')
+  const {modelIdentity}=await import('./codex-runner/runner-wall.ts')
+  Object.assign(j,{dir,state:'running',n:1,run_auth:loginIdentity(f.cfg),run_model:modelIdentity(f.cfg),generation:0})
+  writeFileSync(join(meta,'run-1.jsonl'),nd({type:'turn.started'},{type:'turn.failed',error:{status:429,message:'resets at unknown'}}))
+  r.exited(j,1,null)
+  expect(r.walled()).toBe(true)
+  expect(r.state.episode.reset).toBeUndefined()
+})
+
+test('R16 migrating an unacknowledged provisional clear preserves its key until confirmation',async()=>{
+  const f=fixture(), r=f.open()
+  f.wall(r)
+  const ep=r.state.episode
+  delete ep.notified_clear
+  Object.assign(ep,{cleared_by:'probe_retry',cleared_at:iso()})
+  const idem_key='codex:wall:review:'+ep.id+':'+ep.cleared_at+':clear'
+  const notice={sender:'system:alert',to:'prior-owner',body:'clear',sent_at:iso(),idem_key}
+  Object.assign(r.state,{walled_until:null,wall_auth:null,wall_notices:[notice]})
+  writeFileSync(f.journal,str(r.state))
+  const n=f.open()
+  await n.flushWallNotices()
+  expect(f.notice).toHaveLength(0)
+  const j=f.queue(n,'work')
+  n.pump()
+  await until(()=>j.state==='done')
+  expect(f.notice).toEqual([notice])
+})

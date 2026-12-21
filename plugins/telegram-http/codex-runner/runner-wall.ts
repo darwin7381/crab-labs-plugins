@@ -17,11 +17,12 @@ export type Episode = {
   restarted_at?: string; blind_at?: string; restart_job?: string
   checked_at?: string; pending?: boolean; told?: boolean
   previous?: string; retired?: boolean; notified_clear?: boolean; reset?: number
+  deferred_clear?: NonNullable<State['wall_notices']>[number]
   events: ReturnType<typeof publicRow>[]
 }
 
 export function newEpisode(agent: string, since: string, seed: string = crypto.randomUUID()): Episode {
-  return { id: agent + '-' + fingerprint(seed), since, walls: 0, reopened: 0, events: [] }
+  return { id: agent + '-' + fingerprint(seed), since, walls: 0, reopened: 0, notified_clear: false, events: [] }
 }
 
 // Keep codes even when the CLI also supplies generic prose such as "rejected".
@@ -63,6 +64,12 @@ export function usageWall(error: string | null | undefined, now: number): number
   const quota = /\b(?:usage limit|rate limit(?:ed)?|billing error|insufficient quota|resource exhausted|quota (?:has been |is )?(?:limit|exhausted|exceeded|reached)|(?:exhausted|exceeded) (?:your |the )?(?:model )?quota)\b/i
   const http = /(?:^\s*|\b(?:http(?: status)?|status(?: code)?|code|error)["' :=]+)429\b|\b429 too many requests\b/i
   if (!quota.test(normalized) && !http.test(e)) return null
+  return providerReset(e, now) ?? now + 3600_000
+}
+
+// A fallback probe deadline is never evidence that an account has reset.
+export function providerReset(error: string | null | undefined, now: number): number | null {
+  const e = String(error ?? '')
   const absolute = /(?:try again at|resets? (?:at|on))\s+(.+?)\.?\s*$/i.exec(e)
   const t = absolute ? Date.parse(absolute[1]!.replace(/(\d+)(st|nd|rd|th)\b/, '$1')) : NaN
   if (Number.isFinite(t) && t > now) return t
@@ -70,7 +77,7 @@ export function usageWall(error: string | null | undefined, now: number): number
   const units: Record<string, number> = { d: 86400, h: 3600, m: 60, s: 1 }
   let seconds = 0
   for (const m of (duration?.[1] ?? '').matchAll(/(\d+)\s*([dhms])/gi)) seconds += Number(m[1]) * units[m[2]!.toLowerCase()]!
-  return now + (seconds > 0 && seconds < 366 * 86400 ? seconds : 3600) * 1000
+  return seconds > 0 && seconds < 366 * 86400 ? now + seconds * 1000 : null
 }
 
 /** Only metadata crosses the process boundary. The local swap command compares the same tuple under its lock. */

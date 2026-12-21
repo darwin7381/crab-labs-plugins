@@ -60,7 +60,7 @@ import { personCanProbe } from '../usage-wall.ts'
 import { groupProbe } from './group-probe.ts'
 import { exclusive } from './locks.ts'
 import { turnEvidence } from './turn.ts'
-import { canRotate, privateHome, privateLogin, modelIdentity, rotate, loginIdentity, newEpisode, publishWall, recordTransition, startupWall, usageWall, type Episode } from './runner-wall.ts'
+import { canRotate, privateHome, privateLogin, modelIdentity, rotate, loginIdentity, newEpisode, publishWall, recordTransition, startupWall, usageWall, providerReset, type Episode } from './runner-wall.ts'
 export { usageWall } from './runner-wall.ts'
 import { agyArgv, readAgyEvents } from './agy.ts'
 import { readRegs, writeReg, type WakeReg } from './codex-wake.ts'
@@ -1897,6 +1897,19 @@ export class CodexRunner {
 
   private restoreEpisode(): void {
     const s = this.state
+    const ep = s.episode
+    if (ep && ep.notified_clear === undefined) {
+      // The previous release sent even provisional clears. Reuse any
+      // unacknowledged key at confirmation, otherwise respect delivery.
+      const prefix = `codex:wall:${this.cfg.agent}:${ep.id}:`
+      const pending = s.wall_notices?.find(n => n.idem_key.startsWith(prefix) && n.idem_key.endsWith(':clear'))
+      if (pending && !ep.confirmed_at) {
+        ep.deferred_clear = pending
+        s.wall_notices = s.wall_notices!.filter(n => n !== pending)
+      }
+      ep.notified_clear = !ep.deferred_clear && (!!ep.cleared_at ||
+        !!ep.events?.some(e => e.episode === ep.id && !!e.cleared_at))
+    }
     if (s.walled_until && !s.episode) {
       s.walled_since ??= s.wall_last_at ?? this.iso()
       const sent = s.wall_notices?.find(n => n.idem_key.endsWith(':enter'))
@@ -2139,13 +2152,20 @@ export class CodexRunner {
   /** The bridge updates its existing status pin from observation(). Only the two transitions need messages. */
   private wallNotice(event: 'enter' | 'clear', body: string): void {
     const { agent, reportConversation } = this.cfg
+    const ep = this.state.episode!
+    if (event === 'clear' && ep.deferred_clear) {
+      ;(this.state.wall_notices ??= []).push(ep.deferred_clear)
+      delete ep.deferred_clear
+      ep.notified_clear = true
+      queueMicrotask(() => void this.flushWallNotices())
+      return
+    }
     const configured = this.cfg.owner ?? this.cfg.rowSetting?.('ONSEN_OWNER')?.trim()
     const owner = configured && MEMBER_NAME_RE.test(configured) ? configured : null
     if (!owner && !reportConversation) {
       this.log('warn', `usage limit ${event}: no ONSEN_OWNER or CODEX_RUNNER_REPORT_CONVERSATION for the notice`)
       return
     }
-    const ep = this.state.episode!
     if (event === 'clear') {
       if (ep.notified_clear) return
       ep.notified_clear = true
@@ -2999,7 +3019,7 @@ export class CodexRunner {
         j.continuation = ev.session ?? j.resumed ?? undefined
         if (!j.continuation) this.hold(j, '用量中斷，找不到可接續的對話。請先核對已執行的操作，避免重做。')
       }
-      return this.hitWall(j, wall, /resets? (?:at|on|in)|try again (?:at|in)|retry in/i.test(ev.error ?? ''))
+      return this.hitWall(j, wall, providerReset(ev.error, this.now()) !== null)
     }
     const adopted = code === null && signal === null && !j.why
     const incomplete = (!ev.completed && !ev.failed) || (ev.completed && !last) || (agy && ev.error === 'missing agy result')
@@ -3692,7 +3712,7 @@ async function main(): Promise<void> {
   }
   mkdirSync(cfg.stateDir, { recursive: true, mode: 0o700 })
   if (!lock(cfg.stateDir)) { console.error('another codex-runner is running (runner.pid)'); process.exit(1) }
-  if (cfg.engine === 'codex' && (!privateHome(cfg) || exclusive(join(cfg.codexHome!, '.runner-owner.lock')) === null)) {
+  if (cfg.engine === 'codex' && (!privateLogin(cfg) || exclusive(join(cfg.codexHome!, '.runner-owner.lock')) === null)) {
     console.error('Codex home missing, shared or busy. Check this runner’s --setup before restarting.')
     process.exit(1)
   }
