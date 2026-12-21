@@ -500,3 +500,65 @@ test('failed scratch never touches queued prompts, attachments or the session', 
   expect(j.state).toBe('queued')
   expect(r.walled()).toBe(true)
 })
+
+function accounts(f:any) {
+  const tool = join(process.env.CODEX_ACCOUNTS_TEST_REPO ?? join(import.meta.dir,'../../../codex-accounts'),'tools/codex-swap.py')
+  f.cfg.profileTool = tool
+  const store = join(f.home,'.codex-accounts')
+  for (const name of ['first','second']) {
+    const slot = join(store,name+'@example.test')
+    mkdirSync(slot,{recursive:true,mode:0o700})
+    writeFileSync(join(slot,'auth.lock'),'',{mode:0o600})
+    writeFileSync(join(slot,'auth.json'),mockLogin(name+'@example.test')+' ',{mode:0o600})
+  }
+  return store
+}
+
+test('machine assignment waits for the busy runner then probes its new private account before dispatch',async()=>{
+  const f=fixture(), store=accounts(f), r=f.open()
+  const original=loginIdentity(f.cfg)
+  const a=f.queue(r,'slow')
+  r.pump()
+  await until(()=>f.runs().length===1)
+  writeFileSync(join(f.home,'.codex','auth.json'),mockLogin('second@example.test'))
+  writeFileSync(join(store,'.machine.json'),str({id:'request1',email:'second@example.test'}),{mode:0o600})
+  const b=f.queue(r,'next')
+  r.pump()
+  expect(loginIdentity(f.cfg)).toBe(original)
+  await until(()=>a.state==='done' && b.state==='done')
+  expect(loginIdentity(f.cfg)).not.toBe(original)
+  expect(lines(join(f.home,'probes'))).toHaveLength(1)
+  expect(JSON.parse(lines(join(store,'.runners/review.json'))[0]!)).toEqual({email:'second@example.test',seen:'request1'})
+})
+
+for (const broken of [false,true]) test('D6 invalid grant restores the same account once, probe still invalid = '+broken,async()=>{
+  const f=fixture(), store=accounts(f)
+  useCLI(f,cli.replace("if '--ephemeral' in a:",`if '--ephemeral' in a and ${broken?'True':'False'}:
+    log('probes','invalid')
+    emit(type='turn.failed',error={'status':401})
+    sys.exit(1)
+if '--ephemeral' in a:`).replace("if 'truncate' in text:",`if not again:
+    emit(type='turn.failed', error={'code':'invalid_grant'})
+    sys.exit(1)
+if 'truncate' in text:`))
+  const r=f.open(), j=f.queue(r,'act once')
+  r.pump()
+  await until(()=>lines(join(f.home,'probes')).length)
+  await until(()=>f.notice.some(m=>m.body.includes('登入失效')))
+  expect(readFileSync(f.login,'utf8')).toBe(readFileSync(join(store,'first@example.test/auth.json'),'utf8'))
+  if (broken) {
+    const stamp = Bun.file(f.login).lastModified
+    await r.stop({offline:false})
+    const next=f.open()
+    next.recover()
+    next.pump()
+    await Bun.sleep(160)
+    expect(Bun.file(f.login).lastModified).toBe(stamp)
+    expect(f.runs()).toHaveLength(1)
+    expect(f.notice.filter(m=>m.body.includes('登入失效'))).toHaveLength(1)
+  } else {
+    await until(()=>j.state==='done')
+    expect(f.runs().map(x=>x[0])).toEqual([false,true])
+  }
+  expect(f.effects()).toEqual(['act once'])
+})
