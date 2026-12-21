@@ -94,6 +94,11 @@ describe('alerts: two per episode', () => {
     }
     return { wdir, sdir, sent, make, w }
   }
+  test('a runner owns both notices even when the daemon is on pull', () => {
+    const r = rig()
+    expect(r.make().tick(r.w({ writer: 'codex-runner' }))).toBeNull()
+    expect(r.sent).toEqual([])
+  })
   test('take leaves both wall notices to S4 and starts no local episode', () => {
     const r = rig(), takeMode = { active: true }
     const alerts = new WallAlerts({ stateDir: r.sdir, takeMode, notify: t => r.sent.push(t), log: () => {} })

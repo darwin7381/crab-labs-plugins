@@ -19,6 +19,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { CodexRunner, MAIL_PROTOCOL, alertKey, usageWall, cleanConfig, codexHomeReady, configFromEnv, declinesReply, lastUsed, madeBy, mailPrompt, procsUnder, readEvents, reposUnder, safeName, setupCodexHome, snapshot, socketsUnder, tmuxLabel, tmuxShim, unsavedWork, type Cfg } from './codex-runner.ts'
+import { readWallState } from '../usage-wall.ts'
+import { wallRoute } from '../system-alert.ts'
 import { checkObservation } from '../test-fixtures/status-v1-check.ts'
 import { readRegs, writeReg, parseDuration } from './codex-wake.ts'
 
@@ -2533,12 +2535,17 @@ describe('usage limit probes', () => {
     expect(runs(codexLog)[2]).not.toContain('first')
   }, 10_000)
 
-  test('a non-limit Codex error ends the wall. Only that job fails', async () => {
+  test('a non-limit Codex failure cannot clear a wall. Only that job fails', async () => {
     const { cfg, onsen } = setup({ max: 1 })
     onsen.pushPerson(pm(9113, { text: 'old LIMIT_ONCE' }))
     const r = await boot(cfg)
     await refused(r)
     onsen.pushPerson(pm(9114, { text: 'new FAIL' }))
+    await until(() => r.stats.failed === 1, 3000)
+    expect(r.walled()).toBe(true)
+    expect(r.state.jobs.map(j => j.state)).toEqual(['queued', 'failed'])
+    utimesSync(join(cfg.codexHome!, 'auth.json'), 135, 135)
+    r.pump()
     await again(r)
     expect(r.state.jobs.map(j => j.state)).toEqual(['done', 'failed'])
     expect(r.stats.failed).toBe(1)
@@ -2559,9 +2566,9 @@ describe('usage limit probes', () => {
     expect(runs(codexLog)[3]).toContain('old')
   }, 10_000)
 
-  test('timer: defaults to 30 minutes, retry without input before the distant reset', async () => {
+  test('timer: defaults to 60 seconds, retry without input before the distant reset', async () => {
     const config = (seconds?: string) => configFromEnv({ HOME: '/x', CODEX_RUNNER_WALL_PROBE_S: seconds }).wallProbeMs
-    expect([config(), config('0'), config('bad')]).toEqual([1800000, 1800000, 1800000])
+    expect([config(), config('0'), config('bad')]).toEqual([60000, 60000, 60000])
     expect(config('0.25')).toBe(250)
     const { cfg, onsen, codexLog } = setup({ wallProbeMs: config('0.25') })
     onsen.pushPerson(pm(9107, { text: 'LIMIT_ONCE' }))
@@ -3003,4 +3010,135 @@ test('text-only recipient gets no files on a scheduled report, retry or DM, with
     expect(rec.body).toContain('answer to:')
   }
   expect(onsen.records.find(x => x.conversation_id === '264')?.attachment_file_ids?.length).toBe(1)
+})
+
+describe('runner wall parity', () => {
+  const records = (o: FakeOnsen) => o.records.filter(x => x.sender === 'system:alert')
+  const bound = (cfg: Cfg) => readWallState({ agent: cfg.agent }, { dir: cfg.wallDir, env: {} })
+  const snapshot = (cfg: Cfg) => JSON.parse(readFileSync(join(cfg.wallDir, 'runner-' + cfg.agent + '.json'), 'utf8'))
+  const start = async (cfg: Cfg) => { const r = runner(cfg); await r.start(); return r }
+  const refused = (r: CodexRunner) => until(() => r.walled() && !r.busy().length, 1800, 'refusal')
+  const stub = (cfg: Cfg, dir: string, answer: string) => {
+    mkdirSync(join(dir, '.codex'))
+    const actual = join(dir, '.codex', 'auth.json')
+    const linked = join(cfg.codexHome!, 'auth.json')
+    renameSync(linked, actual)
+    symlinkSync(actual, linked)
+    cfg.swapTool = join(dir, 'swap.py')
+    writeFileSync(cfg.swapTool, `import json, os, pathlib, sys
+home = pathlib.Path.home()
+live = home / '.codex/auth.json'
+s = live.stat()
+assert sys.argv[1:] == ['auto', f'{s.st_ino}:{s.st_mtime_ns}:{s.st_size}']
+with (home / 'switches').open('a') as f: print('checked', file=f)
+if '${answer}' == 'switched': os.utime(live, (10, 10))
+print(json.dumps({'status': '${answer}', 'private': 'PRIVATE_DETAIL'}))
+`)
+  }
+
+  test('1/2/4/6/7/8 agy zero-exit quota result, shared reader, system-alert, pin and real recovery', async () => {
+    const { cfg, dir, onsen } = setup({ engine: 'agy', owner: 'ops', model: 'gemini' })
+    cfg.agyLoginFile = join(dir, 'agy-login')
+    writeFileSync(cfg.agyLoginFile, '')
+    onsen.pushPerson(pm(9401, { text: 'AGY_LIMIT' }))
+    const r = await start(cfg)
+    await refused(r)
+    const w = bound(cfg)
+    expect(w).toMatchObject({ walled: true, agent: 'agy' })
+    expect(wallRoute('{}', 'API Error 429', w)).toBe('drop')
+    expect(snapshot(cfg)).toMatchObject({ writer: 'codex-runner', engine: 'agy', model: 'gemini', walls: 1 })
+    expect(JSON.stringify(snapshot(cfg))).not.toContain('PRIVATE_DETAIL')
+    expect(r.observation().sessions[0]!.blockers[0]).toMatchObject({ reason: 'usage_limit', until: w!.resets_at })
+    utimesSync(cfg.agyLoginFile, 123, 123)
+    await until(() => records(onsen).length === 2 && !r.walled(), 4000, 'login change without pump')
+    expect(bound(cfg)).toMatchObject({ walled: false, episode: w!.episode, cleared_by: 'ok_turn' })
+    expect(records(onsen).every(n => n.body.includes('Agy') && !n.body.includes('Codex'))).toBe(true)
+    expect(r.observation().sessions[0]!.blockers).toHaveLength(0)
+    expect(snapshot(cfg).runner_events.map((x: any) => x.in_wall)).toEqual([true, false])
+  }, 9000)
+
+  test('4/5/9 verified auto swap precedes forwarding, keeps the original claim and never logs helper output', async () => {
+    const { cfg, dir, onsen, log } = setup({ owner: 'ops', take: true, wallForward: 'nestor' })
+    stub(cfg, dir, 'switched')
+    onsen.mode = 'take'
+    onsen.call('941', 'athena', 9410)
+    const id = onsen.addItem('call', { text: 'LIMIT_ONCE', msg_id: 9410 }, { call_id: '941', from: 'athena' })
+    const r = await start(cfg)
+    await until(() => onsen.items.get(id)?.state === 'completed', 4000)
+    expect(onsen.sends.filter(x => x.dedupe?.startsWith('wall-forward:'))).toHaveLength(0)
+    expect(onsen.reportsOf(id)).toEqual(['in_session', 'completed'])
+    expect(readFileSync(join(dir, 'switches'), 'utf8')).toBe('checked\n')
+    expect(JSON.stringify([log, snapshot(cfg), records(onsen)])).not.toContain('PRIVATE_DETAIL')
+    expect(r.stats.runs).toBe(2)
+    expect(r.walled()).toBe(false)
+  }, 8000)
+
+  test('5/7/11 all accounts full keeps the reset and sends one accurate notice, including after restart', async () => {
+    const { cfg, dir, onsen } = setup({ owner: 'ops' })
+    stub(cfg, dir, 'full')
+    onsen.pushPerson(pm(9403, { text: 'LIMIT' }))
+    const r = await start(cfg)
+    await refused(r)
+    await until(() => records(onsen).length === 1, 2000)
+    expect(records(onsen)[0].body).toContain('全滿')
+    const w = bound(cfg)
+    await r.stop({ offline: false })
+    const next = await start(cfg)
+    await Bun.sleep(200)
+    expect(bound(cfg)).toMatchObject({ walled: true, episode: w!.episode, resets_at: w!.resets_at })
+    expect(next.state.jobs[0]!.state).toBe('queued')
+    expect(records(onsen)).toHaveLength(1)
+    expect(readFileSync(join(dir, 'switches'), 'utf8')).toBe('checked\n')
+  })
+
+  test('1/4 late refusal from the old login reoffers a job without rotating the new login', async () => {
+    const { cfg, dir, onsen, codexLog } = setup()
+    stub(cfg, dir, 'full')
+    onsen.pushPerson(pm(9404, { text: 'DELAY_WALL' }))
+    const r = await start(cfg)
+    await until(() => !!codexLog().length)
+    utimesSync(join(cfg.codexHome!, 'auth.json'), 101, 101)
+    await until(() => r.stats.runs === 2 && !r.walled() && !r.busy().length, 2000)
+    expect(existsSync(join(dir, 'switches'))).toBe(false)
+  })
+
+  for (const engine of ['codex', 'agy'] as const) test('3/10/11 ' + engine + ' repeated false external OK restarts once, then only its own turn clears', async () => {
+    const { cfg, onsen, codexLog } = setup({ engine, owner: 'ops', wallProbeMs: 200 })
+    onsen.pushPerson(pm(9405, { text: engine === 'agy' ? 'AGY_LIMIT ALWAYS' : 'LIMIT' }))
+    const r = await start(cfg)
+    await refused(r)
+    await until(() => snapshot(cfg).probe_blind, 3600, 'probe blind')
+    const guard = snapshot(cfg)
+    expect(guard.reopened).toBe(2)
+    expect(guard.restarted_at).toBeTruthy()
+    expect(guard.held.tg).toBe(1)
+    await r.stop({ offline: false })
+    cfg.wallProbeMs = 60_000
+    const next = await start(cfg)
+    await Bun.sleep(250)
+    expect(snapshot(cfg).restarted_at).toBe(guard.restarted_at)
+    expect(codexLog().filter(x => x.ev === 'probe')).toHaveLength(2)
+    expect(records(onsen)).toHaveLength(1)
+    onsen.pushPerson(pm(9406, { text: 'are you there?' }))
+    await until(() => records(onsen).some(n => n.body.includes('恢復')), 2500)
+    expect(next.stats.completed).toBeGreaterThan(0)
+  }, 12_000)
+
+  test('3 a timed probe is shared for the same model and login, even when both local queues are empty', async () => {
+    const { cfg, dir, codexLog } = setup({ model: 'test-model', wallProbeMs: 150 })
+    const second = setup({ agent: 'other', model: cfg.model, wallProbeMs: cfg.wallProbeMs })
+    second.cfg.wallDir = cfg.wallDir
+    second.cfg.codexHome = cfg.codexHome
+    process.env.FAKE_CODEX_LOG = join(dir, 'codex.log')
+    const runners = [runner(cfg), runner(second.cfg)]
+    for (const r of runners) {
+      r.state.walled_since = r.state.wall_last_at = new Date().toISOString()
+      r.state.walled_until = '2099-01-01T00:00:00Z'
+      await r.start()
+    }
+    await until(() => runners.every(r => !r.walled()), 2500)
+    expect(codexLog().filter(x => x.ev === 'probe')).toHaveLength(1)
+    expect(bound(cfg)?.cleared_by).toBe('probe_retry')
+    expect(bound(second.cfg)?.cleared_by).toBe('probe_retry')
+  })
 })

@@ -20,6 +20,12 @@ import { appendFileSync, fstatSync, mkdirSync, readdirSync, rmSync, statSync, wr
 import { join } from 'node:path'
 
 const argv = process.argv.slice(2)
+if (argv.includes('--ephemeral')) {
+  appendFileSync(process.env.FAKE_CODEX_LOG!, JSON.stringify({ ev: 'probe', argv }) + '\n')
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'OK' } }))
+  console.log(JSON.stringify({ type: 'turn.completed' }))
+  process.exit(0)
+}
 let dir = '', out = '', resume: string | null = null, text = ''
 const images: string[] = []
 for (let i = 0; i < argv.length; i++) {
@@ -59,6 +65,11 @@ async function main(): Promise<void> {
   if (/\bSTRAY\b/.test(text)) {
     writeFileSync(join(dir, 'stray.js'), 'setInterval(() => {}, 1000)\n')
     const k = spawn(process.execPath, [join(dir, 'stray.js')], { stdio: 'ignore', detached: true }); k.unref(); log({ ev: 'stray', pid: process.pid, stray: k.pid })
+  }
+  if (text.includes('DELAY_WALL') && !resume) {
+    await Bun.sleep(350)
+    console.log(JSON.stringify({ type: 'turn.failed', error: { code: 'usage_limit_reached', message: 'refused' } }))
+    done(0)
   }
   if (/\bLIMIT\b/.test(text) || (!resume && /\bLIMIT_ONCE\b/.test(text))) {
     const m = "You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 27th, 2099 8:41 AM."

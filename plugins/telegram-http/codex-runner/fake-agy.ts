@@ -23,9 +23,19 @@ function say(line: string) {
   response += line + '\n'
 }
 
+if (text === 'Reply with the single word OK.') {
+  log('probe')
+  emit({ event: 'result', result: { status: 'SUCCESS', response: 'OK' } })
+  process.exit(0)
+}
 log('start')
 emit({ event: 'init', conversation_id, init: { cwd: process.cwd(), model: arg('--model') } })
 step('user_input', 'DONE')
+if (text.includes('AGY_LIMIT') && (!resume || text.includes('ALWAYS'))) {
+  emit({ event: 'result', result: { status: 'ERROR', error: { code: 429, status: 'RESOURCE_EXHAUSTED',
+    message: 'Quota exhausted. Try again in 1h. PRIVATE_DETAIL' } } })
+  process.exit(0)
+}
 for (const m of text.matchAll(/CALLOUT:(\d+):([\w-]+)/g))
   tool('Command output:\n200 ' + JSON.stringify({ results: [{ to: m[2], seq: 1, duplicate: false, call_id: m[1] }] }))
 for (let i = 1; i <= Number(/NOTES:(\d+)/.exec(text)?.[1] ?? 0); i++) {
