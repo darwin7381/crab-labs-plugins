@@ -25,7 +25,10 @@ export function newEpisode(agent: string, since: string): Episode {
 // Only inspect failed CLI events, never user prompts, tool output or assistant prose.
 export function usageWall(error: string | null | undefined, now: number): number | null {
   const e = String(error ?? '')
-  if (!/\busage[ _-]limit|\brate[ _-]?limit(?:ed|[ _-](?:exceeded|reached|error))?\b|\b(?:billing_error|insufficient_quota|resource_exhausted)\b|\bquota[ _-](?:has been |is )?(?:limit|exhausted|exceeded|reached)|\b(?:exhausted|exceeded) (?:your |the )?(?:model )?quota|\b(?:HTTP(?: status)? |status(?: code)? |code[:= ]+)?429\b/i.test(e)) return null
+  const normalized = e.replace(/[_-]+/g, ' ')
+  const quota = /\b(?:usage limit|rate limit(?:ed)?|billing error|insufficient quota|resource exhausted|quota (?:has been |is )?(?:limit|exhausted|exceeded|reached)|(?:exhausted|exceeded) (?:your |the )?(?:model )?quota)\b/i
+  const http = /(?:^\s*|\b(?:http(?: status)?|status(?: code)?|code|error)["' :=]+)429\b|\b429 too many requests\b/i
+  if (!quota.test(normalized) && !http.test(e)) return null
   const absolute = /(?:try again at|resets? (?:at|on))\s+(.+?)\.?\s*$/i.exec(e)
   const t = absolute ? Date.parse(absolute[1]!.replace(/(\d+)(st|nd|rd|th)\b/, '$1')) : NaN
   if (Number.isFinite(t) && t > now) return t

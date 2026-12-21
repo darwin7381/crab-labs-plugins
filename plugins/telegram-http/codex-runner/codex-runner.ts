@@ -1853,7 +1853,8 @@ export class CodexRunner {
     const s = this.state
     if (s.walled_until && !s.episode) {
       s.walled_since ??= s.wall_last_at ?? this.iso()
-      s.episode = { ...newEpisode(this.cfg.agent, s.walled_since), walls: 1, told: true }
+      s.episode = { ...newEpisode(this.cfg.agent, s.walled_since), walls: 1, told: true,
+        pending: canRotate(this.cfg, s.wall_auth) }
       recordTransition(this.cfg, s, this.now())
     }
   }
@@ -1909,7 +1910,16 @@ export class CodexRunner {
     s.wall_auth = auth
     this.save()
     this.armWallCheck()
-    if (result === 'walled') return
+    if (result === 'walled') {
+      // The live login may stay exhausted for a week while a spare resets
+      // much earlier. Recheck it under the same machine-wide cooldown.
+      if (canRotate(this.cfg, auth)) {
+        ep.pending = true
+        this.save()
+        void this.resolveWall()
+      }
+      return
+    }
     if (s.jobs.some(j => j.state === 'queued')) this.pump(result)
     else if (result === 'ok') this.clearWall('probe_retry')
   }
