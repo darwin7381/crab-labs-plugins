@@ -3,18 +3,18 @@
 //     result, the answer sent back to the caller (reply_to_id) carrying the new session's thread (codex#t-…);
 // [3] Chiron's ruling (mesh 12527): a session belongs to a thread: the caller's reply_to of that answer (its daemon fills in the thread) resumes it,
 //     as does a Call sent with that thread; two items of one session wait for each other;
-// [4] a failing command → failed with the stderr tail; the 30-minute limit (short here) → SIGTERM, SIGKILL, failed;
+// [4] a failing command → failed with safe diagnostics; the 30-minute limit (short here) → SIGTERM, SIGKILL, failed;
 // [5] five Calls at once with no thread (one caller, one conversation) → five sessions: three running, two left queued (no PUT) until a slot frees;
 // [6] status: idle, running 「codex exec」, idle again, offline at a clean stop (each one a valid observation);
 // Joey on the page (forms inbox say): the answer recorded in his conversation with its files, the delivery facts; restart: a run that went on is
 // followed, one that is gone is settled; what is not work is acked and left alone; the credential never goes off Onsen's origin.
 // Chiron 08:49Z: every item's answer reaches the caller (no_reply kept back nothing); a reply_to follow-up that Onsen 0.29.2 makes a Call runs
 // as one; codex runs with its own home (CODEX_HOME, HOME, none of the runner's settings), what it started dies with it; takes_work declared;
-// --setup makes the clean home (config with no MCP / plugins / skills, the login linked, the sessions carried over).
+// --setup makes the clean home (config with no MCP / plugins / skills, the login private, the sessions carried over).
 // Every job's own tmux (Chiron mesh 14825): its TMUX_TMPDIR / TMPDIR / no TMUX, the shim's -L, the job's servers killed by socket path at its end.
 // No real tmux anywhere (a stand-in that logs). Run: bun test codex-runner/codex-runner.test.ts
 import { afterEach, describe, expect, test } from 'bun:test'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -920,7 +920,7 @@ describe('Codex\'s own home (Chiron 08:49Z note 2)', () => {
     expect(codexLog()).toEqual([])
   })
 
-  test('--setup: a config with none of the personal setup, the model the runner\'s own (never the personal one), the login linked (never copied), the sessions carried over', () => {
+  test('--setup: a config with none of the personal setup, the model the runner\'s own (never the personal one), the login private, the sessions carried over', () => {
     const d = mkdtempSync(join(tmpdir(), 'codex-runner-setup-'))
     tmps.push(d)
     const personal = join(d, 'personal')
@@ -941,16 +941,20 @@ describe('Codex\'s own home (Chiron 08:49Z note 2)', () => {
     expect(conf).not.toContain('gpt-6.1-sol')                                 // the personal config's model is never copied (Chiron mesh 13227)
     for (const no of ['mcp_servers', 'context7', 'personality', 'notify', 'node']) expect(conf).not.toContain(no)
     for (const yes of ['plugins = false', 'apps = false', 'hooks = false', 'memories = false', '[skills.bundled]', 'enabled = false', 'image_generation = true']) expect(conf).toContain(yes)
-    expect(lstatSync(join(cfg.codexHome!, 'auth.json')).isSymbolicLink()).toBe(true)
-    expect(readlinkSync(join(cfg.codexHome!, 'auth.json'))).toBe(join(personal, 'auth.json'))
-    expect(readlinkSync(join(cfg.codexHome!, 'auth.lock'))).toBe(join(personal, 'auth.lock'))
+    const own = join(cfg.codexHome!, 'auth.json')
+    expect(lstatSync(own).isFile()).toBe(true)
+    expect(lstatSync(own).mode & 0o777).toBe(0o600)
+    expect(lstatSync(join(cfg.codexHome!, 'auth.lock')).isFile()).toBe(true)
+    const before = loginIdentity(cfg)
+    writeFileSync(join(personal, 'auth.json'), '{}')
+    expect(loginIdentity(cfg)).toBe(before)
     expect(existsSync(join(cfg.childHome!))).toBe(true)
     expect(existsSync(join(cfg.codexHome!, 'sessions', '2026', '11', '26', 'rollout-2026-11-26T08-00-00-sess-aaa.jsonl'))).toBe(true)
     expect(existsSync(join(cfg.codexHome!, 'sessions', '2026', '11', '26', 'rollout-2026-11-26T08-00-00-sess-zzz.jsonl'))).toBe(false)
     expect(codexHomeReady(cfg)).toBeNull()
     const again = setupCodexHome(cfg)                                          // a second run keeps everything
     expect(again.filter(l => l.startsWith('kept'))).toHaveLength(5)             // config, auth.json, auth.lock, .codex-root, AGENTS.md (WO-243)
-    expect(configFromEnv({ HOME: d, CODEX_RUNNER_CODEX_HOME: 'inherit' })).toMatchObject({ codexHome: null, childHome: null })
+    expect(configFromEnv({ HOME: d, CODEX_RUNNER_CODEX_HOME: 'inherit' })).toMatchObject({ codexHome: cfg.codexHome, childHome: cfg.childHome })
   })
 
   test('WO-243 --setup: the member root is Codex\'s project root, its AGENTS.md the fleet\'s rules; an old config gets only what is missing; --force keeps the member\'s tables; nothing with off', () => {
@@ -2444,17 +2448,15 @@ describe('usage limit probes', () => {
   const refused = (r: CodexRunner, n = 1) => until(() => r.stats.runs >= n && r.walled() && !r.busy().length, 3000, 'usage limit')
   const again = (r: CodexRunner) => until(() => !r.walled() && !r.busy().length, 3000, 'usage restored')
 
-  test('stat follows the login symlink. Replacing its target with identical size and mtime wakes the job, updates the pin and notifies once across restart', async () => {
+  test('Replacing a private login with identical size and mtime wakes the job, updates the pin and notifies once across restart', async () => {
     const { cfg, dir, onsen, codexLog } = setup({ reportConversation: '263' })
     const link = join(cfg.codexHome!, 'auth.json'), target = join(dir, 'target'), replacement = join(dir, 'replacement')
-    rmSync(link)
-    symlinkSync(target, link)
-    for (const f of [target, replacement]) { writeFileSync(f, 'dummy'); utimesSync(f, 100, 100) }
+    for (const f of [link, replacement]) { writeFileSync(f, 'dummy'); utimesSync(f, 100, 100) }
     onsen.pushPerson(pm(9101, { text: 'first LIMIT_ONCE' }))
     const r = await boot(cfg)
     await refused(r)
     await until(() => onsen.observations.some(o => o.sessions[0].blockers[0]?.reason === 'usage_limit'), 3000)
-    renameSync(replacement, target)
+    renameSync(replacement, link)
     r.pump()
     await again(r)
     await until(() => notices(onsen).length === 2 && onsen.observations.at(-1)?.sessions[0].blockers.length === 0, 3000, 'pin and notices')
@@ -3027,21 +3029,20 @@ test('text-only recipient gets no files on a scheduled report, retry or DM, with
 describe('runner wall parity', () => {
   const records = (o: FakeOnsen) => o.records.filter(x => x.sender === 'system:alert')
   const bound = (cfg: Cfg) => readWallState({ agent: cfg.agent }, { dir: cfg.wallDir, env: {} })
-  const snapshot = (cfg: Cfg) => JSON.parse(readFileSync(join(cfg.wallDir, 'runner-' + cfg.agent + '.json'), 'utf8'))
+  const snapshot = (cfg: Cfg) => JSON.parse(readFileSync(join(cfg.wallDir, 'runners', 'runner-' + cfg.agent + '.json'), 'utf8'))
   const start = async (cfg: Cfg) => { const r = runner(cfg); await r.start(); return r }
   const refused = (r: CodexRunner) => until(() => r.walled() && !r.busy().length, 1800, 'refusal')
   const stub = (cfg: Cfg, dir: string, answer: string) => {
     mkdirSync(join(dir, '.codex'))
     const actual = join(dir, '.codex', 'auth.json')
-    const linked = join(cfg.codexHome!, 'auth.json')
-    renameSync(linked, actual)
-    symlinkSync(actual, linked)
+    writeFileSync(actual, 'unrelated')
     cfg.swapTool = join(dir, 'swap.py')
     writeFileSync(cfg.swapTool, `import json, os, pathlib, sys
 home = pathlib.Path.home()
-live = home / '.codex/auth.json'
+live = pathlib.Path(sys.argv[2]) / 'auth.json'
+assert live != home / '.codex/auth.json'
 s = live.stat()
-assert sys.argv[1:] == ['auto', f'{s.st_ino}:{s.st_mtime_ns}:{s.st_size}']
+assert sys.argv[1] == 'auto-runner' and sys.argv[4] == f'{s.st_ino}:{s.st_mtime_ns}:{s.st_size}'
 with (home / 'switches').open('a') as f: print('checked', file=f)
 status = 'switched' if (home / 'spare-ready').exists() else '${answer}'
 if status == 'switched': os.utime(live, (10, 10))
@@ -3398,7 +3399,7 @@ exec -a agy /bin/bash -c 'echo "{\\"event\\":\\"init\\",\\"conversation_id\\":\\
     now += 7 * 86400_000 + 1
     const next = await start(cfg)
     expect(next.walled()).toBe(false)
-    expect(existsSync(join(cfg.wallDir, 'runner-' + cfg.agent + '.json'))).toBe(false)
+    expect(existsSync(join(cfg.wallDir, 'runners', 'runner-' + cfg.agent + '.json'))).toBe(false)
   })
 
   test('1/10 classification rejects arbitrary numbers, incomplete responses and ordinary errors', () => {
@@ -3417,7 +3418,8 @@ exec -a agy /bin/bash -c 'echo "{\\"event\\":\\"init\\",\\"conversation_id\\":\\
     onsen.call('947', 'athena', 9470)
     onsen.addItem('call', { text: 'forward LIMIT_ONCE', msg_id: 9470 }, { from: 'athena', call_id: '947' })
     const r = await start(cfg)
-    await until(() => records(onsen).length === 2, 2500)
+    await until(() => existsSync(join(cfg.wallDir, 'runners', 'runner-' + cfg.agent + '.json')) && snapshot(cfg).cleared_by === 'probe_retry', 2500)
+    expect(records(onsen)).toHaveLength(1)
     const first = snapshot(cfg)
     expect(first.cleared_by).toBe('probe_retry')
     await r.stop({ offline: false })
@@ -3427,14 +3429,14 @@ exec -a agy /bin/bash -c 'echo "{\\"event\\":\\"init\\",\\"conversation_id\\":\\
     await until(() => next.stats.completed === 1, 3000)
     expect(snapshot(cfg)).toMatchObject({ episode: first.episode, reopened: 1, cleared_by: 'ok_turn' })
     expect(records(onsen).filter(x => x.body.includes('到上限'))).toHaveLength(1)
-    expect(records(onsen).filter(x => x.body.includes('恢復'))).toHaveLength(2)
+    expect(records(onsen).filter(x => x.body.includes('恢復'))).toHaveLength(1)
   }, 8000)
 })
 
 // Optional cross-repository test. Only the checkout's fake profiles and two
 // loopback Onsen instances are used. Both children must start on the old login.
 const accountsRepo = process.env.CODEX_ACCOUNTS_TEST_REPO
-if (accountsRepo) test('two real runners and codex-swap share one local rotation and recover both original jobs', async () => {
+if (accountsRepo) test('two real runners rotate privately and recover both jobs without touching the machine', async () => {
   const a = setup({ agent: 'alpha', owner: 'ops' }), b = setup({ agent: 'beta', owner: 'ops' })
   const home = a.dir
   const local = join(home, '.codex', 'auth.json')
@@ -3455,13 +3457,13 @@ import json, os, sys, time
 root = Path(__file__).parent
 if sys.argv[1:] == ['app-server']:
     profile = Path(os.environ['CODEX_HOME'])
-    assert profile == root / '.codex' or profile == root / '.codex-accounts/bob@example.test'
+    assert profile.name == '.codex-home' or profile == root / '.codex-accounts/bob@example.test'
     for line in sys.stdin:
         msg = json.loads(line)
         if 'id' not in msg: continue
         result = {}
         if msg['method'] == 'account/read':
-            result = {'account':{'email':'alice@example.test' if profile.name == '.codex' else profile.name}}
+            result = {'account':{'email':'alice@example.test' if profile.name == '.codex-home' else profile.name}}
         if msg['method'] == 'account/rateLimits/read':
             result = {'rateLimits':{'primary':{'usedPercent':15}, 'secondary':{'usedPercent':30}}}
         print(json.dumps({'id':msg['id'], 'result':result}), flush=True)
@@ -3479,14 +3481,16 @@ os.execv(${JSON.stringify(FAKE)}, [${JSON.stringify(FAKE)}] + sys.argv[1:])
     cfg.swapTool = join(accountsRepo, 'tools', 'codex-swap.py')
     cfg.codexBin = launcher
     const login = join(cfg.codexHome!, 'auth.json')
-    rmSync(login)
-    symlinkSync(local, login)
+    copyFileSync(local, login)
     onsen.pushPerson(pm(9490, { text: 'LIMIT_ONCE' }))
   }
+  const before = lstatSync(local).ino
   const runners = [runner(a.cfg), runner(b.cfg)]
   await Promise.all(runners.map(r => r.start()))
   await until(() => runners.every(r => r.stats.completed === 1), 6000, 'both members back')
   expect(runners.map(r => r.stats.runs)).toEqual([2, 2])
   expect(runners.map(r => r.walled())).toEqual([false, false])
-  expect(readFileSync(join(home, '.codex-accounts', 'swap-log.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1)
+  expect(lstatSync(local).ino).toBe(before)
+  expect(new Set([loginIdentity(a.cfg), loginIdentity(b.cfg)]).size).toBe(2)
+  for (const { cfg } of [a, b]) expect(readFileSync(join(cfg.codexHome!, 'swap-log.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1)
 }, 12_000)

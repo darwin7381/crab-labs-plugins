@@ -511,3 +511,18 @@ test('R20 structured 429 never forwards raw diagnostics',async()=>{
   expect(r.walled()).toBe(true)
   expect(f.calls.some(([m,p,b])=>m==='PUT' && p.includes('/calls/') && b?.result?.body?.text?.includes('INTERNAL_FIXTURE_DIAGNOSTIC'))).toBe(false)
 })
+
+test('P0-4 rotation waits for every other job in this runner', async () => {
+  const f=fixture()
+  f.cfg.swapTool=f.swap
+  const r=f.open(), slow=f.queue(r,'act slow','other')
+  r.pump()
+  await until(()=>f.effects().length===1)
+  f.queue(r,'refuse')
+  r.pump()
+  await until(()=>r.walled())
+  expect(slow.state).toBe('running')
+  expect(existsSync(join(f.home,'attempted'))).toBe(false)
+  await until(()=>slow.state==='done')
+  await until(()=>existsSync(join(f.home,'attempted')))
+})

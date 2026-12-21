@@ -3,7 +3,8 @@
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { exclusive } from './locks.ts'
+import { closeSync, readFileSync, lstatSync, realpathSync, existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { wallKey } from '../usage-wall.ts'
 import type { Cfg, State } from './codex-runner.ts'
@@ -15,6 +16,7 @@ export type Episode = {
   cleared_at?: string; cleared_by?: 'ok_turn' | 'probe_retry'; confirmed_at?: string
   restarted_at?: string; blind_at?: string; restart_job?: string
   checked_at?: string; pending?: boolean; told?: boolean
+  previous?: string; retired?: boolean; reset?: number
   events: ReturnType<typeof publicRow>[]
 }
 
@@ -71,7 +73,7 @@ export function usageWall(error: string | null | undefined, now: number): number
   return now + (seconds > 0 && seconds < 366 * 86400 ? seconds : 3600) * 1000
 }
 
-/** stat follows the same symlink as the CLI. The local swap command compares the same tuple under its lock. */
+/** Only metadata crosses the process boundary. The local swap command compares the same tuple under its lock. */
 export function loginIdentity(cfg: Cfg): string | null {
   if (cfg.engine === 'codex') return version(join(cfg.codexHome ?? cfg.inheritedHome, 'auth.json'))
   if (cfg.agyLoginFile) return version(cfg.agyLoginFile)
@@ -126,43 +128,79 @@ export function recordTransition(cfg: Cfg, s: State, now: number) {
 
 export function publishWall(cfg: Cfg, s: State, now: number) {
   const ep = s.episode
-  if (!ep) return
-  const path = join(cfg.wallDir, wallKey('runner-' + cfg.agent) + '.json')
-  if (!s.walled_until && ep.cleared_at && now - Date.parse(ep.cleared_at) > 7 * 86400_000) {
-    rmSync(path, { force: true })
-    return
-  }
+  if (!ep || ep.retired) return
   const row = publicRow(cfg, s, ep, new Date(now).toISOString())
-  mkdirSync(cfg.wallDir, { recursive: true, mode: 0o700 })
-  const tmp = path + '.' + process.pid + '.tmp'
-  writeFileSync(tmp, JSON.stringify({ ...row, runner_events: ep.events }), { mode: 0o600 })
-  renameSync(tmp, path)
+  const dir = join(cfg.wallDir, 'runners')
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  if (lstatSync(dir).isSymbolicLink()) return
+  const path = join(dir, row.tmux + '.json')
+  const lock = exclusive(path + '.lock')
+  if (lock === null) return
+  try {
+    const prune = !s.walled_until && ep.cleared_at && now - Date.parse(ep.cleared_at) > 7 * 86400_000
+    if (existsSync(path)) {
+      if (!lstatSync(path).isFile()) return
+      const old = JSON.parse(readFileSync(path, 'utf8'))
+      if (old?.writer !== row.writer || old.agent !== row.agent || old.engine !== row.engine || old.tmux !== row.tmux
+          || (old.episode !== ep.id && (prune || !ep.previous || old.episode !== ep.previous))) return
+    }
+    if (prune) {
+      rmSync(path, { force: true })
+      ep.retired = true
+      return
+    }
+    const tmp = path + '.' + crypto.randomUUID() + '.tmp'
+    try {
+      writeFileSync(tmp, JSON.stringify({ ...row, runner_events: ep.events }), { mode: 0o600, flag: 'wx' })
+      renameSync(tmp, path)
+    } finally { rmSync(tmp, { force: true }) }
+  } finally { closeSync(lock) }
 }
 
-/** No rotation for agy, isolated test logins or a different CODEX_HOME.
- * Only the existing local swap program may change the machine login. */
-export function canRotate(cfg: Cfg, version: string | null | undefined): boolean {
-  if (!version || cfg.engine !== 'codex' || !cfg.swapTool || !existsSync(cfg.swapTool)) return false
+export function privateHome(cfg: Cfg): boolean {
+  if (!cfg.codexHome || cfg.engine !== 'codex') return false
   try {
-    const child = statSync(join(cfg.codexHome ?? cfg.inheritedHome, 'auth.json'), { bigint: true })
-    const live = statSync(join(cfg.runnerHome, '.codex', 'auth.json'), { bigint: true })
-    return child.ino === live.ino && child.dev === live.dev && version === loginIdentity(cfg)
+    const home = realpathSync(cfg.codexHome)
+    if (lstatSync(cfg.codexHome).isSymbolicLink()) return false
+    for (const reserved of [join(cfg.runnerHome, '.codex'), cfg.authFrom, join(cfg.runnerHome, '.codex-accounts')]) {
+      if (!existsSync(reserved)) continue
+      const root = realpathSync(reserved)
+      if (home === root || home.startsWith(root + '/')) return false
+    }
+    return true
   } catch { return false }
 }
 
-type Rotation = 'switched' | 'changed' | 'full' | 'unknown'
-export async function rotate(cfg: Cfg, version: string): Promise<Rotation> {
+export function privateLogin(cfg: Cfg): boolean {
+  if (!privateHome(cfg)) return false
+  try {
+    for (const file of ['auth.json', 'auth.lock']) {
+      const path = join(cfg.codexHome!, file)
+      const st = lstatSync(path, { throwIfNoEntry: false })
+      if (!st && file === 'auth.lock') continue
+      if (!st?.isFile() || st.nlink !== 1) return false
+    }
+    return true
+  } catch { return false }
+}
+
+export function canRotate(cfg: Cfg, version: string | null | undefined): boolean {
+  return !!(version && cfg.swapTool && existsSync(cfg.swapTool) && privateLogin(cfg) && version === loginIdentity(cfg))
+}
+
+type Rotation = 'switched' | 'changed' | 'full' | 'unknown' | 'cooldown'
+export async function rotate(cfg: Cfg, version: string, reset = 0, confirmed = 0): Promise<Rotation> {
   if (version !== loginIdentity(cfg)) return 'changed'
   if (!canRotate(cfg, version)) return 'unknown'
   try {
     // No inherited runner, Onsen or BTCC settings. Never log the child streams
     // or the exception (which can include stderr).
-    const { stdout } = await runFile('python3', ['-B', cfg.swapTool, 'auto', version], {
-      cwd: cfg.runnerHome, maxBuffer: 4096,
+    const { stdout } = await runFile('python3', ['-B', cfg.swapTool, 'auto-runner', cfg.codexHome!, modelIdentity(cfg), version, String(reset), String(confirmed)], {
+      cwd: cfg.runnerHome, maxBuffer: 4096, timeout: 45_000,
       env: { HOME: cfg.runnerHome, PATH: process.env.PATH, CODEX_BIN: cfg.codexBin },
     })
     const status = JSON.parse(stdout).status
-    if (status === 'switched' || status === 'changed' || status === 'full') return status
+    if (status === 'switched' || status === 'changed' || status === 'full' || status === 'cooldown') return status
   } catch {}
   return 'unknown'
 }

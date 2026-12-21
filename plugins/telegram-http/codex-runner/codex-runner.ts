@@ -60,14 +60,14 @@
 import { personCanProbe } from '../usage-wall.ts'
 import { groupProbe } from './group-probe.ts'
 import { turnEvidence } from './turn.ts'
-import { canRotate, modelIdentity, rotate, loginIdentity, newEpisode, publishWall, recordTransition, startupWall, usageWall, type Episode } from './runner-wall.ts'
+import { canRotate, privateHome, privateLogin, modelIdentity, rotate, loginIdentity, newEpisode, publishWall, recordTransition, startupWall, usageWall, type Episode } from './runner-wall.ts'
 export { usageWall } from './runner-wall.ts'
 import { agyArgv, readAgyEvents } from './agy.ts'
 import { readRegs, writeReg, type WakeReg } from './codex-wake.ts'
 import { serviceJson, warnWrite } from '../outbound-log.ts'
 import { serviceFetch, stderrLog, type HttpLog } from '../service-http.ts'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, appendFileSync, lstatSync } from 'node:fs'
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, appendFileSync, lstatSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { basename, dirname, extname, join, relative } from 'node:path'
 import { OnsenInbox, OnsenPuller, itemKey, type HandResult, type PullItem } from '../onsen-inbox.ts'
@@ -274,8 +274,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
 }
 function codexHomes(env: NodeJS.ProcessEnv, root: string): { codexHome: string | null; childHome: string | null } {
   const v = (env.CODEX_RUNNER_CODEX_HOME ?? '').trim()
-  if (v === 'inherit') return { codexHome: null, childHome: null }
-  const codexHome = (v || join(root, '.codex-home')).replace(/\/+$/, '')
+  const codexHome = ((v === 'inherit' ? '' : v) || join(root, '.codex-home')).replace(/\/+$/, '')
   return { codexHome, childHome: (env.CODEX_RUNNER_CHILD_HOME || '').trim() || join(codexHome, 'home') }
 }
 
@@ -351,6 +350,7 @@ export function setupCodexHome(cfg: Cfg, o: { force?: boolean } = {}): string[] 
   if (!cfg.codexHome || !cfg.childHome) return ['CODEX_RUNNER_CODEX_HOME=inherit: Codex runs with the inherited home; nothing to set up']
   const out: string[] = []
   for (const d of [cfg.codexHome, cfg.childHome]) mkdirSync(d, { recursive: true, mode: 0o700 })
+  if (!privateHome(cfg)) throw new Error('Codex runner needs a separate home')
   const conf = join(cfg.codexHome, 'config.toml')
   const root = cfg.fleetRules ? cfg.root.replace(/\/+$/, '') : null          // WO-243: the fleet's rules read from the member root
   if (!existsSync(conf) || o.force) {
@@ -379,17 +379,29 @@ export function setupCodexHome(cfg: Cfg, o: { force?: boolean } = {}): string[] 
       out.push(`linked ${link} -> ${cfg.fleetRules} (the fleet's rules, read by every run)`)
     }
   }
-  for (const f of ['auth.json', 'auth.lock']) {
-    const link = join(cfg.codexHome, f), target = join(cfg.authFrom, f)
-    let st: ReturnType<typeof lstatSync> | null = null
-    try { st = lstatSync(link) } catch {}
-    if (st?.isSymbolicLink() && readlinkSync(link) === target) { out.push(`kept ${link} -> ${target}`); continue }
-    if (st && !o.force) { out.push(`left ${link}: it is there and not a link to ${target} (--force replaces it)`); continue }
-    if (f === 'auth.json' && !existsSync(target)) { out.push(`no ${target}: log Codex in first (codex login), then --setup again`); continue }
-    if (f === 'auth.lock' && !existsSync(target)) writeFileSync(target, '', { mode: 0o600 })
-    if (st) rmSync(link, { force: true })
-    symlinkSync(target, link)
-    out.push(`linked ${link} -> ${target}`)
+  for (const file of ['auth.json', 'auth.lock']) {
+    const dest = join(cfg.codexHome, file), source = join(cfg.authFrom, file)
+    const st = lstatSync(dest, { throwIfNoEntry: false })
+    if (st?.isFile() && st.nlink === 1 && !o.force) {
+      chmodSync(dest, 0o600)
+      out.push(`kept ${dest}`)
+      continue
+    }
+    if (file === 'auth.json' && !existsSync(source)) { out.push('source unavailable, login not installed'); continue }
+    const tmp = dest + '.' + crypto.randomUUID() + '.tmp'
+    try {
+      if (file === 'auth.lock') writeFileSync(tmp, '', { flag: 'wx', mode: 0o600 })
+      else {
+        const before = statSync(source, { bigint: true })
+        copyFileSync(source, tmp)
+        chmodSync(tmp, 0o600)
+        const after = statSync(source, { bigint: true })
+        if (before.ino !== after.ino || before.mtimeNs !== after.mtimeNs || before.size !== after.size)
+          throw new Error('source login changed during setup')
+      }
+      renameSync(tmp, dest)
+      out.push(`installed private ${file}`)
+    } finally { rmSync(tmp, { force: true }) }
   }
   // the sessions the runner has: their rollouts copied, so a thread started before the switch still resumes
   let ids: string[] = []
@@ -416,9 +428,10 @@ export function setupCodexHome(cfg: Cfg, o: { force?: boolean } = {}): string[] 
 }
 /** Codex's own home is there: its config and a login it can read */
 export function codexHomeReady(cfg: Cfg): string | null {
-  if (!cfg.codexHome) return null
+  if (cfg.engine === 'agy') return null
+  if (!cfg.codexHome) return 'Codex 需要獨立的專用目錄'
   if (!existsSync(join(cfg.codexHome, 'config.toml'))) return `Codex 的專用設定還沒建好（${cfg.codexHome}/config.toml 不在）：在 Mac mini 跑 codex-runner.ts --setup`
-  if (!existsSync(join(cfg.codexHome, 'auth.json'))) return `Codex 的專用設定沒有登入（${cfg.codexHome}/auth.json 不在或連不到）：在 Mac mini 跑 codex-runner.ts --setup`
+  if (!privateLogin(cfg)) return `Codex 的專用設定沒有登入（${cfg.codexHome}/auth.json 不在或連不到）：在 Mac mini 跑 codex-runner.ts --setup`
   return null
 }
 
@@ -551,6 +564,7 @@ export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, S
   /** The reset time is a probe deadline. Keep the episode (and the bridge's blocker) until a probe gets through. */
   walled_until?: string | null; walled_since?: string | null; walled_note?: string | null
   wall_last_at?: string | null; wall_auth?: string | null
+  verified_at?: number
   episode?: Episode
   /** Saved with the transition. A lost acknowledgement replays the exact same Onsen write. */
   wall_notices?: Array<{ to?: string; conversation_id?: string; sender: 'system:alert'; body: string; idem_key: string; sent_at: string }>
@@ -1898,6 +1912,7 @@ export class CodexRunner {
     const result = await groupProbe(this.cfg, this.childEnv(), auth, since).catch(() => 'unknown' as const)
     if (this.checking !== attempt) return
     this.checking = undefined
+    if (s.episode?.pending) { void this.resolveWall(); return }
     if (this.stopped || !this.walled() || ep !== s.episode || ep.walls !== walls || ep.blind_at
       || model !== modelIdentity(this.cfg) || loginIdentity(this.cfg) !== auth || this.busy().some(j => j.wall_probe)) return
     ep.checked_at = this.iso()
@@ -1934,7 +1949,7 @@ export class CodexRunner {
     this.closeSpanIfIdle('interrupted')
   }
   /** The refused jobs keep their claims. Restore each part of a merged run before saving the episode. */
-  private hitWall(j: Job, until: number): void {
+  private hitWall(j: Job, until: number, resetKnown: boolean): void {
     const first = !this.walled()
     const iso = new Date(until).toISOString()
     if (j.state === 'held' || j.continuation) {
@@ -1982,6 +1997,7 @@ export class CodexRunner {
       else prior.restart_job = j.id
     } else if (first) {
       const ep = newEpisode(this.cfg.agent, this.iso())
+      ep.previous = s.episode?.id
       ep.events = s.episode?.events ?? []
       s.episode = ep
       s.walled_since = ep.since
@@ -1991,6 +2007,7 @@ export class CodexRunner {
     s.wall_last_at = this.iso()
     s.wall_auth = j.run_auth === undefined ? loginIdentity(this.cfg) : j.run_auth
     s.episode!.walls++
+    s.episode!.reset = resetKnown ? until / 1000 : undefined
     const switched = this.wallDue() === 'probe_after_switch'
     if (canRotate(this.cfg, s.wall_auth)) s.episode!.pending = true
     if (!s.episode!.pending) this.tellWall(switched ? '登入已變更，立即重試。' : '')
@@ -2006,11 +2023,13 @@ export class CodexRunner {
    * The journal keeps pending=true across a restart or a lost helper response. */
   private async resolveWall(): Promise<void> {
     const s = this.state, ep = s.episode!
+    if (this.stopped) return
     if (ep.pending) {
+      if (this.busy().length || this.checking) return
       const refused = s.wall_auth
       if (this.rotating?.ep === ep && this.rotating.refused === refused) return
       const attempt = this.rotating = { ep, refused }
-      const outcome = refused ? await rotate(this.cfg, refused) : 'unknown'
+      const outcome = refused ? await rotate(this.cfg, refused, ep.reset, s.verified_at) : 'unknown'
       if (this.rotating !== attempt) return
       this.rotating = undefined
       if (this.stopped || s.episode !== ep || !this.walled()) return
@@ -2018,7 +2037,7 @@ export class CodexRunner {
       ep.pending = false
       const changed = this.wallDue() === 'probe_after_switch'
       this.tellWall(changed ? '登入已變更，立即重試。' : outcome === 'full'
-        ? '本機可用帳號的額度全滿。' : '無法確認有可用的備援帳號。')
+        ? '本機可用帳號的額度全滿。' : outcome === 'cooldown' ? '備援帳號在冷卻中，等待確認額度。' : '無法確認有可用的備援帳號。')
       this.log('info', `local account check: ${outcome}`)
       this.changed()
     }
@@ -2134,7 +2153,10 @@ export class CodexRunner {
     const busy = this.busy()
     const ep = this.state.episode
     if (wall && ep?.pending) {
-      if (this.wallDue() !== 'probe_after_switch') return
+      if (this.wallDue() !== 'probe_after_switch') {
+        if (!busy.length && !this.rotating) void this.resolveWall()
+        return
+      }
       // Another runner or an operator changed the machine login. The
       // helper rechecks the refused version before writing. Leave it to
       // finish safely but revoke its right to act on this queue.
@@ -2773,7 +2795,7 @@ export class CodexRunner {
         j.continuation = ev.session ?? j.resumed ?? undefined
         if (!j.continuation) this.hold(j, '用量中斷，找不到可接續的對話。請先核對已執行的操作，避免重做。')
       }
-      return this.hitWall(j, wall)
+      return this.hitWall(j, wall, /resets? (?:at|on|in)|try again (?:at|in)|retry in/i.test(ev.error ?? ''))
     }
     const adopted = code === null && signal === null && !j.why
     if (!j.timed_out && !signal && !j.why && (ev.ambiguous || (code === 0 && !ev.failed && (!ev.completed || !last))
@@ -2788,6 +2810,7 @@ export class CodexRunner {
     // Only a completed turn on the login and model we still use can release other jobs.
     const fresh = j.run_auth === loginIdentity(this.cfg) && j.run_model === modelIdentity(this.cfg)
     if (ok && ev.completed && fresh) {
+      this.state.verified_at = this.now() / 1000
       const ep = this.state.episode
       const same = ep && ep.id === j.run_episode && ep.walls === j.run_walls
       if (same && j.wall_probe && this.walled()) this.clearWall('ok_turn')

@@ -95,16 +95,22 @@ export function readWallState(id: WallIdentity, opts: { dir?: string; now?: numb
   // fast path: the tmux key names the file directly
   if (id.tmux) {
     const st = parse(`${wallKey(id.tmux)}.json`)
-    if (st && st.tmux === id.tmux && fresh(st)) return toState(st, wallKey(id.tmux))
+    if (st && st.writer !== 'codex-runner' && st.tmux === id.tmux && fresh(st)) return toState(st, wallKey(id.tmux))
   }
   if (!id.agent && !tdirs.length) return null
   let names: string[]
   try { names = readdirSync(dir) } catch { return null }
+  if (!id.tmux && !tdirs.length && id.agent) {
+    const key = wallKey('runner-' + id.agent)
+    const own = parse(join('runners', key + '.json'))
+    if (own?.writer === 'codex-runner' && own.agent === id.agent && own.tmux === key && fresh(own))
+      return toState(own, key)
+  }
   let best: { rank: number; upd: number; st: any; key: string } | null = null
   for (const n of names) {
     if (!n.endsWith('.json') || n.startsWith('.') || n.includes('.held-')) continue
     const st = parse(n)
-    if (!st || !fresh(st)) continue
+    if (!st || st.writer === 'codex-runner' || !fresh(st)) continue
     const rank = id.tmux && st.tmux === id.tmux ? 3
       : id.agent && st.agent === id.agent ? 2
       : tdirs.length && typeof st.transcript === 'string' && st.transcript && tdirs.includes(resolve(dirname(st.transcript))) ? 1
