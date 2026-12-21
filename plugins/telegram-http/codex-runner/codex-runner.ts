@@ -175,6 +175,10 @@ export type Cfg = {
   fork?: boolean
   /** how often the registrations are looked at (CODEX_RUNNER_WAKE_POLL_S, default 3 s) */
   wakePollMs?: number
+  /** while the account's usage limit holds, a tiny run looks whether it lifted every wallProbeMs (CODEX_RUNNER_WALL_PROBE_S, 60; 0 or off:
+   *  wait for the time Codex gave). 12-22, Chiron mesh 57181 (WO-198, as Claude members do): 12-20 23:07Z astra-master and kot-astra waited
+   *  for Codex's 12-27 00:41Z, the limit had lifted long before, 6 h 45 min stopped until someone restarted them */
+  wallProbeMs?: number
   log?:(level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
 }
 /** the #dev repo shortcuts: name → local path (Chiron mesh 13257: a shortcut, never a list that refuses the others) */
@@ -236,23 +240,25 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     devRepos: devRepos(env.CODEX_RUNNER_DEV_REPOS, home),
     devPg: (env.CODEX_RUNNER_DEV_PG || 'postgresql://postgres@127.0.0.1:55432').trim(),
     devBench: (env.CODEX_RUNNER_DEV_BENCH || '').trim().replace(/\/+$/, ''), devBenchTokens: (env.CODEX_RUNNER_DEV_BENCH_TOKENS || '').trim().replace(/\/+$/, ''),
-    keepMs: /^(0|off)$/i.test((env.CODEX_RUNNER_KEEP_H ?? '').trim()) ? 0 : num(env.CODEX_RUNNER_KEEP_H, 24) * 3_600_000,
+    // 12-22 (Chiron mesh 57181): the root is the member's home; unset is never (a sweep is turned on where it is wanted, e.g. #dev clones)
+    keepMs: /^(0|off|)$/i.test((env.CODEX_RUNNER_KEEP_H ?? '').trim()) ? 0 : num(env.CODEX_RUNNER_KEEP_H, 0) * 3_600_000,
     sweepMs: num(env.CODEX_RUNNER_SWEEP_S, 3600) * 1000,
     homeThread: THREAD_RE.test((env.CODEX_RUNNER_HOME_THREAD ?? '').trim()) ? env.CODEX_RUNNER_HOME_THREAD!.trim() : null,
-    progress: env.CODEX_RUNNER_PROGRESS === '1',
+    progress: onUnless0(env.CODEX_RUNNER_PROGRESS),          // 12-22 (Chiron mesh 57181): as a Claude member does, unless 0
     alertTo: MEMBER_NAME_RE.test((env.CODEX_RUNNER_ALERT_TO ?? '').trim()) ? env.CODEX_RUNNER_ALERT_TO!.trim() : null,
     homeThreadBad: (env.CODEX_RUNNER_HOME_THREAD ?? '').trim() && !THREAD_RE.test(env.CODEX_RUNNER_HOME_THREAD!.trim()) ? env.CODEX_RUNNER_HOME_THREAD!.trim().slice(0, 60) : null,
     reportConversation: /^[A-Za-z0-9_-]{1,64}$/.test((env.CODEX_RUNNER_REPORT_CONVERSATION ?? '').trim()) ? env.CODEX_RUNNER_REPORT_CONVERSATION!.trim() : null,
     take: switchOn(env.ONSEN_TAKE, agent),
-    mail: (env.CODEX_RUNNER_MAIL ?? '').trim() === '1',
+    mail: onUnless0(env.CODEX_RUNNER_MAIL),                  // 12-22: on unless 0 (kot-astra never had it: 9 mails never read)
     mailBad: /^(0|1)?$/.test((env.CODEX_RUNNER_MAIL ?? '').trim()) ? null : env.CODEX_RUNNER_MAIL!.trim().slice(0, 60),
     priority: (env.CODEX_RUNNER_PRIORITY ?? '').trim() === '1',
-    wake: (env.CODEX_RUNNER_WAKE ?? '').trim() === '1',
+    wake: onUnless0(env.CODEX_RUNNER_WAKE),                  // 12-22: on unless 0
     mergeCalls: (env.CODEX_RUNNER_MERGE_CALLS ?? '').trim() === '1',
     fork: (env.CODEX_RUNNER_FORK ?? '').trim() === '1',
     wallForward: MEMBER_NAME_RE.test((env.CODEX_RUNNER_WALL_FORWARD ?? '').trim()) ? env.CODEX_RUNNER_WALL_FORWARD!.trim() : null,
     wakeBad: /^(0|1)?$/.test((env.CODEX_RUNNER_WAKE ?? '').trim()) ? null : env.CODEX_RUNNER_WAKE!.trim().slice(0, 60),
     wakePollMs: Math.max(1, Math.min(60, Number(env.CODEX_RUNNER_WAKE_POLL_S) || 3)) * 1000,
+    wallProbeMs: /^(0|off)$/i.test((env.CODEX_RUNNER_WALL_PROBE_S ?? '').trim()) ? 0 : Math.max(5, num(env.CODEX_RUNNER_WALL_PROBE_S, 60)) * 1000,
     priorityBad: /^(0|1)?$/.test((env.CODEX_RUNNER_PRIORITY ?? '').trim()) ? null : env.CODEX_RUNNER_PRIORITY!.trim().slice(0, 60),
     tmuxBin: tmuxBinOf(env), tmuxRoot: ((env.CODEX_RUNNER_TMUX_ROOT ?? '').trim() || '/tmp').replace(/\/+$/, '') || '/tmp',
     model: /^[A-Za-z0-9._:-]{1,80}$/.test((env.CODEX_RUNNER_MODEL ?? '').trim()) ? env.CODEX_RUNNER_MODEL!.trim() : null,
@@ -688,6 +694,15 @@ export function usageWall(error: string | null | undefined, now: number): number
 /** CODEX_RUNNER_WALL_FORWARD: an alert the forward member gets as a Call while the limit holds (Nestor #216700: a warning has its own copy
  *  addressed to him already, a forwarded one only rang Joey twice for one event) */
 const critical = (text: unknown): boolean => /【警報\s*critical/i.test(String(text ?? ''))
+/** a folder the sweep may take (12-22, Chiron mesh 57181: it took astra-master's knowledge/lines, data/T319, data/kraken-hourly, 288/dm,
+ *  kot-astra's knowledge/lines, 263/dm, agy's 267/dm): one the runner made for one job (its .codex-runner inside), never a conversation's
+ *  folder (dm, a thread's) a member keeps working in */
+export function runnerJobFolder(d: string, name: string): boolean {
+  if (name === 'dm' || /-t-[0-9a-f]{6,}$/i.test(name)) return false
+  try { return lstatSync(join(d, '.codex-runner')).isDirectory() } catch { return false }
+}
+/** 12-22 (Chiron mesh 57181): MAIL, WAKE, PROGRESS are on unless set to 0 (a Claude member reads its mail, is woken, shows progress) */
+const onUnless0 = (v: string | undefined): boolean => /^1?$/.test((v ?? '').trim())   // anything but '', 1, 0 is off and named at start
 /** a key as a folder name */
 const folderOf = (s: string): string => s.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'conversation'
 const tail = (s: string, lines: number, chars: number): string => { const t = s.split('\n').slice(-lines).join('\n'); return t.length > chars ? '…' + t.slice(-chars) : t }
@@ -1057,8 +1072,9 @@ export class CodexRunner {
     if (this.cfg.wake) this.later(this.cfg.wakePollMs ?? 3000, () => this.wakeLoop())
     this.later(2_000, () => this.controlLoop())
     if (this.walled()) {                                            // the usage limit from before the restart: still waiting for it to lift
-      this.log('warn', `the account's usage limit: nothing starts or is taken until ${this.state.walled_until}`)
+      this.log('warn', `the account's usage limit: nothing starts or is taken until ${this.state.walled_until}${this.probes() ? ' or the minute\'s probe finds it lifted' : ''}`)
       this.later(Date.parse(this.state.walled_until!) - this.now() + 1_000, () => this.pump())
+      if (this.probes()) this.later(this.cfg.wallProbeMs!, () => void this.probeWall())
     }
   }
   // ---------------------------------------------------------------- the operator's cancel (--cancel-queued)
@@ -1183,6 +1199,7 @@ export class CodexRunner {
         for (const s of subs) {
           const d = join(top, s)
           try { if (!lstatSync(d).isDirectory()) continue } catch { continue }
+          if (!runnerJobFolder(d, s)) continue                          // 12-22 (Chiron mesh 57181): the member's own folders are never touched
           if (busy(d) || this.now() - lastUsed(d) < this.cfg.keepMs) continue
           const why = await unsavedWork(d)
           if (why.length) {
@@ -1839,6 +1856,7 @@ export class CodexRunner {
     this.save()
     this.obs.update(this.observation())
     this.later(Math.max(1_000, until - this.now() + 1_000), () => this.pump())
+    if (this.probes()) this.later(this.cfg.wallProbeMs!, () => void this.probeWall())
     if (this.cfg.wallForward) void this.forwardQueued()
     if (this.take?.canReceive) this.peek?.reset()                  // what waits in Onsen is looked at again (WALL_FORWARD takes it on)
   }
@@ -1874,6 +1892,43 @@ export class CodexRunner {
       if (!(await this.forwardOne(x.item_id!, x.caller ?? '?', x.kind === 'alert' ? 'alert' : 'call', x.call_id ?? null, x.received_at, x.own_text ?? x.text))) continue
       x.state = 'skipped'; x.why = `用量上限期間轉給 ${this.cfg.wallForward}`; this.changed(x)
     }
+  }
+  private probes(): boolean { return this.cfg.engine !== 'agy' && (this.cfg.wallProbeMs ?? 0) > 0 }
+  private probingWall = false
+  /** while walled: a tiny run (read-only, its own folder) looks whether the limit lifted; lifted: the wall goes and work starts again; still
+   *  there: the time Codex gives is kept, looked at again in wallProbeMs */
+  async probeWall(): Promise<void> {
+    if (this.stopped || !this.walled() || this.probingWall) return
+    this.probingWall = true
+    try {
+      const dir = join(this.cfg.stateDir, 'wall-probe')
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      const out = join(dir, 'events.jsonl')
+      const fd = openSync(out, 'w')
+      let child: ChildProcess
+      try {
+        child = spawn(this.cfg.codexBin, ['exec', '--skip-git-repo-check', '-s', 'read-only', '-C', dir, ...(this.cfg.model ? ['-m', this.cfg.model] : []),
+          '--json', '--', '只回 OK 兩個字（codex-runner 在看用量上限解除了沒）'], { cwd: dir, detached: true, stdio: ['ignore', fd, fd], env: this.childEnv() })
+      } finally { closeSync(fd) }
+      const code = await new Promise<number | null>(res => {
+        const t = setTimeout(() => { try { process.kill(-child.pid!, 'SIGKILL') } catch {}; res(null) }, 180_000)
+        child.on('exit', c => { clearTimeout(t); res(c) }); child.on('error', () => { clearTimeout(t); res(null) })
+      })
+      const ev = readEvents(out)
+      const wall = usageWall(ev.error, this.now())
+      if (wall) { this.state.walled_until = new Date(wall).toISOString(); this.save() }
+      else if (code === 0 && ev.completed && this.walled()) {
+        this.log('info', `the account's usage limit has lifted (the probe answered): starting again`)
+        this.state.walled_until = this.state.walled_since = this.state.walled_note = null
+        this.save()
+        this.obs.update(this.observation())
+        if (this.take?.canReceive) this.peek?.reset()
+        this.pump()
+        return
+      } else if (this.walled()) this.log('warn', `usage-limit probe: exit ${code}${ev.error ? `: ${cut(ev.error, 160)}` : ''}; looked at again in ${dur(this.cfg.wallProbeMs!)}`)
+    } catch (e) { this.log('warn', `usage-limit probe: ${e}`) }
+    finally { this.probingWall = false }
+    if (this.walled() && !this.stopped) this.later(this.cfg.wallProbeMs!, () => void this.probeWall())
   }
   /** before walled_until nothing starts and nothing new is taken */
   walled(): boolean {

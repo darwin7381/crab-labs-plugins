@@ -372,7 +372,7 @@ function setup(over: Partial<Cfg> = {}, o?: FakeOnsen): { onsen: FakeOnsen; cfg:
   const cfg: Cfg = { ...configFromEnv({ HOME: dir, CODEX_RUNNER_ENGINE: over.engine }), agyBin: join(import.meta.dir, 'fake-agy.ts'),
     tmuxBin: fakeTmux, tmuxRoot: join(dir, 'tmuxroot'), base: onsen.base, credentialFile: join(dir, 'cred'), host: 'macmini', root: join(dir, 'onsen-codex'),
     stateDir: join(dir, 'onsen-codex', '.runner'), logFile: join(dir, 'runner.log'), codexBin: FAKE, waitS: 1, retryMs: 150, adoptPollMs: 100,
-    lookupDelayMs: 200, heartbeatMs: 300, declareRetryMs: 100, log: (l, m) => { log.push(`${l} ${m}`) }, ...over }
+    lookupDelayMs: 200, heartbeatMs: 300, declareRetryMs: 100, log: (l, m) => { log.push(`${l} ${m}`) }, mail: false, wake: false, progress: false, wallProbeMs: 0, ...over }
   if (cfg.codexHome && !('codexHome' in over)) {                              // Codex's own home, as --setup leaves it (a stand-in login)
     mkdirSync(cfg.childHome!, { recursive: true })
     writeFileSync(join(cfg.codexHome, 'config.toml'), cleanConfig(''))
@@ -1695,12 +1695,15 @@ describe('finished folders and what outlived a job', () => {
     const gone = mk('162/call-1', 30), recent = mk('162/call-2', 2), busy = mk('172/call-3', 30), alone = mk('173/call-4', 48)
     const unsaved = mk('172/call-5', 30)
     g(unsaved, 'init', '-q', 'repo'); writeFileSync(join(unsaved, 'repo', 'f'), 'x'); g(join(unsaved, 'repo'), 'add', 'f'); g(join(unsaved, 'repo'), 'commit', '-qm', 'f'); old(unsaved, 30)
+    // 12-22 (Chiron mesh 57181): the member's own folders (no .codex-runner inside) and a conversation's folders (dm, a thread's) are never taken
+    const own = ['knowledge/lines', 'data/T319'].map(rel => { const p = join(cfg.root, rel); mkdirSync(p, { recursive: true }); writeFileSync(join(p, 'f.md'), 'x'); old(p, 100); return p })
+    const convs = [mk('288/dm', 100), mk('mail-epeius/astra-master-t-9d4cc6f2f0ac', 100)]
     mkdirSync(cfg.stateDir, { recursive: true }); writeFileSync(join(cfg.stateDir, 'state.json'), '{}')
     r.state.jobs.push({ id: 'jx', source: 'call', key: 't:x', text: '', attachments: [], state: 'queued', received_at: new Date().toISOString(), dir: busy })
     const a = await r.sweepFolders()
     expect(a.removed.sort()).toEqual([alone, gone].sort())
     expect(a.kept).toEqual([unsaved])
-    for (const p of [recent, busy, unsaved, cfg.stateDir]) expect(existsSync(p)).toBe(true)
+    for (const p of [recent, busy, unsaved, cfg.stateDir, ...own, ...convs]) expect(existsSync(p)).toBe(true)
     expect(existsSync(join(cfg.root, '173'))).toBe(false)               // its last folder went, so did it
     expect(log.filter(l => l.includes(`folder ${unsaved} kept`))).toHaveLength(1)
     expect(log.filter(l => l.includes(`folder ${unsaved} kept`))[0]).toContain('on no remote')
@@ -1710,6 +1713,16 @@ describe('finished folders and what outlived a job', () => {
     const off = runner({ ...cfg, keepMs: 0 })
     old(recent, 100)
     expect((await off.sweepFolders()).removed).toEqual([])
+  })
+  test('12-22 (Chiron mesh 57181): MAIL, WAKE, PROGRESS on unless 0; the sweep off unless set; the usage-limit probe every minute unless 0', () => {
+    const d = configFromEnv({ HOME: '/x' })
+    expect([d.mail, d.wake, d.progress]).toEqual([true, true, true])
+    expect(d.keepMs).toBe(0)
+    expect(d.wallProbeMs).toBe(60_000)
+    const o = configFromEnv({ HOME: '/x', CODEX_RUNNER_MAIL: '0', CODEX_RUNNER_WAKE: '0', CODEX_RUNNER_PROGRESS: '0', CODEX_RUNNER_KEEP_H: '24', CODEX_RUNNER_WALL_PROBE_S: 'off' })
+    expect([o.mail, o.wake, o.progress]).toEqual([false, false, false])
+    expect(o.keepMs).toBe(24 * 3_600_000)
+    expect(o.wallProbeMs).toBe(0)
   })
   test('a process a job left behind outside its group gets SIGTERM after the job ends', async () => {
     const { onsen, cfg, log } = setup({ killGraceMs: 200 })
@@ -2348,6 +2361,25 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     expect(checkObservation(Object.fromEntries(Object.entries(ob).filter(([k]) => k !== 'connector' && k !== 'held_item_ids')) as any)).toEqual([])
   }, 30_000)
 
+  test('12-22 (Chiron mesh 57181, WO-198): while walled a probe looks every wallProbeMs; once the account answers again the wall goes and the waiting Call runs (not at the time Codex gave)', async () => {
+    const H = 'codex#t-0a0b0c0d'
+    const { onsen, cfg, codexLog } = take({ homeThread: H, mergeCalls: true, wallProbeMs: 400 })
+    writeFileSync(join(cfg.codexHome!, 'LIMIT'), '')                           // the account is at its limit
+    onsen.mode = 'take'
+    onsen.call('891', 'nestor', 8910)
+    const c1 = onsen.addItem('call', { text: '撞額度時進來的', msg_id: 8910 }, { from: 'nestor', call_id: '891' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => !!r.state.walled_until, 10_000, 'the wall')
+    await until(() => codexLog().filter(x => x.ev === 'start').length >= 3, 10_000, 'two probes')
+    expect(codexLog().filter(x => x.ev === 'start').slice(1).every(x => x.text.includes('用量上限'))).toBe(true)
+    expect(r.walled()).toBe(true)
+    rmSync(join(cfg.codexHome!, 'LIMIT'))                                        // it lifted (long before 2099)
+    await until(settled(onsen, c1), 10_000, 'the Call ran')
+    expect(r.state.walled_until).toBeNull()
+    expect(onsen.sends.some(x => x.to === 'nestor' && x.payload.reply_to_id === 8910)).toBe(true)
+  }, 30_000)
+
   test('CODEX_RUNNER_WALL_FORWARD: while walled, a Call and an alert sent here go to the forward member (original recipient, sender, Call named), the originals settled; the first run after reads the list', async () => {
     const H = 'codex#t-0a0b0c0d'
     const { onsen, cfg, codexLog } = take({ max: 2, homeThread: H, priority: true, mergeCalls: true, wallForward: 'nestor' })
@@ -2400,7 +2432,7 @@ describe('CODEX_RUNNER_PRIORITY=1 (12-21, Mnemosyne #216416/#216417: Nestor\'s C
     const t0 = Date.now()
     const c2 = onsen.addItem('call', { text: '放行令', msg_id: 8720 }, { from: 'nestor', call_id: '872' })
     const a1 = onsen.addItem('alert', { text: alert(701, 'gm', 'n', 'c').replace('warning', 'critical') }, { from: 'alert-dispatcher', call_id: '873' })
-    await until(() => codexLog().filter((x: any) => x.ev === 'start').length === 2, 5_000, 'the fork started while the first still runs')
+    await until(() => codexLog().filter((x: any) => x.ev === 'start').length >= 2, 5_000, 'the fork started while the first still runs')   // (6b93206f: the alert may get a fork of its own)
     expect(Date.now() - t0).toBeLessThan(5_000)
     const fork = codexLog().filter((x: any) => x.ev === 'start')[1]
     const first = codexLog().filter((x: any) => x.ev === 'start')[0]
@@ -2465,7 +2497,8 @@ describe('CODEX_RUNNER_WAKE=1 (12-21, Nestor mesh 55048; Joey TG nestor:17576/17
 
   test('the setting; durations', () => {
     expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_WAKE: '1' }).wake).toBe(true)
-    expect(configFromEnv({ HOME: '/x' }).wake).toBe(false)
+    expect(configFromEnv({ HOME: '/x' }).wake).toBe(true)                      // 12-22 (Chiron mesh 57181): on unless 0
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_WAKE: '0' }).wake).toBe(false)
     expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_WAKE: 'on' })).toMatchObject({ wake: false, wakeBad: 'on' })
     expect([parseDuration('90s'), parseDuration('15m'), parseDuration('2h'), parseDuration('30'), parseDuration('48h'), parseDuration('soon')]).toEqual([90, 900, 7200, 30, 86400, null])
   })
@@ -2603,7 +2636,7 @@ describe('WO-240: a mail on take (CODEX_RUNNER_MAIL=1; Joey TG mnemosyne:302: th
 
   test('the setting: 1 is on; unset and 0 are today\'s (the mail left waiting, said once); anything else is off, named once at start', async () => {
     expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_MAIL: '1' })).toMatchObject({ mail: true, mailBad: null })
-    expect(configFromEnv({ HOME: '/x' })).toMatchObject({ mail: false, mailBad: null })
+    expect(configFromEnv({ HOME: '/x' })).toMatchObject({ mail: true, mailBad: null })           // 12-22 (Chiron mesh 57181): on unless 0
     expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_MAIL: '0' })).toMatchObject({ mail: false, mailBad: null })
     expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_MAIL: 'on' })).toMatchObject({ mail: false, mailBad: 'on' })
     const { onsen, cfg, log, codexLog } = setup({ take: true, takeRecheckMs: 150, mailBad: 'on' })
