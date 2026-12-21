@@ -85,7 +85,9 @@ export function providerReset(error: string | null | undefined, now: number): nu
 /** Only metadata crosses the process boundary. The local swap command compares the same tuple under its lock. */
 export function loginIdentity(cfg: Cfg): string | null {
   const path = cfg.engine === 'codex' ? join(cfg.codexHome ?? cfg.inheritedHome,'auth.json')
-    : cfg.agyLoginFile ?? join(cfg.runnerHome,'.gemini','antigravity-cli','antigravity-oauth-token')
+    : cfg.agyLoginFile ?? (existsSync(join(cfg.runnerHome,'.gemini','antigravity-cli','antigravity-oauth-token'))
+      ? join(cfg.runnerHome,'.gemini','antigravity-cli','antigravity-oauth-token')
+      : join(cfg.runnerHome,'.gemini','antigravity-unified-session'))
   try {
     const raw = readFileSync(path)
     const email = account(raw)

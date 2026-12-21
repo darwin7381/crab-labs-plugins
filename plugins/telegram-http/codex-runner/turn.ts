@@ -2,6 +2,10 @@
 // facts. Parse them identically for live runs, recovery and scratch probes.
 import { failureText, usageWall } from './runner-wall.ts'
 
+export function invalidLoginMessage(text: string) {
+  return /^(?:ERROR:\s*)?(?:HTTP 401\b|unexpected status 401\b|Your refresh token (?:has expired|could not be refreshed)|Please (?:log|sign) in again|invalid_grant\b|refresh_token_reused\b)/im.test(text)
+}
+
 export function turnEvidence(engine: 'codex' | 'agy', text: string) {
   let session: string | null = null, answer = '', error: string | null = null
   let success = false, failed = false, started = false, tool = false, uncertain = false
@@ -16,7 +20,7 @@ export function turnEvidence(engine: 'codex' | 'agy', text: string) {
     const next = failureText(e)
     invalidLogin ||= [e?.code, e?.status, e?.error?.code, e?.error?.status].some(v =>
       /^(401|invalid_grant|token_expired|refresh_token_reused|invalid_token|unauthorized|authentication_error)$/i.test(String(v)))
-      || /^(?:HTTP 401\b|Your refresh token (?:has expired|could not be refreshed)|Please (?:log|sign) in again)/i.test(next)
+      || invalidLoginMessage(next)
     if (!error || !usageWall(error, 0) || (usageWall(next, 0) && /retry in|try again|resets? (at|on|in)/i.test(next)))
       error = next || 'turn failed'
     failed ||= terminal

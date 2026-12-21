@@ -60,8 +60,8 @@ import { personCanProbe, wallKey } from '../usage-wall.ts'
 import { groupProbe } from './group-probe.ts'
 import { installProfile, installSessions, resumeProof, sessionHistory } from './profile.ts'
 import { exclusive } from './locks.ts'
-import { turnEvidence } from './turn.ts'
-import { effectiveModel, fingerprint, canRotate, privateHome, privateLogin, modelIdentity, rotate, loginIdentity, newEpisode, publishWall, recordTransition, startupWall, usageWall, providerReset, type Episode } from './runner-wall.ts'
+import { invalidLoginMessage, turnEvidence } from './turn.ts'
+import { effectiveModel, fingerprint, canRotate, privateHome, privateLogin, modelIdentity, rotate, loginIdentity, loginVersion, newEpisode, publishWall, recordTransition, startupWall, usageWall, providerReset, type Episode } from './runner-wall.ts'
 export { usageWall } from './runner-wall.ts'
 import { agyArgv, readAgyEvents } from './agy.ts'
 import { readRegs, writeReg, type WakeReg } from './codex-wake.ts'
@@ -176,7 +176,7 @@ export type Cfg = {
   wallForward?: string | null
   /** CODEX_RUNNER_WALL_PROBE_S: retry one waiting job this long after the last usage refusal. */
   wallProbeMs: number
-  wallDir: string; swapTool: string; agyLoginFile?: string
+  wallDir: string; swapTool: string; profileTool: string; agyLoginFile?: string
   runnerHome: string; inheritedHome: string
   /** how often the registrations are looked at (CODEX_RUNNER_WAKE_POLL_S, default 3 s) */
   wakePollMs?: number
@@ -261,6 +261,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     wallProbeMs: num(env.CODEX_RUNNER_WALL_PROBE_S, 60) * 1000,
     runnerHome: home, inheritedHome: env.CODEX_HOME || join(home, '.codex'),
     wallDir: env.USAGE_WALL_DIR?.trim() || join(home, '.claude', 'usage-wall'),
+    profileTool: env.CODEX_RUNNER_PROFILE_TOOL ?? join(home, '.claude', 'tools', 'codex-swap.py'),
     swapTool: env.CODEX_RUNNER_SWAP_TOOL ?? join(home, '.claude', 'tools', 'codex-swap.py'),
     agyLoginFile: env.CODEX_RUNNER_AGY_LOGIN_FILE,
     wakeBad: /^(0|1)?$/.test((env.CODEX_RUNNER_WAKE ?? '').trim()) ? null : env.CODEX_RUNNER_WAKE!.trim().slice(0, 60),
@@ -545,6 +546,8 @@ export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, S
   walled_until?: string | null; walled_since?: string | null; walled_note?: string | null
   wall_last_at?: string | null; wall_auth?: string | null
   generation?: number; verified_at?: number; verified_model?: string; verified_account?: string | null
+  observed_login?: string | null
+  login_check?: { id: string; since: string; job?: string; failed?: boolean; repaired?: boolean; next?: number }
   published_episode?: string
   episode?: Episode
   /** Saved with the transition. A lost acknowledgement replays the exact same Onsen write. */
@@ -952,6 +955,8 @@ export class CodexRunner {
   private wallTimer?: ReturnType<typeof setTimeout>
   private storageFailed = false
   private sendingWallNotices = false
+  private profileStamp?: string
+  private checkingLogin = false
   private rotating?: { ep: Episode; refused: State['wall_auth'] }
   private checking?: { ep: Episode; auth: string | null; model: string | null; walls: number }
   private deferred = new Set<string>()
@@ -987,6 +992,7 @@ export class CodexRunner {
     this.onsen = new Onsen(cfg.base, cfg.credentialFile, (l, m) => this.log(l, m))
     mkdirSync(cfg.stateDir, { recursive: true, mode: 0o700 })
     this.state = this.load()
+    this.state.observed_login ??= loginIdentity(cfg)
     this.restoreEpisode()
     this.inbox = new OnsenInbox({ file: join(cfg.stateDir, 'onsen-inbox.json'), log: (l, m) => this.log(l, m) })
     this.puller = new OnsenPuller({ req: (m, p, b, t) => this.onsen.req(m, p, b, t), base: cfg.base, inbox: this.inbox, host: cfg.host,
@@ -1092,6 +1098,7 @@ export class CodexRunner {
     if (this.cfg.wake) this.installWake()
     this.recover()
     this.wallHeartbeat()
+    this.later(2000, () => this.pollProfiles())
     void this.flushWallNotices()
     if (this.take) {
       // WO-212: Onsen says which path this member is on (the daemons' probe); the pull starts only on its explicit pull answer
@@ -1543,6 +1550,7 @@ export class CodexRunner {
   /** Both pull and take go through here once per new item. A refused job or a renewed claim never comes back as fresh input. */
   private enqueue(j: Job, itemId?: string): void {
     this.fromItem(j, itemId)
+    if (this.state.login_check) delete this.state.login_check.next
     if (this.walled() && this.state.episode) this.state.episode.expedite = true
     this.state.jobs.push(j)
   }
@@ -1963,7 +1971,7 @@ export class CodexRunner {
    * confirms an already opened episode for notification and blind tracking. */
   private async checkGroup(): Promise<void> {
     const s = this.state, ep = s.episode
-    if (this.stopped || !ep || !this.walled() || this.checking || this.rotating) return
+    if (this.stopped || !ep || !this.walled() || this.checking || this.rotating || this.checkingLogin || s.login_check) return
     const spec = this.probeTarget(), auth = loginIdentity(this.cfg), walls = ep.walls
     const changed = auth !== s.wall_auth || (ep.model_key && spec.id !== ep.model_key)
     const blind = !!ep.blind_at && !ep.expedite && !changed && this.wallDue() !== 'probe_after_reset'
@@ -1977,6 +1985,11 @@ export class CodexRunner {
     if (this.stopped || !this.walled()) return
     if (ep !== s.episode || walls !== ep.walls || auth !== loginIdentity(this.cfg)
         || spec.revision !== this.probeTarget().revision) { this.pump(); return }
+    if (result === 'invalid_login') {
+      this.invalidLogin(ep.refused_job)
+      this.pump()
+      return
+    }
     if (changed) ep.reset = undefined
     s.wall_auth = auth
     ep.model_key = spec.id
@@ -2118,6 +2131,7 @@ export class CodexRunner {
     const s = this.state, ep = s.episode!
     if (this.stopped || !this.save()) return
     if (ep.pending) {
+      if (s.login_check || this.checkingLogin) return
       if (this.state.jobs.some(j => j.state === 'starting' || j.state === 'running') || this.checking) return
       const refused = s.wall_auth
       if (this.rotating?.ep === ep && this.rotating.refused === refused) return
@@ -2152,6 +2166,7 @@ export class CodexRunner {
   private clearWall(by: 'ok_turn' | 'probe_retry'): void {
     const s = this.state, ep = s.episode!
     this.log('info', `usage limit lifted (${by})`)
+    s.observed_login = loginIdentity(this.cfg)
     ep.cleared_by = by
     ep.cleared_at = this.iso()
     ep.confirmed_at = by === 'ok_turn' ? ep.cleared_at : undefined
@@ -2369,8 +2384,108 @@ export class CodexRunner {
     return this.state.jobs.find(x => x !== j && x.key === j.key &&
       (x.state === 'held' || (x.state === 'queued' && (x.interrupted || x.continuation))))
   }
+  private pollProfiles() {
+    this.pump()
+    this.later(2000, () => this.pollProfiles())
+  }
+
+  // These two helper commands only perform bounded local file operations.
+  // They never select a spare or make an RPC. The helper rechecks .jobs.lock.
+  private profileCommand(command: 'sync-runner' | 'restore-runner'): string {
+    const c = this.cfg
+    if (!c.profileTool || !existsSync(c.profileTool) || !privateLogin(c)) return 'unknown'
+    const arg = command === 'sync-runner' ? c.agent : loginVersion(c)
+    if (!arg) return 'unknown'
+    try {
+      const child = spawnSync('python3', ['-I','-B',c.profileTool,command,c.codexHome!,arg], {
+        cwd:c.runnerHome, env:{HOME:c.runnerHome,PATH:process.env.PATH}, timeout:2500,
+        encoding:'utf8', maxBuffer:4096 })
+      if (child.status === 0) return JSON.parse(child.stdout).status
+    } catch {}
+    return 'unknown'
+  }
+
+  private invalidLogin(job?: string) {
+    const s = this.state
+    const check = s.login_check ??= { id:crypto.randomUUID(), since:this.iso(), job }
+    if (check.failed) return
+    check.failed = true
+    delete check.next
+    const owner = this.cfg.owner ?? this.cfg.rowSetting?.('ONSEN_OWNER')?.trim()
+    const body = this.cfg.agent + ' 的 ' + this.name + ' 登入失效。已暫停工作。' +
+      (this.cfg.engine === 'codex' ? '將從帳號庫重取同一帳號一次，若仍失效，請更新帳號庫並重新登入。' : '請重新登入。')
+    this.log('warn',body)
+    if ((owner && MEMBER_NAME_RE.test(owner)) || this.cfg.reportConversation) {
+      ;(s.wall_notices ??= []).push({ ...(owner && MEMBER_NAME_RE.test(owner) ? {to:owner} : {conversation_id:this.cfg.reportConversation!}),
+        sender:'system:alert', body, idem_key:'runner:login:' + this.cfg.agent + ':' + check.id, sent_at:this.iso() })
+    }
+    this.changed()
+    void this.flushWallNotices()
+  }
+
+  private profileReady(): boolean {
+    const c = this.cfg, s = this.state
+    if (this.checkingLogin) return false
+    const active = this.checking || this.rotating || s.jobs.some(j => j.state === 'starting' || j.state === 'running')
+    let auth = loginIdentity(c)
+    if (c.engine === 'codex' && c.profileTool && existsSync(c.profileTool) && privateLogin(c)) {
+      const generation = statSync(join(c.runnerHome,'.codex-accounts','.machine.json'),{throwIfNoEntry:false,bigint:true})
+      const stamp = [generation?.ino, generation?.ctimeNs, auth].join('/')
+      if (this.profileStamp !== stamp) {
+        if (active && this.profileStamp !== undefined) return false
+        if (!active) {
+          const status = this.profileCommand('sync-runner')
+          if (status === 'busy') return false
+          if (status === 'switched' || status === 'current') this.profileStamp = stamp
+          auth = loginIdentity(c)
+        }
+      }
+    }
+    if (auth && auth !== s.observed_login) {
+      if (this.rotating && this.rotating.refused !== auth) {
+        this.rotating.ep.pending = false
+        this.rotating = undefined
+        this.tellWall('登入已變更，先確認新帳號。')
+      }
+      s.observed_login = auth
+      s.login_check = this.walled() ? undefined : {id:crypto.randomUUID(), since:this.iso()}
+      if (!this.save()) return false
+    }
+    const check = s.login_check
+    if (!check) return true
+    if (active || (check.next && check.next > this.now())) return false
+    if (check.failed && !check.repaired && c.engine === 'codex') {
+      check.repaired = true
+      if (!this.save()) return false
+      const result = this.profileCommand('restore-runner')
+      if (result === 'busy') {
+        check.repaired = false
+        this.save()
+        return false
+      }
+      this.log('info', result === 'restored' ? '已取回同一帳號，等待試探。' : '未能取回同一帳號，請核對帳號庫。')
+    }
+    const j = s.jobs.find(j => j.id === check.job) ?? s.jobs.find(j => j.state === 'queued')
+    check.next = this.now() + c.wallProbeMs
+    if (!this.save()) return false
+    this.checkingLogin = true
+    void groupProbe(c,this.childEnv(),auth,0,j?.dir ?? c.root,!!j?.dev).catch(() => 'unknown').then(result => {
+      this.checkingLogin = false
+      if (this.stopped || s.login_check !== check) return
+      if (auth === loginIdentity(c)) {
+        if (result === 'ok') {
+          delete s.login_check
+          if (this.walled() && s.episode) s.episode.expedite = true
+        } else if (result === 'invalid_login') this.invalidLogin(j?.id)
+      }
+      this.changed()
+      this.pump()
+    })
+    return false
+  }
+
   pump(): void {
-    if (this.stopped) return
+    if (this.stopped || !this.profileReady()) return
     const ep = this.state.episode
     if (this.walled()) {
       if (!ep || codexHomeReady(this.cfg)) return
@@ -2861,8 +2976,8 @@ export class CodexRunner {
     const text = j.continuation ? '上次因用量上限中斷。先檢查已完成的操作與結果，不要重做，接著完成未做完的部分。若無法確認，請先回報。'
       : [...brief, ...body, ...(j.notes?.length ? ['', ...j.notes.map(n => `（${n}）`)] : [])].join('\n')
     const effort = j.dev ? this.cfg.devEffort ?? this.cfg.effort : this.cfg.effort     // Chiron #200750: #dev at max, the rest as set
-    if (this.cfg.engine === 'agy') return agyArgv(j.dir!, j.resumed ?? null, this.cfg.model, effort, text, j.continuation ? [] : j.images ?? [], this.cfg.sandbox === 'danger-full-access')
     const spec = effectiveModel(this.cfg,j.dir,!!j.dev)
+    if (this.cfg.engine === 'agy') return agyArgv(j.dir!, j.resumed ?? null, spec.model, spec.effort, text, j.continuation ? [] : j.images ?? [], this.cfg.sandbox === 'danger-full-access')
     const model = [...(spec.valid && spec.model ? ['-m', spec.model] : []),
       ...(spec.valid && spec.provider ? ['-c','model_provider='+JSON.stringify(spec.provider)] : []), ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : []),
       ...(j.dev ? ['-c', 'sandbox_workspace_write.network_access=true'] : [])]   // #dev: 127.0.0.1 and the throwaway PG (it opens the internet too)
@@ -2886,7 +3001,7 @@ export class CodexRunner {
   childEnv(j?: Job): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = {}
     for (const [k, v] of Object.entries(process.env)) if (!/^(CODEX_RUNNER_|ONSEN_)/.test(k)) env[k] = v
-    if (this.cfg.engine === 'agy') delete env.CODEX_HOME
+    if (this.cfg.engine === 'agy') { delete env.CODEX_HOME; env.HOME = this.cfg.runnerHome }
     else if (this.cfg.codexHome && this.cfg.childHome) { env.CODEX_HOME = this.cfg.codexHome; env.HOME = this.cfg.childHome }
     if (j) {                                                     // its own tmux (Chiron mesh 14825): see tmuxShim
       const label = tmuxLabel(this.cfg.agent, j.id), dir = this.tmuxDir(j)
@@ -3009,7 +3124,7 @@ export class CodexRunner {
         this.changed(j)
         if (this.stopped) return abort()
         // The journal fsync may have used up a short lease.
-        if (!valid() || !ownsProcess(j) || this.walled()) {
+        if (!valid() || !ownsProcess(j) || this.walled() || this.state.login_check || this.state.observed_login !== j.run_auth) {
           this.procs.delete(j.id)
           if (j.continuation) {
             this.hold(j,'放行時租約失效，請核對接續狀態。')
@@ -3154,6 +3269,21 @@ export class CodexRunner {
           || !!j.why || (code !== null && code !== 0))) || (j.resumed && ev.session && ev.session !== j.resumed)
         || (ev.effects === 'used' && !ev.terminal && !j.timed_out)) {
       this.hold(j, '無法確認 CLI 已接續原本的對話，請核對先前操作與執行結果。')
+      this.changed(j)
+      this.pump()
+      return
+    }
+    if (ev.invalidLogin || (!ev.started && !ev.completed && code !== 0 && invalidLoginMessage(startup))) {
+      if (j.run_auth === loginIdentity(this.cfg)) this.invalidLogin(j.id)
+      j.interrupted = true
+      if (ev.effects !== 'none') this.bindContinuation(j,ev.session)
+      if (ev.ambiguous || (ev.effects !== 'none' && !this.canContinue(j))) {
+        this.hold(j,'登入中斷，無法確認原對話或已執行的操作，請核對。')
+      } else {
+        j.state = 'queued'
+        j.ended_at = undefined
+        j.progress_sent = undefined
+      }
       this.changed(j)
       this.pump()
       return
@@ -3867,6 +3997,8 @@ export class CodexRunner {
         doing: run ? { kind: 'tool', tool: this.cfg.engine === 'agy' ? 'agy -p' : TOOL, since: s.span!.started_at } : null,
         blockers: [...held.map(j => ({ id:'review-' + j.id, reason:'other', since:j.updated_at ?? j.received_at,
           until:null,menu_kind:null,assignee:null,action_id:null,summary:j.id + ' 等待主人核對' })),
+          ...(s.login_check ? [{ id:'login', reason:'other', since:s.login_check.since, until:null,menu_kind:null,assignee:null,
+            action_id:null,summary:s.login_check.failed ? '登入失效，等待核對' : '等待新登入試探' }] : []),
           ...(this.walled() ? [{ id: 'usage_limit', reason: 'usage_limit', since: s.walled_since ?? reported, until: s.walled_until!, menu_kind: null, assignee: null, action_id: null,
           summary: '用量到上限，換登入、新訊息或定時重試' }] : [])], last_turn: s.last_turn }],
       background: { agents: 0, shells: 0, tasks: busy.length, monitors: 0, ...(sendJobs ? { agent_details: jobRows(s.jobs, this.now(), detail) } : {}) },

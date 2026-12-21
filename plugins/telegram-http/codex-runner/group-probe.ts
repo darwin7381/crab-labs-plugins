@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { turnEvidence } from './turn.ts'
+import { invalidLoginMessage, turnEvidence } from './turn.ts'
 import { agyArgv, agyEvents } from './agy.ts'
 import type { Cfg } from './codex-runner.ts'
 import { effectiveModel, loginIdentity, loginVersion, startupWall, usageWall } from './runner-wall.ts'
@@ -16,7 +16,7 @@ const pending = new Map<string, Promise<Outcome>>()
 
 export function probeResult(engine: Cfg['engine'], lines: string, cleanExit: boolean, stderr = ''): Outcome {
   const ev = engine === 'agy' ? agyEvents(lines) : turnEvidence('codex', lines)
-  if (ev.invalidLogin) return 'invalid_login'
+  if (ev.invalidLogin || (!cleanExit && !ev.started && invalidLoginMessage(stderr))) return 'invalid_login'
   if (ev.ambiguous) return 'unknown'
   if (usageWall(ev.error, 0) || (!cleanExit && !ev.session && !ev.started && !ev.completed && startupWall(stderr, 0))) return 'walled'
   return cleanExit && ev.effects !== 'used' && ev.completed && /^ok[.!]?$/i.test(ev.answer) ? 'ok' : 'unknown'
