@@ -60,7 +60,7 @@ import { personCanProbe } from '../usage-wall.ts'
 import { groupProbe } from './group-probe.ts'
 import { exclusive } from './locks.ts'
 import { turnEvidence } from './turn.ts'
-import { canRotate, privateHome, privateLogin, modelIdentity, rotate, loginIdentity, newEpisode, publishWall, recordTransition, startupWall, usageWall, providerReset, type Episode } from './runner-wall.ts'
+import { fingerprint, canRotate, privateHome, privateLogin, modelIdentity, rotate, loginIdentity, newEpisode, publishWall, recordTransition, startupWall, usageWall, providerReset, type Episode } from './runner-wall.ts'
 export { usageWall } from './runner-wall.ts'
 import { agyArgv, readAgyEvents } from './agy.ts'
 import { readRegs, writeReg, type WakeReg } from './codex-wake.ts'
@@ -575,7 +575,7 @@ export type Job = {
 export type Sess = { dir: string; conversation_id: string | null; session_id: string | null; runs: number; thread: string | null; first_number: number | null }
 type Forward = {
   item_id: string; call_id: string | null; job?: string; to: string; dedupe: string
-  from: string; kind: string; until: string; body: string; line: string; receipt?: string
+  from: string; kind: string; until: string; body: string; line: string; receipt?: string; header?: string
 }
 export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, Sess>; says: string[]
   span: { id: string; started_at: string; trigger: any } | null; last_turn: { id: string; outcome: 'done' | 'failed' | 'interrupted'; ended_at: string } | null
@@ -1346,6 +1346,9 @@ export class CodexRunner {
     const key = itemKey(it)
     const p = (it.payload ?? {}) as Record<string, any>
     const callId = (it as any).call_id != null ? String((it as any).call_id) : null
+    // A direct alert may have no job at all. A different connector may
+    // have no journal. Both consult the same immutable Item event first.
+    if (callId && await this.adoptForward(callId, itemId, String(p.text ?? ''))) return 'duplicate'
     // WO-212: an Item for what the pull already made a job of (a switch with that job still open): the job keeps going and reports the Item
     if (key && (this.state.jobs.some(j => j.inbox_key === key) ||
         (this.inbox.seen(key) && (!callId || this.state.jobs.some(j => j.call_id === callId || j.answer_to === callId))))) {
@@ -1672,6 +1675,7 @@ export class CodexRunner {
     this.onTake = false
     if (!this.legacyOn) this.log('info', `onsen: ${this.cfg.agent} is on pull: the inbox pull and the forms inbox run as before`)
     this.legacyOn = true
+    this.retryForwards()
     this.startForms()
     if (this.pullerStopping) { void this.pullerStopping.then(() => { if (this.legacyOn && !this.stopped) this.puller.start() }); return }
     this.puller.start()
@@ -2225,6 +2229,64 @@ export class CodexRunner {
       }
     } finally { this.sendingWallNotices = false }
   }
+  private async forwardMarker(id: string, call: string) {
+    const r = await this.onsen.req('GET', '/v1/items/' + encodeURIComponent(id), undefined, 5000)
+    const row = r?.json?.data
+    if (r?.status !== 200 || row?.id !== id || row.member !== this.cfg.agent ||
+        (row.call_id && String(row.call_id) !== call) || !Array.isArray(row.events)) throw Error('cannot verify Item history')
+    const entry = row.events.find((e: any) => e.kind === 'background' && e.note?.startsWith('runner-forward/1 '))
+    if (!entry) return null
+    const m = JSON.parse(entry.note.slice('runner-forward/1 '.length))
+    if (m.member !== this.cfg.agent || m.call !== call || m.key !== 'wall-forward:' + id ||
+        !MEMBER_NAME_RE.test(m.to) || typeof m.header !== 'string') throw Error('conflicting forward intent')
+    return m
+  }
+
+  private async adoptForward(call: string, item: string | undefined, text: string): Promise<boolean> {
+    const local = Object.values(this.state.forwards ?? {}).find(x => x.call_id === call)
+    if (local) { await this.reconcile(local); return true }
+    if (this.state.wall_forwarded?.some(x => x.call_id === call)) return true
+    if (!item) {
+      // The original queued Call event names the inbox row as cm<item-id>.
+      const c = await this.callRecord(call)
+      if (!c) throw Error('cannot verify Call')
+      if (c.caller === this.cfg.agent) return false
+      const source = c.events?.find((e: any) => e.state === 'queued' && e.message_id)
+      item = /^cm([0-9]+)$/.exec(source?.message_id ?? '')?.[1]
+      if (!item) return false
+    }
+    const m = await this.forwardMarker(item, call)
+    if (!m) return false
+    const body = cut(m.header + text, SEND_TEXT_MAX)
+    if (fingerprint(body) !== m.hash) throw Error('forwarded text has changed, needs review')
+    const intent: Forward = { item_id:item, call_id:call, to:m.to, from:m.from, kind:m.kind, until:m.until,
+      header:m.header, dedupe:m.key, body, line:cut(text.split('\n')[0] ?? '',120) }
+    ;(this.state.forwards ??= {})[item] = intent
+    if (!this.save()) throw Error('cannot save forward')
+    await this.reconcile(intent)
+    return true
+  }
+
+  private async publishForward(intent: Forward): Promise<boolean> {
+    const {item_id:id, call_id:call, dedupe:key, header, to, from, kind, until, body} = intent
+    if (!call) return false
+    const hash = fingerprint(body)
+    let marker = await this.forwardMarker(id, call)
+    if (!marker && this.take?.canReceive) {
+      const claim = this.items.rec(id)?.claim
+      if (!claim || !await this.authorized([intent])) return false
+      const note = 'runner-forward/1 ' + JSON.stringify({member:this.cfg.agent, call, key, to, from, kind, until,
+        header:header ?? body.slice(0,body.indexOf('\n\n')+2), hash})
+      const r = await this.onsen.req('PUT', '/v1/items/' + encodeURIComponent(id) + '/report',
+        { claim_id:claim, at:this.iso(), outcome:'background', note })
+      if (r?.status !== 200) return false
+      // A 200 can be a late or duplicate report. Read back the first
+      // accepted intent before the irreversible delivery.
+      marker = await this.forwardMarker(id, call)
+    }
+    return marker?.hash === hash && marker.to === to && marker.key === key
+  }
+
   private async forwardRow(row: InboxItem): Promise<void> {
     if (!(await this.takeRows([row])).has(row.id)) return
     const given = this.items.takeGiven(row.id) ?? row
@@ -2236,10 +2298,14 @@ export class CodexRunner {
    * send. From here on the item can only reconcile that one delivery. */
   private async forwardOne(itemId: string, from: string, kind: string, callId: string | null, at: string, text: string, job?: Job): Promise<void> {
     const to = this.cfg.wallForward!, until = this.state.walled_until ?? ''
-    const body = [`〔轉給你：原收件人 ${this.cfg.agent}，它的 ${this.name} 用量到上限（到 ${until}）〕`,
-      `原寄件人 ${from}（${kind === 'alert' ? '警報' : '呼叫'}${callId ? ` Call ${callId}` : ''}，${at.slice(0, 16).replace('T', ' ')}Z）`, '', text].join('\n')
+    if (!callId) return
+    const original = Object.values(this.state.forwards ?? {}).find(x => x.call_id === callId)
+    if (original) return this.reconcile(original)
+    const header = [`〔轉給你：原收件人 ${this.cfg.agent}，它的 ${this.name} 用量到上限（到 ${until}）〕`,
+      `原寄件人 ${from}（${kind === 'alert' ? '警報' : '呼叫'}${callId ? ` Call ${callId}` : ''}，${at.slice(0, 16).replace('T', ' ')}Z）`, '', ''].join('\n')
+    const body = header + text
     const pending = this.state.forwards ??= {}
-    pending[itemId] ??= { item_id: itemId, call_id: callId, job: job?.id, to, from, kind, until,
+    pending[itemId] ??= { item_id: itemId, call_id: callId, job: job?.id, to, from, kind, until, header,
       dedupe: `wall-forward:${itemId}`, body: cut(body, SEND_TEXT_MAX), line: cut(text.split('\n').find(l => l.trim()) ?? '', 120) }
     if (job) job.state = 'forwarding'
     if (this.save()) await this.reconcile(pending[itemId]!)
@@ -2250,8 +2316,20 @@ export class CodexRunner {
     if (this.stopped || this.sendingForwards.has(id) || this.state.forwards?.[id] !== intent) return
     this.sendingForwards.add(id)
     try {
+      const pull = !this.take || this.legacyOn
+      const authority = pull ? { call_id:callId } : intent
       if (!intent.receipt) {
-        if (!await this.authorized([intent])) return
+        if (!await this.authorized([authority])) return
+        const previous = callId && await this.forwardMarker(id, callId)
+        if (previous && (previous.hash !== fingerprint(intent.body) || previous.to !== intent.to)) {
+          const raw = intent.body.slice(intent.header?.length ?? 0)
+          const prior = cut(previous.header + raw, SEND_TEXT_MAX)
+          if (fingerprint(prior) !== previous.hash) return
+          Object.assign(intent, {to:previous.to, until:previous.until, header:previous.header, body:prior})
+          this.save()
+          return
+        }
+        if (!await this.publishForward(intent) || !await this.authorized([authority])) return
         const r = await this.onsen.req('POST', '/send', { to, kind: 'peer_call', dedupe, payload: { text: intent.body } }).catch(() => null)
         const result = r?.json?.results?.[0]
         const seq = result?.seq ?? result?.call_id
@@ -2261,24 +2339,30 @@ export class CodexRunner {
       }
       if (!this.items.ended(id)) {
         const result = { text: `（codex-runner）${this.cfg.agent} 的 ${this.name} 用量到上限（到 ${until}），這一件轉給 ${to}（#${intent.receipt}）處理。`, applied: false }
-        if (!await this.authorized([intent], result)) return
+        if (!await this.authorized([authority], result)) return
         const note = `codex-runner: forwarded to ${to} during the usage limit`
-        if (result.applied) this.items.report(id, 'completed', { note })
+        if (pull) {
+          const ack = await this.onsen.req('PUT', '/v1/calls/' + encodeURIComponent(callId!) + '/state',
+            { state:'completed', session_id:'main', result:{body:{format:'markdown', text:result.text}} })
+          if (ack?.status !== 200 || ack.json?.data?.result?.body?.text !== result.text) return
+        } else if (result.applied) this.items.report(id, 'completed', { note })
         else await this.settleUnrun(id, callId, result.text, note)
-        if (!this.items.ended(id)) return
+        if (!pull && !this.items.ended(id)) return
       }
       const j = this.state.jobs.find(x => x.id === intent.job)
       if (j) { j.state = 'skipped'; j.why = `用量上限期間轉給 ${to}` }
       ;(this.state.wall_forwarded ??= []).push({ at: this.iso(), from, kind, call_id: callId, line, to, until })
       delete this.state.forwards![id]
       this.changed(j)
+    } catch {
+      this.log('warn', 'forward intent could not be verified, retaining the original key')
     } finally {
       this.sendingForwards.delete(id)
       if (this.state.forwards?.[id] === intent) this.later(this.cfg.retryMs, () => void this.reconcile(intent))
     }
   }
   private retryForwards(): void {
-    if (!this.take?.canReceive) return
+    if (this.take && !this.take.canReceive && !this.legacyOn) return
     for (const intent of Object.values(this.state.forwards ?? {})) void this.reconcile(intent)
   }
   /** CODEX_RUNNER_WALL_FORWARD, when the limit is hit: the Calls and alerts already taken and waiting to start go on too (the member's own wakes,

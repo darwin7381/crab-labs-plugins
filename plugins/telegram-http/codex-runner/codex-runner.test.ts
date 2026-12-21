@@ -219,11 +219,12 @@ class FakeOnsen {
       if (b.outcome === 'in_session' && b.session_id !== 'main') return answer(400, { error: { code: 'invalid_request', message: 'session_id' } })
       const same = this.reports.find(r => r.item === it.id && r.status === 200 && r.body.claim_id === b.claim_id && r.body.outcome === b.outcome)
       if (same) return answer(200, { data: this.view(it) })
-      const terminal = this.reports.find(r => r.item === it.id && r.status === 200 && r.body.claim_id === b.claim_id && r.body.outcome !== 'in_session')
+      const terminal = this.reports.find(r => r.item === it.id && r.status === 200 && r.body.claim_id === b.claim_id && !['in_session','background'].includes(r.body.outcome))
       if (terminal && b.outcome !== 'in_session') return answer(409, { error: { code: 'version_conflict' } })
       const current = it.claim?.id === b.claim_id
       const now = new Date().toISOString()
       if (b.outcome === 'in_session') { if (current) Object.assign(it, { in_session_at: b.at, session_id: it.session_id ?? 'main' }) }
+      else if (b.outcome === 'background') { if (current) it.reason = 'background' }
       else if (b.outcome === 'completed' && it.kind === 'mail' && ['unread', 'lane_read'].includes(this.mails.get(String(it.mail_id))?.status)) {
         // onsen_items: a held mail never read or checked → mail_unread, waiting again
         this.mailUnread++
@@ -232,7 +233,7 @@ class FakeOnsen {
       else if (b.outcome === 'completed') Object.assign(it, { state: 'completed', reason: null, claim: null, completed_at: b.at, response_message_ids: b.response_message_ids ?? [] })
       else if (b.outcome === 'not_applied') Object.assign(it, { state: 'cancelled', reason: 'not_applied', claim: null, cancelled_at: b.at })
       else if (current) Object.assign(it, { state: 'waiting', reason: b.outcome, claim: null, failures: it.failures + 1 })
-      it.version++; it.updated_at = now; it.events.push({ at: now, kind: current || b.outcome === 'completed' ? b.outcome : 'late_report', claim_id: b.claim_id })
+      it.version++; it.updated_at = now; it.events.push({ at: now, kind: current || b.outcome === 'completed' ? b.outcome : 'late_report', claim_id: b.claim_id, note:b.note })
       // the Call reads its Item (S3 projection): running while in the session, completed (failed when the result says so) at the end
       const c = it.call_id ? this.calls.get(it.call_id) : undefined
       if (c && b.outcome === 'in_session' && current) c.state = 'running'
