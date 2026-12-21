@@ -19,7 +19,7 @@ import { join } from 'node:path'
 
 // Scoped like blocked (member:chat:Telegram id). Only timing and delivery evidence, never message bodies.
 export type InboundRec = { at: number; sentAt?: number; messageId?: string; takenAt?: number; answered?: boolean; checked?: boolean }
-export type SentRec = { answerAt?: number; replyTo?: string; member: string; chat: string; text: number[]; files: number[]; label: string | null; at: number }
+export type SentRec = { uncertain?: boolean; answerAt?: number; replyTo?: string; member: string; chat: string; text: number[]; files: number[]; label: string | null; at: number }
 export type ActionRec = { member: string; chat: string; msgs: number[]; text: string; at: number; done?: boolean }
 export type KeyRec = { member: string; action: string; option: string; label: string; at: number; recipient?: string; used?: boolean }
 export type Progress = { text: number[]; files: number[] }

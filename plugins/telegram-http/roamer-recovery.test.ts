@@ -31,7 +31,7 @@ test('getUpdates has a native 65 s deadline; bot cancellation keeps its own abor
   } finally { timer.mockRestore() }
 })
 
-test('roamer and bridge keep unchanged edits and successful rich fallbacks quiet; a refused plain send warns', async () => {
+test('roamer and bridge keep unchanged edits and successful rich fallbacks quiet; a refused chat warns without a second write', async () => {
   const warnings: string[] = [], methods: string[] = []
   let deny = false
   const transport: HttpFetch = async (url, init) => {
@@ -58,5 +58,5 @@ test('roamer and bridge keep unchanged edits and successful rich fallbacks quiet
   await expect(sendTextParts(tg, '1', parts, { useRich: true, silent: false })).rejects.toThrow()
   await expect(roamer.sendParts('1', parts, { useRich: true, what: 'reply', quiet: {}, topicF: {} })).rejects.toThrow()
   expect(warnings).toHaveLength(2)
-  expect(warnings.every(m => m.includes('tool=sendMessage chat=1') && m.includes('chat not found'))).toBe(true)
+  expect(warnings.every(m => m.includes('tool=sendRichMessage chat=1') && m.includes('chat not found'))).toBe(true)
 })

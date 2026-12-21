@@ -1,14 +1,14 @@
 // outbound.ts: Onsen → Telegram (WO-196 part B, ticket item 3; CONTRACT §7d 「出」). Each BridgeItem of GET /v1/bridge/feed is drawn on the bot of
 // its member, the way that agent's daemon draws it today:
 //
-//   message         the text in parts (access.json textChunkLimit ≤ 4096; a Rich Message, plain sendMessage when that fails), author_label as
+//   message         the text in parts (access.json textChunkLimit ≤ 4096; a Rich Message, plain sendMessage on a format rejection), author_label as
 //                   the first line, then each file as its own message (sendPhoto for a picture, else sendDocument; the file taken from Onsen with
 //                   the bridge's credential, Onsen's own address only), reply_to on the first part (access.json replyToMode), silent when Onsen
 //                   says so, when it is older than 15 min, and for an echo. An echo: the person's own message said in another client
 //                   (origin_client is not telegram), drawn 「〔你在 Onsen 傳的〕」 + the text. Then POST /v1/messages/<id>/delivery
-//                   {client:"telegram", state:"sent", client_msg_ids, at, error:null}. A send that fails is tried again 10 s, 30 s and 2 min
-//                   later (a 429: its retry_after), only the parts not yet out; then `failed` with the ids that did go. A part Telegram did not
-//                   answer in time is not sent again (it may have arrived): failed at once, its error starting `timeout` (Onsen: bridge_unknown).
+//                   {client:"telegram", state:"sent", client_msg_ids, at, error:null}. A transient refusal is tried again 10 s, 30 s and 2 min
+//                   later (a 429: its retry_after), only the parts not yet out; then `failed` with the ids that did go. An unknown delivery is final.
+//                   Timeouts keep the `timeout` prefix (Onsen: bridge_unknown).
 //                   A report Onsen does not take is sent again every 10 s.
 //   message_edit    the parts edited in place (rich, then plain); fewer parts: the extra ones deleted; more: the rest sent silently
 //   reaction        the member's reaction on the person's message (one emoji: a bot's limit); the ✍ never lands on top of it
@@ -58,7 +58,7 @@ export type DrawDeps = {
 /** a client's name as the echo says it */
 const clientName = (c: string): string => c === 'onsen' ? 'Onsen' : c
 
-class Permanent extends Error {}
+class RetryDownload extends Error {}
 
 export class Drawer {
   private lanes = new Map<string, Promise<void>>()
@@ -124,7 +124,8 @@ export class Drawer {
   async drawMessage(a: Agent, item: any, rec?: RetryRec): Promise<void> {
     const msg = item.message ?? {}, id = String(msg.id ?? '')
     if (!id) { this.d.log('warn', `${a.member}: feed item ${item.seq} is a message without an id: not drawn`); return }
-    if (this.st.sent[id] && !rec) { this.d.log('info', `${a.member}: message ${id} was drawn already (ids ${[...this.st.sent[id]!.text, ...this.st.sent[id]!.files].join(', ')}): not again`); return }
+    if (this.st.sent[id]) { this.d.log('info', `${a.member}: message ${id} was attempted already (ids ${[...this.st.sent[id]!.text, ...this.st.sent[id]!.files].join(', ')}): not again`); return }
+    if (!rec && this.st.retries.some(r => String(r.item.message.id) === id)) return
     const chat = String(item.chat)
     const echo = !!item.origin_client && item.origin_client !== 'telegram'
     const isDm = /^\d+$/.test(chat)
@@ -155,7 +156,7 @@ export class Drawer {
         const f = files[i]
         const got = f?.url ? await this.d.onsen.getFile(String(f.url), ONSEN_FILE_MAX) : { error: 'Onsen keeps no copy of it (url null)', retry: false }
         if ('error' in got) {
-          if (got.retry) throw new Error(`file ${f?.name ?? i + 1}: ${got.error}`)
+          if (got.retry) throw new RetryDownload(`file ${f?.name ?? i + 1}: ${got.error}`)
           fileError = `file ${f?.name ?? i + 1} not sent: ${got.error}`
           this.d.log('warn', `${a.member}: message ${id}: ${fileError}`)
           progress.files.push(-1)
@@ -190,15 +191,23 @@ export class Drawer {
 
   private async sendFailed(a: Agent, item: any, progress: Progress, rec: RetryRec | undefined, e: unknown): Promise<void> {
     const id = String(item.message.id)
-    const why = (e instanceof TgTimeout ? 'timeout: ' : '') + errText(e)        // CONTRACT §7d: a timeout's error starts with `timeout` (Onsen: bridge_unknown)
+    // Retry only explicit transient Bot API refusals and downloads that
+    // failed before we attempted the corresponding Telegram upload.
+    const unknown = !(e instanceof RetryDownload || e instanceof TgError)
+    const why = (e instanceof TgTimeout ? 'timeout: ' : unknown ? 'delivery unknown: ' : '') + errText(e)
     const attempt = (rec?.attempt ?? 0) + 1
-    const timeout = e instanceof TgTimeout
-    const permanent = e instanceof Permanent || (e instanceof TgError && (e.code === 400 || e.code === 403 || e.code === 401 || e.code === 404))
+    const retry = e instanceof RetryDownload || (e instanceof TgError && (e.code === 429 || e.code >= 500))
     const r429 = e instanceof TgError && e.code === 429 ? Math.max(1, e.retryAfter ?? 5) * 1000 : null
     const delays = this.d.retryDelaysMs ?? RETRY_DELAYS_MS
-    if (timeout || permanent || attempt > delays.length) {
+    if (!retry || attempt > delays.length) {
       if (rec) this.st.retries = this.st.retries.filter(r => r !== rec)
-      this.d.state.dirty()
+      if (unknown) {
+        // Remember the attempt before reporting it. A feed replay can have a
+        // different sequence number, even after a bridge restart.
+        this.st.sent[id] = { member: a.member, chat: String(item.chat), text: progress.text, files: progress.files.filter(n => n > 0),
+          label: item.author_label ?? null, at: this.now(), uncertain: true }
+        this.d.state.flush()
+      } else this.d.state.dirty()
       this.stats.failed++; a.stats.draw_failed++
       this.d.log('warn', `${a.member}: message ${id} to chat ${item.chat} failed after ${attempt} tr${attempt > 1 ? 'ies' : 'y'} (${why}); ${progress.text.length + progress.files.filter(n => n > 0).length} part(s) went: reported failed`)
       const ids = [...progress.text, ...progress.files.filter(n => n > 0)].map(String)
@@ -257,6 +266,7 @@ export class Drawer {
   // ---- the other types -------------------------------------------------------------------------------------------------------------
   async drawEdit(a: Agent, item: any): Promise<void> {
     const chat = String(item.chat), rec = this.st.sent[String(item.message_id)]
+    if (rec?.uncertain) return
     const ids: number[] = rec?.text?.length ? rec.text : (Array.isArray(item.client_msg_ids) ? item.client_msg_ids : []).map(Number).filter((n: number) => n > 0)
     if (!ids.length) { this.d.log('warn', `${a.member}: an edit of message ${item.message_id}: no Telegram message of it is known; not drawn`); return }
     const c = this.conf(a)

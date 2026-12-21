@@ -8,13 +8,13 @@
 // the call fails with TgTimeout, which says the message MAY have been delivered (the bridge does not send that part again). getUpdates gets its
 // long-poll time plus 15 s.
 
-import { responseJson, sendError, unchangedTelegramEdit, warnSend } from '../outbound-log.ts'
+import { richFormatRejected, sendError, telegramResponse, unchangedTelegramEdit, warnSend } from '../outbound-log.ts'
 import { serviceFetch, stderrLog, type HttpFetch, type HttpLog } from '../service-http.ts'
 
 export const scrub = (s: string): string => s.replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot<token>')
 export const errText = (e: unknown): string => scrub((e instanceof Error ? e.message : String(e)).replace(/\s+/g, ' ')).slice(0, 300)
 
-/** Telegram answered ok:false (or HTTP failed): its error_code, description and, for 429, parameters.retry_after (seconds) */
+/** Telegram explicitly answered ok:false: its error_code, description and, for 429, parameters.retry_after (seconds) */
 export class TgError extends Error {
   constructor(readonly method: string, readonly code: number, readonly description: string, readonly retryAfter?: number) {
     super(scrub(`${method}: ${code} ${description}`))
@@ -52,15 +52,15 @@ export class Tg {
     const deadline = AbortSignal.timeout(boundMs)
     const signal = outer ? AbortSignal.any([outer, deadline]) : deadline
     try {
-      const r = await this.fetch(`${this.apiRoot}/bot${this.#token}/${method}`, { ...init, signal })
-      const data = await responseJson(r)
-      if (!data?.ok && unchangedTelegramEdit(method, data?.error_code, data?.description)) return true
-      if (!data?.ok) throw new TgError(method, Number(data?.error_code ?? r.status), String(data?.description ?? `HTTP ${r.status}`), data?.parameters?.retry_after != null ? Number(data.parameters.retry_after) : undefined)
+      const r = await this.fetch(`${this.apiRoot}/bot${this.#token}/${method}`, { ...init, signal, redirect: 'manual' })
+      const data = await telegramResponse(method, r)
+      if (!data.ok && unchangedTelegramEdit(method, data.error_code, data.description)) return true
+      if (!data.ok) throw new TgError(method, data.error_code, data.description, data.parameters?.retry_after != null ? Number(data.parameters.retry_after) : undefined)
       return data.result
     } catch (e) {
       const failure = outer?.aborted ? new Error(`${method}: aborted`) : deadline.aborted ? new TgTimeout(method, boundMs)
         : e instanceof TgError ? e : new Error(`${method}: ${sendError(e)}`, { cause: e })
-      const fallback = richFallback && failure instanceof TgError && failure.code !== 429
+      const fallback = richFallback && failure instanceof TgError && richFormatRejected(failure.code, failure.description)
       if (!fallback && (SENDS.has(method) || UPLOADS.has(method))) warnSend(this.o.log ?? stderrLog, method, chat, failure)
       throw failure
     }
