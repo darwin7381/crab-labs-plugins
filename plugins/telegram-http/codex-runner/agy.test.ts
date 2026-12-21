@@ -8,7 +8,7 @@ function parse(...events: unknown[]) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-events-'))
   try {
     const file = join(dir, 'run.jsonl')
-    writeFileSync(file, events.map(e => JSON.stringify(e)).join('\n') + '\n{"event":')
+    writeFileSync(file, events.map(e => JSON.stringify(e)).join('\n') + '\n')
     return readAgyEvents(file)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 }

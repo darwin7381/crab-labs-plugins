@@ -5,9 +5,10 @@ import { execFile } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { agyArgv } from './agy.ts'
+import { turnEvidence } from './turn.ts'
+import { agyArgv, agyEvents } from './agy.ts'
 import type { Cfg } from './codex-runner.ts'
-import { failureText, fingerprint, startupWall, usageWall } from './runner-wall.ts'
+import { fingerprint, loginIdentity, modelIdentity, startupWall, usageWall } from './runner-wall.ts'
 
 const run = promisify(execFile)
 const TIMEOUT = 120_000
@@ -16,33 +17,10 @@ type Outcome = 'ok' | 'walled' | 'unknown'
 type Slot = { started: number; finished: number | null; result: Outcome | null }
 
 export function probeResult(engine: Cfg['engine'], lines: string, cleanExit: boolean, stderr = ''): Outcome {
-  let answer = '', completed = false, failed = false, started = false
-  for (const line of lines.split('\n')) {
-    let e: any
-    try { e = JSON.parse(line) } catch { continue }
-    if (engine === 'agy') {
-      if (e?.event === 'init') started = true
-      if (e?.event === 'error') {
-        if (usageWall(failureText(e), 0)) return 'walled'
-        failed = true
-      }
-      if (e?.event !== 'result') continue
-      completed = e.result?.status === 'SUCCESS'
-      if (!completed && usageWall(failureText(e.result), 0)) return 'walled'
-      if (!completed) failed = true
-      answer = String(e.result?.response ?? '')
-    } else {
-      if (e?.type === 'thread.started' || e?.type === 'turn.started') started = true
-      if (e?.type === 'turn.failed' || e?.type === 'error') {
-        if (usageWall(failureText(e), 0)) return 'walled'
-        failed = true
-      }
-      if (e?.type === 'turn.completed') completed = true
-      if (e?.type === 'item.completed' && e.item?.type === 'agent_message') answer = String(e.item.text ?? '')
-    }
-  }
-  if (!cleanExit && !started && !completed && startupWall(stderr, 0)) return 'walled'
-  return cleanExit && completed && !failed && /^ok[.!]?$/i.test(answer.trim()) ? 'ok' : 'unknown'
+  const ev = engine === 'agy' ? agyEvents(lines) : turnEvidence('codex', lines)
+  if (ev.ambiguous) return 'unknown'
+  if (usageWall(ev.error, 0) || (!cleanExit && !ev.session && !ev.started && !ev.completed && startupWall(stderr, 0))) return 'walled'
+  return cleanExit && ev.completed && /^ok[.!]?$/i.test(ev.answer) ? 'ok' : 'unknown'
 }
 
 async function scratch(cfg: Cfg, env: NodeJS.ProcessEnv): Promise<Outcome> {
@@ -63,7 +41,9 @@ async function scratch(cfg: Cfg, env: NodeJS.ProcessEnv): Promise<Outcome> {
 }
 
 export async function groupProbe(cfg: Cfg, env: NodeJS.ProcessEnv, login: string | null, since: number): Promise<Outcome> {
-  const key = fingerprint(JSON.stringify([cfg.engine, cfg.model, login ?? cfg.runnerHome]))
+  const model = modelIdentity(cfg)
+  const valid = () => loginIdentity(cfg) === login && modelIdentity(cfg) === model
+  const key = fingerprint(JSON.stringify([cfg.engine, model, login ?? cfg.runnerHome]))
   mkdirSync(cfg.wallDir, { recursive: true, mode: 0o700 })
   const db = new Database(join(cfg.wallDir, '.runner-probes.sqlite'), { create: true })
   try {
@@ -85,8 +65,9 @@ export async function groupProbe(cfg: Cfg, env: NodeJS.ProcessEnv, login: string
       const start = Date.now()
       const answer = claim.immediate(start)
       if (answer === 'busy') { await Bun.sleep(50); continue }
-      if (answer !== 'mine') return answer
-      const result = await scratch(cfg, env)
+      if (answer !== 'mine') return valid() ? answer : 'unknown'
+      const got = await scratch(cfg, env)
+      const result = valid() ? got : 'unknown'
       db.run('UPDATE probes SET result=?,finished=? WHERE id=? AND started=?', [result, Date.now(), key, start])
       return result
     }

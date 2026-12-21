@@ -778,7 +778,7 @@ describe('a Call', () => {
     expect(onsen.puts).toEqual([])
   })
 
-  test('[4] a failing command: failed, the last lines of stderr in result.body; the caller is told', async () => {
+  test('[4] a failing command: failed, only public diagnostics in result.body; the caller is told', async () => {
     const { onsen, cfg } = setup()
     onsen.call('91', 'athena', 701)
     onsen.push({ sender: 'athena', payload: { text: 'FAIL please', msg_id: 701 }, dedupe: 'msg:701', call_id: '91' })
@@ -788,9 +788,9 @@ describe('a Call', () => {
     expect(onsen.statesOf('91')).toEqual(['accepted', 'running', 'failed'])
     const t = onsen.puts.at(-1)!.result.body.text as string
     expect(t).toContain('codex 結束碼 3')
-    expect(t).toContain('the model said no')
-    expect(t).toContain('boom line 40')
-    expect(t).toContain('boom line 11')
+    expect(t).not.toContain('the model said no')
+    expect(t).not.toContain('boom line 40')
+    expect(t).not.toContain('boom line 11')
     expect(t).not.toContain('boom line 10\n')                                 // the last 30 lines only
     await until(() => onsen.sends.length === 1, 5_000, 'the reply')
     expect(onsen.sends[0].payload.text).toContain('沒做完')
@@ -1802,11 +1802,16 @@ describe('agy engine', () => {
     onsen.pushPerson(pm(8110, { text }))
     const r = runner(cfg)
     await r.start()
+    if (text === 'TRUNCATE') {
+      await until(() => r.state.jobs[0]?.state === 'held')
+      expect(r.stats.completed).toBe(0)
+      return
+    }
     await until(() => r.stats.failed === 1)
     expect(onsen.records).toHaveLength(1)
     expect(onsen.records[0].body).toContain('Agy 這一件沒做完')
     expect(onsen.records[0].body).toContain('做到的最後一段：\npartial work')
-    if (text.includes('FAIL')) expect(onsen.records[0].body).toContain('model refused')
+    if (text.includes('FAIL')) expect(onsen.records[0].body).not.toContain('model refused')
     if (text === 'HANG') expect(r.state.jobs[0]!.timed_out).toBe(true)
   })
   test('member-scoped 409 retry, pending delivery survives restart, one rewrite then alert', async () => {
@@ -3327,7 +3332,7 @@ exec -a agy /bin/bash -c 'echo "{\\"event\\":\\"init\\",\\"conversation_id\\":\\
     const r = await start(cfg)
     await refused(r)
     expect(snapshot(cfg).resets_at).toBe(new Date(now + 120_000).toISOString())
-    expect(r.state.jobs[0]?.state).toBe('queued')
+    expect(r.state.jobs[0]?.state).toBe('held')
     expect(JSON.stringify([log, onsen.records, snapshot(cfg)])).not.toContain('PRIVATE_DETAIL')
   })
 

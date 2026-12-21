@@ -27,9 +27,12 @@ export function newEpisode(agent: string, since: string): Episode {
 export function failureText(e: any): string {
   const error = e?.error
   const message = typeof error === 'string' ? error : error?.message ?? e?.message
-  const detail = [error?.code, e?.code, error?.type, error?.status, e?.status, e?.finished_reason, message]
+  const codes = [error?.code, e?.code, error?.type, error?.status, e?.status, e?.finished_reason,
+    e?.status_code, error?.status_code, e?.http_status, error?.http_status]
+  const limited = codes.some(v => String(v) === '429' || (typeof v === 'string' && !!usageWall(v, 0)))
+  const detail = [limited ? 'HTTP 429' : '', message]
     .filter(v => typeof v === 'number' || typeof v === 'string' && !!v).join(' ')
-  if (!usageWall(detail, 0)) return typeof message === 'string' && message ? message : detail
+  if (!limited && !usageWall(detail, 0)) return typeof message === 'string' && message ? message : detail
   const reset = error?.resets_at ?? error?.resetsAt ?? e?.resets_at ?? e?.resetsAt
   const at = typeof reset === 'number' ? reset * (reset < 1e11 ? 1000 : 1)
     : typeof reset === 'string' ? Date.parse(reset) : NaN
@@ -54,6 +57,7 @@ export function startupWall(stderr: string, now: number): number | null {
 export function usageWall(error: string | null | undefined, now: number): number | null {
   const e = String(error ?? '')
   const normalized = e.replace(/[_-]+/g, ' ')
+  if (!/^HTTP 429\b/i.test(e) && /\b(?:disk|storage|filesystem|file system|enospc|edquot|time[ d]?out|disconnected|connection (?:reset|failed|refused)|(?:fetch|get|read|check|query) (?:the )?(?:usage|rate) limits?|(?:usage|rate) limit status)\b/i.test(normalized)) return null
   const quota = /\b(?:usage limit|rate limit(?:ed)?|billing error|insufficient quota|resource exhausted|quota (?:has been |is )?(?:limit|exhausted|exceeded|reached)|(?:exhausted|exceeded) (?:your |the )?(?:model )?quota)\b/i
   const http = /(?:^\s*|\b(?:http(?: status)?|status(?: code)?|code|error)["' :=]+)429\b|\b429 too many requests\b/i
   if (!quota.test(normalized) && !http.test(e)) return null
@@ -87,6 +91,14 @@ function version(path: string): string | null {
 }
 
 export const fingerprint = (data: string) => createHash('sha256').update(data).digest('hex').slice(0, 16)
+
+// An implicit model, provider profiles and project defaults cannot safely
+// be inferred from a missing -m. Scope results to the home and config version.
+export function modelIdentity(cfg: Cfg): string {
+  const root = cfg.engine === 'codex' ? cfg.codexHome ?? cfg.inheritedHome : join(cfg.runnerHome, '.gemini')
+  const config = cfg.engine === 'codex' ? 'config.toml' : 'settings.json'
+  return fingerprint(JSON.stringify([cfg.engine, cfg.model, root, version(join(root, config)), cfg.engine === 'codex' ? cfg.codexBin : cfg.agyBin]))
+}
 
 function publicRow(cfg: Cfg, s: State, ep: Episode, at: string) {
   const waiting = s.jobs.filter(j => j.state === 'queued' || j.state === 'lookup')
