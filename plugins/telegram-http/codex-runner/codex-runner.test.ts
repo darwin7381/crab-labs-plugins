@@ -21,6 +21,7 @@ import { spawnSync } from 'node:child_process'
 import { CodexRunner, MAIL_PROTOCOL, alertKey, usageWall, cleanConfig, codexHomeReady, configFromEnv, declinesReply, lastUsed, madeBy, mailPrompt, procsUnder, readEvents, reposUnder, safeName, setupCodexHome, snapshot, socketsUnder, tmuxLabel, tmuxShim, unsavedWork, type Cfg } from './codex-runner.ts'
 import { pinLine } from '../telegram-bridge/agent.ts'
 import { SinceTracker } from '../onsen-visible.ts'
+import { loginIdentity } from './runner-wall.ts'
 import { probeResult } from './group-probe.ts'
 import { readWallState } from '../usage-wall.ts'
 import { wallRoute } from '../system-alert.ts'
@@ -3042,8 +3043,10 @@ print(json.dumps({'status': status, 'private': 'PRIVATE_DETAIL'}))
 
   test('1/2/4/6/7/8 agy zero-exit quota result, shared reader, system-alert, pin and real recovery', async () => {
     const { cfg, dir, onsen } = setup({ engine: 'agy', owner: 'ops', model: 'gemini' })
-    cfg.agyLoginFile = join(dir, 'agy-login')
-    writeFileSync(cfg.agyLoginFile, '')
+    const folder = join(dir, '.gemini', 'antigravity-cli')
+    mkdirSync(folder, { recursive: true })
+    const login = join(folder, 'antigravity-oauth-token')
+    writeFileSync(login, '')
     onsen.pushPerson(pm(9401, { text: 'AGY_LIMIT' }))
     const r = await start(cfg)
     await refused(r)
@@ -3055,7 +3058,7 @@ print(json.dumps({'status': status, 'private': 'PRIVATE_DETAIL'}))
     expect(r.observation().sessions[0]!.blockers[0]).toMatchObject({ reason: 'usage_limit', until: w!.resets_at })
     const since = new SinceTracker({})
     expect(pinLine(r.observation(), since, Date.now())).toContain('🔴')
-    utimesSync(cfg.agyLoginFile, 123, 123)
+    utimesSync(login, 123, 123)
     await until(() => records(onsen).length === 2 && !r.walled(), 4000, 'login change without pump')
     expect(bound(cfg)).toMatchObject({ walled: false, episode: w!.episode, cleared_by: 'ok_turn' })
     expect(records(onsen).every(n => n.body.includes('Agy') && !n.body.includes('Codex'))).toBe(true)
@@ -3063,6 +3066,28 @@ print(json.dumps({'status': status, 'private': 'PRIVATE_DETAIL'}))
     expect(pinLine(r.observation(), since, Date.now())).not.toContain('🔴')
     expect(snapshot(cfg).runner_events.map((x: any) => x.in_wall)).toEqual([true, false])
   }, 9000)
+
+  test('4 agy uses only its file metadata, never a Codex login change', () => {
+    const { cfg, dir } = setup({ engine: 'agy' })
+    mkdirSync(join(dir, '.gemini'))
+    mkdirSync(join(dir, '.codex'))
+    const before = loginIdentity(cfg)
+    writeFileSync(join(dir, '.codex', 'auth.json'), '')
+    expect(loginIdentity(cfg)).toBe(before)
+    writeFileSync(join(dir, '.gemini', 'antigravity-unified-session'), '')
+    expect(loginIdentity(cfg)).not.toBe(before)
+  })
+
+  test('3/10 an inconclusive scratch result never spends a held claim or announces recovery', async () => {
+    const { cfg, onsen, codexLog } = setup({ model: 'fake-incomplete', wallProbeMs: 300, owner: 'ops' })
+    onsen.pushPerson(pm(9430, { text: 'LIMIT_ONCE' }))
+    const r = await start(cfg)
+    await until(() => codexLog().filter(x => x.ev === 'probe').length >= 2, 2000)
+    expect(r.state.jobs[0]?.state).toBe('queued')
+    expect(r.stats.runs).toBe(1)
+    expect(records(onsen)).toHaveLength(1)
+    expect(bound(cfg)?.walled).toBe(true)
+  })
 
   test('4/5/9 verified auto swap precedes forwarding, keeps the original claim and never logs helper output', async () => {
     const { cfg, dir, onsen, log } = setup({ owner: 'ops', take: true, wallForward: 'nestor' })
