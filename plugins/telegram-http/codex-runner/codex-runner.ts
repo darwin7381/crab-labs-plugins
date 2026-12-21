@@ -3012,6 +3012,12 @@ export class CodexRunner {
       return
     }
     this.tmuxCleanup(j)                                             // after the one #dev continuation above: the job is over now
+    if (j.continuation && ev.session !== j.continuation) {
+      this.hold(j, '無法確認 CLI 已接續原本的對話，請核對先前操作與執行結果。')
+      this.changed(j)
+      this.pump()
+      return
+    }
     if (wall) {
       if (ev.effects !== 'none' && !j.continuation) {
         // A resumed command is still a new user turn. A possible side

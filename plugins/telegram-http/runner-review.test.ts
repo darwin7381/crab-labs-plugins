@@ -44,6 +44,7 @@ if '--ephemeral' in a:
 text = a[-1].removeprefix('-p=')
 again = 'resume' in a or '--conversation' in a
 log('runs', json.dumps([again, text]))
+if again: log('resumed', a[a.index('--conversation' if agy else 'resume')+1])
 if agy: emit(event='init',conversation_id='thread')
 else:
     emit(type='thread.started',thread_id='thread')
@@ -158,6 +159,7 @@ for (const engine of ['codex','agy']) test('R1 '+engine+' resumes after a succes
   expect(f.runs()).toEqual([[false,'act refuse'],[true,expect.stringContaining('不要重做')]])
   expect(f.runs()[1][1]).not.toContain('act refuse')
   expect(f.effects()).toEqual(['act refuse'])
+  expect(lines(join(f.home,'resumed'))).toEqual(['thread'])
   expect(f.calls.filter(x=>x[2]?.outcome==='in_session')).toHaveLength(1)
 })
 
@@ -706,4 +708,21 @@ test('R16 migrating an unacknowledged provisional clear preserves its key until 
   n.pump()
   await until(()=>j.state==='done')
   expect(f.notice).toEqual([notice])
+})
+
+for (const engine of ['codex','agy']) test('R1 '+engine+' cannot confirm a different or unavailable resume session', async()=>{
+  const f=fixture(engine), r=f.open(), j=f.queue(r,'act refuse')
+  f.cfg.wallForward='peer'
+  r.pump()
+  await until(()=>r.walled() && j.state==='queued')
+  expect(j.continuation).toBe('thread')
+  if (engine==='agy') writeFileSync(f.cfg.agyBin,cli.replace("if agy: emit(event='init'","if again: sys.exit(2)\nif agy: emit(event='init'"))
+  else writeFileSync(f.cfg.codexBin,cli.replace("thread_id='thread'","thread_id='different'"))
+  f.switchLogin()
+  r.pump()
+  await until(()=>['held','failed','done'].includes(j.state))
+  expect(j.state).toBe('held')
+  expect(f.effects()).toEqual(['act refuse'])
+  expect(f.runs()[1][1]).not.toContain('act refuse')
+  expect(f.notice.some(n=>n.to==='peer' && n.body.includes('核對'))).toBe(true)
 })
