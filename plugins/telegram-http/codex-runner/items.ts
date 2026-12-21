@@ -30,6 +30,8 @@ export type ItemRec = {
   claim: string; version: number; kind: string; taken_at: string
   /** the job this Item became (none: answered without a job) */
   job?: string
+  /** This claim already has its in_session report, even if the usage limit paused the job. */
+  in_session?: true
   /** seen waiting again: the claim is gone, the next take moves this row to a new one */
   lost?: true
   /** the terminal outcome decided for the current claim (its report is in the outbox or landed) */
@@ -88,6 +90,10 @@ export class RunnerItems {
     const r = this.recs[id]
     // a lapsed claim takes only a completed (Onsen applies a late completed on its old claim: the row is done, not run again)
     if (!r || r.end || (r.lost && outcome !== 'completed')) return false
+    if (outcome === 'in_session') {
+      if (r.in_session) return true
+      r.in_session = true
+    }
     if (!ONGOING.has(outcome)) r.end = outcome
     r.at = this.iso()
     // ruling 98: the same claim and outcome once (the server answers a repeat 200 and changes nothing; it is never sent twice from here)

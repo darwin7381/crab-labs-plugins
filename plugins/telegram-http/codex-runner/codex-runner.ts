@@ -1837,7 +1837,8 @@ export class CodexRunner {
   private nextWallProbe(): number {
     const s = this.state
     // Before probes existed the saved wall had only a reset. Give it one attempt on upgrade.
-    return Math.min(Date.parse(s.walled_until!) || 0, (Date.parse(s.wall_last_at ?? '') || 0) + this.cfg.wallProbeMs)
+    if (!s.wall_last_at) return 0
+    return Math.min(Date.parse(s.walled_until!), Date.parse(s.wall_last_at) + this.cfg.wallProbeMs) || 0
   }
   private wallDue(): WallProbe | null {
     const auth = this.loginIdentity()
@@ -1860,8 +1861,13 @@ export class CodexRunner {
     const first = !this.walled()
     const iso = new Date(until).toISOString()
     const back = [j, ...(j.merged ?? []).map(id => this.state.jobs.find(y => y.id === id)).filter((x): x is Job => !!x)]
+    if (j.parts) { // mergeQueued appended each of the other messages' attachments in order
+      const appended = back.slice(1).reduce((n, x) => n + x.attachments.length, 0)
+      j.attachments = j.attachments.slice(0, j.attachments.length - appended)
+    }
     for (const x of back) {
       x.state = 'queued'; x.merged_into = undefined; x.why = undefined; x.outcome = undefined; x.timed_out = undefined
+      x.ended_at = undefined; x.progress_sent = undefined
       if (x.own_text !== undefined) { x.text = x.own_text; x.own_text = undefined }
       x.wall_probe = undefined; x.wall_list = undefined; x.updated_at = this.iso()
     }

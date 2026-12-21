@@ -2510,9 +2510,39 @@ describe('usage limit probes', () => {
     expect(notices(onsen)).toHaveLength(1)
     await until(() => [first, probe, call].every(id => onsen.items.get(id)?.state === 'completed'), 5000, 'queue drained')
     expect(runs(codexLog)).toHaveLength(4)
+    for (const id of [first, probe, call]) expect(onsen.reportsOf(id)).toEqual(['in_session', 'completed'])
     expect(notices(onsen)).toHaveLength(2)
     expect(next.walled()).toBe(false)
   }, 15_000)
+
+  test('a refused merged run puts each message and its own attachments back before probing one at a time', async () => {
+    const { cfg, codexLog } = setup()
+    const r = runner(cfg)
+    for (const name of ['first', 'second']) r.state.jobs.push({ id: 'j' + ++r.state.seq, source: 'person', key: 'conv:7001',
+      conversation_id: '7001', message_id: String(9110 + r.state.seq), text: name + ' LIMIT_ONCE', state: 'queued',
+      attachments: [{ name, mime: null, kind: 'file', url: null }], received_at: new Date().toISOString() })
+    await r.start()
+    await refused(r)
+    expect(r.state.jobs.map(j => j.attachments.map(a => a.name))).toEqual([['first'], ['second']])
+    expect(r.state.last_turn?.outcome).toBe('interrupted')
+    utimesSync(join(cfg.codexHome!, 'auth.json'), 140, 140)
+    r.pump()
+    await again(r)
+    expect(runs(codexLog)).toHaveLength(3)
+    expect(runs(codexLog)[1]).not.toContain('second')
+    expect(runs(codexLog)[2]).not.toContain('first')
+  }, 10_000)
+
+  test('a non-limit Codex error ends the wall. Only that job fails', async () => {
+    const { cfg, onsen } = setup({ max: 1 })
+    onsen.pushPerson(pm(9113, { text: 'old LIMIT_ONCE' }))
+    const r = await boot(cfg)
+    await refused(r)
+    onsen.pushPerson(pm(9114, { text: 'new FAIL' }))
+    await again(r)
+    expect(r.state.jobs.map(j => j.state)).toEqual(['done', 'failed'])
+    expect(r.stats.failed).toBe(1)
+  }, 10_000)
 
   test('pull: a page say probes after a refused person message. A success already in flight cannot release the queue', async () => {
     const { cfg, onsen, codexLog } = setup()
