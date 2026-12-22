@@ -1,7 +1,8 @@
 // Use the npm implementation explicitly. In Bun 1.3, the built-in "undici" shim and
 // node:http.Agent both use Bun's process-wide fetch pool. Replacing either wrapper
 // can still send the next request down the very same socket.
-import { isIP } from 'node:net'
+import dns from 'node:dns'
+import { isIP, type LookupFunction } from 'node:net'
 import { Readable } from 'node:stream'
 import { Agent, DecoratorHandler, Dispatcher, EnvHttpProxyAgent, request } from 'undici/index.js'
 
@@ -30,6 +31,19 @@ function networkCode(error: Error): string | undefined {
 
 export const KEEP_ALIVE = { keepAliveTimeout: 60_000, keepAliveMaxTimeout: 60_000 } as const
 
+// Bun can return AAAA first even on hosts without an IPv6 route. Match
+// --dns-result-order=ipv4first without changing the process-wide resolver.
+const ipv4First: LookupFunction = (host, options, callback) => {
+  dns.lookup(host, { all: true }, (error, addresses) => {
+    if (error) return callback(error, '')
+    const ordered = [...addresses].sort((a, b) => a.family - b.family)
+    if (options.all) return callback(null, ordered)
+    const first = ordered[0]
+    if (!first) return callback(Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), { code: 'ENOTFOUND' }), '')
+    callback(null, first.address, first.family)
+  })
+}
+
 // Dual-stack racing (autoSelectFamily) under Bun 1.3's node:tls can hand undici a
 // socket whose certificate is checked against the IP instead of the host name:
 // ERR_TLS_CERT_ALTNAME_INVALID "Cert does not contain a DNS name". On the Mac mini
@@ -38,7 +52,7 @@ export const KEEP_ALIVE = { keepAliveTimeout: 60_000, keepAliveMaxTimeout: 60_00
 // (2026-12-14, Epeius #209020: the bridge on 744c5e8 had 118 such errors in 80 s).
 export function agentOptions(origin: string) {
   const host = new URL(origin).hostname
-  const connect = isIP(host) ? { autoSelectFamily: false } : { autoSelectFamily: false, servername: host }
+  const connect = isIP(host) ? { autoSelectFamily: false } : { autoSelectFamily: false, servername: host, lookup: ipv4First }
   return { ...KEEP_ALIVE, autoSelectFamily: false, connect }
 }
 
