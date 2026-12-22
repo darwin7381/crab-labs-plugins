@@ -4,6 +4,7 @@ import { closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdtempSync,
 import { createConnection } from 'node:net'
 import { basename, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
+import { acquireBotGuard } from '../bot-lock.ts'
 import { fileLines, journalFiles, journalNames } from '../journal-files.ts'
 
 import type { SavedThread } from '../lanes-archive.ts'
@@ -101,6 +102,12 @@ function concatenate(fd: number, files: string[]) {
 }
 
 export async function unarchive(dir: string, stateDir: string, allowMissingPid = false) {
+  const release = allowMissingPid ? undefined : acquireBotGuard(stateDir)
+  try { return await restore(dir, stateDir, allowMissingPid) }
+  finally { release?.() }
+}
+
+async function restore(dir: string, stateDir: string, allowMissingPid: boolean) {
   const check = async () => {
     if (!statSync(stateDir).isDirectory()) throw Error('Expected a state directory: ' + stateDir)
     for (const name of ['port', 'bot.port', 'http.port', 'http-port']) {

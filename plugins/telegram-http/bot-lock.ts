@@ -73,7 +73,8 @@ function storageError(path: string, cause: unknown) {
   return Object.assign(Error(`${path}: ${code ?? ''} ${cause} — refusing to start. ${repair}`, { cause }), { code })
 }
 
-export function acquireBotLock(stateDir: string, warn?: (message: string) => void): () => void {
+// Offline restores need the same exclusion without publishing a daemon record.
+export function acquireBotGuard(stateDir: string, warn?: (message: string) => void): () => void {
   const path = join(stateDir, 'bot.lock')
   // All starters take this same kernel lock, including ones with working
   // flock. Never replace either lock inode while a starter or daemon exists.
@@ -92,6 +93,17 @@ export function acquireBotLock(stateDir: string, warn?: (message: string) => voi
     }
     fd = flock(path + '.flock')
     if (fd === undefined) warn?.(`flock unavailable, holding ${path}.guard via SQLite`)
+    return close
+  } catch (e) {
+    close()
+    throw e
+  }
+}
+
+export function acquireBotLock(stateDir: string, warn?: (message: string) => void): () => void {
+  const path = join(stateDir, 'bot.lock')
+  const close = acquireBotGuard(stateDir, warn)
+  try {
     const pid = legacyOwner(path)
     if (pid) throw Error(`${path} matches a pre-64 daemon with live pid=${pid} — refusing to start until it exits`)
 
