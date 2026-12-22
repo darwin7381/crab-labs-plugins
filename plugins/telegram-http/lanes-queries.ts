@@ -73,7 +73,7 @@ function* references(r: Row): Generator<string> {
     }
   }
 }
-export type Selection = 'recent' | keyof typeof tags | { matter: string } | { reference: string; tail?: number } | { event: string } | { prompt: string } | { since: number } | { thread: string } | { lane: string; tail?: number }
+export type Selection = 'recent' | keyof typeof tags | { matter: string } | { reference: string; tail?: number; usePointCache?: true } | { event: string } | { prompt: string } | { since: number } | { thread: string } | { lane: string; tail?: number }
 export function matches(r: Row, selection: Selection): boolean {
   if (selection === 'recent') return true // All active rows remain visible.
   if (typeof selection === 'string') return !!tags[selection](r)
@@ -233,7 +233,7 @@ export class RowQueries {
       } else { where += ' AND lane=?'; args.push(selection.lane) }
     }
     // A nested read must not reset the caller's cursor. Never sort payloads in JS.
-    const previous = { rows:new Map() }
+    const previous = typeof selection === 'object' && 'usePointCache' in selection && selection.usePointCache ? undefined : { rows:new Map() }
     const stmt = this.db.prepare<Saved & { id: string }, (string | number)[]>(sql ?? `SELECT ${columns} FROM finished WHERE ` + where + ' ORDER BY n')
     try {
       for (const hit of stmt.iterate(...args)) yield hit.block == null ? decode(this.db, hit) : archivedRow(this.db,hit,hit.block,previous)

@@ -1093,6 +1093,7 @@ export type Thread = { id: string; lane: string | null; peer: string | null; hop
   /** WO-164: the thread's fresh tokens when its current lane was opened on it (a schedule's next run, a new lane on a ticket or an incident): the budget
    *  counts from there, as it did when each run had a thread of its own */
   fresh_base?: number
+  previous_schedule_thread?: string; closed_for_schedule?: boolean
   /** WO-164: Onsen holds another open thread on this key (a conflict): this one joined it */
   alias_of?: string
   /** WO-164 titles (Chiron 17:18Z): the title was made by threadTitle (from the key); the start retitles the open threads without it, once */
@@ -1728,6 +1729,7 @@ function bindThread(ev: InEvent, d: Decision, kind: string): void {
     t = ensureThread(newThreadId(), owner, null, 0)
   }
   if (t.alias_of) t = threadById(t.alias_of) ?? t
+  if (t.key_kind === 'schedule' && t.state === 'closed') return
   if (!t.key_kind && !stampKey(t, k.key_kind, k.key)) keyOfThread(t)       // a key another open thread holds (should not happen: it was looked up)
   if (owner && t.lane !== owner) t.lane = owner
   if (t.state === 'closed') S.thread_keys![keyId(t.key_kind!, t.key!)] = t.id
@@ -2654,6 +2656,7 @@ async function routeInbound(ev: InEvent): Promise<InboundDecision> {
   } finally { if (key) routingMailCalls.delete(key) }
 }
 
+const scheduleRuns = new WeakMap<Thread, Map<string, string>>()
 async function routeResolvedEvent(ev: InEvent): Promise<Decision> {
   if (ev.mail_call) {
     const sent = S.outbound[ev.mail_call]
@@ -2735,6 +2738,7 @@ async function routeResolvedEvent(ev: InEvent): Promise<Decision> {
     }
   }
   let d: InboundDecision = { rule: 'none', target: 'main' }
+  const bound = ev.tkey?.thread
   let decided: ReturnType<typeof decideFor> = null                      // WO-157: the verdict, when decideWake decided this event
   // 002k (Jev design A6): a peer's message is shown to Jev BEFORE routing, with the triage questions (the shadow record reuses the
   // answers). Text that tries to change the agent's rules or identity, to get keys or tokens, or to hide something from the boss
@@ -2775,6 +2779,26 @@ async function routeResolvedEvent(ev: InEvent): Promise<Decision> {
   } else if ((decided = decideFor(ev, cfg))) {
     // WO-157: decideWake decides; the doing code of today's router does what it says (which lane, the thread gates, the repeat / incident merge)
     newLanes = []
+    const k = ev.tkey, run = k?.key_kind === 'schedule' && k.via === 'field' && runOf(ev.refs, ev.meta?.run_id)
+    if (run && ev.source === 'mesh' && ev.from === 'scheduler' && ev.verified && !ev.onsen_items?.[0]?.refused_lane) {
+      let t = k.thread ? threadById(k.thread) : threadById([...viewStateRows(S.threads, threadViewFields)]
+        .findLast(v => v.key_kind === 'schedule' && v.key === k.key && v.state === 'closed' && !v.alias_of)?.id ?? '')
+      if (t && (t.stopped || t.state === 'closed' || t.previous_schedule_thread)) {
+        const runs = scheduleRuns.get(t) ?? new Map<string, string>()
+        if (!scheduleRuns.has(t)) for (let p: Thread | undefined = t; p; p = p.previous_schedule_thread ? threadById(p.previous_schedule_thread) : undefined)
+          for (const e of journal.scan('event', { thread: p.id })) if (e.from === 'scheduler')
+            for (const { ev: old } of journal.scan('run', { reference: 'run:' + e.id, usePointCache: true })) if (old) runs.set(runOf(old.refs, old.meta?.run_id) ?? '', p.id)
+        const prior = bound ?? ev.thread ?? ev.refs?.thread ?? events.get(ev.id)?.thread ?? runs.get(run) ?? (k.lane && laneSummary(k.lane)?.thread)
+        if (prior) { scheduleRuns.set(t, runs); return { target: 'ledger', rule: 'schedule-retry', thread: prior } }
+        if ((t.stopped || t.state === 'closed') && !k.lane && !ev.reply_to_id && (decided.v.then ?? decided.v.target) === 'lane:reflex') {
+          if (t.state !== 'closed') { t.state = 'closed'; t.closed_for_schedule = true }
+          let id = newThreadId(); while (threadMetadata(id)) id = newThreadId()
+          t = Object.assign(ensureThread(id, null, null, 0), { previous_schedule_thread: t.id, title_v: TITLE_V })
+          if (stampKey(t, 'schedule', k.key, threadTitle('schedule', k.key, ev))) k.thread = t.id
+        }
+        scheduleRuns.set(t, runs.set(run, t.id))
+      }
+    }
     d = await applyRule(ruleForVerdict(decided.v, ev, decided.item, decided.st, cfg), ev)
     if (d.batch && decided.v.wake_at != null) d.wake_at = decided.v.wake_at
     if (ev.tkey && d.rule !== 'closed-thread' && d.itemTake !== 'unavailable') bindThread(ev, d, String(decided.item.kind))
@@ -3710,6 +3734,7 @@ function firstStoppedCall(t: Thread): boolean {
   return !handed
 }
 
+const closedForPeer = (t: Thread) => t.state === 'closed' && !t.closed_for_schedule
 function stoppedItem(ev: InEvent, t: Thread, laneId: string | null): Decision {
   recordIncomingHop(t, ev); saveState()
   const call = meshCall(ev)
@@ -3724,7 +3749,7 @@ function stoppedItem(ev: InEvent, t: Thread, laneId: string | null): Decision {
     obligations: followup ? handedObligations(ev, evClassOf(ev)).filter(o => o.kind === 'peer') : [],
     fields: { stop: { why: 'already-stopped', thread: t.id, note: t.stopped }, did: text, ...(quiet ? { stopped_delivery: stoppedDelivery(ev) } : {}) } })
   // A closed thread must stay closed when the keyed router handles this delivery.
-  return { rule: t.state === 'closed' ? 'closed-thread' : 'thread-gate', target: 'ledger', lane: laneId ?? undefined,
+  return { rule: closedForPeer(t) ? 'closed-thread' : 'thread-gate', target: 'ledger', lane: laneId ?? undefined,
     note: `already stopped (${t.stopped}): recorded, nobody woken`, thread: t.id }
 }
 
@@ -3899,7 +3924,7 @@ async function applyRule(r: Rule, ev: InEvent): Promise<InboundDecision> {
     const thread = ev.tkey?.thread ?? owner?.thread ?? ev.thread
     const t = thread && threadById(thread)
     if (ev.source === 'mesh' && t && t.stopped && (!t.peer || t.peer === ev.from)
-        && (meshCall(ev) || (t.state !== 'closed' && laneSummary(t.lane)?.status !== 'closed'))) {
+        && (meshCall(ev) || (!closedForPeer(t) && laneSummary(t.lane)?.status !== 'closed'))) {
       if (meshCall(ev) && (ev.no_reply || ev.urgency === 'silent')) {
         const refs = await takeRouterItems(itemReceiver!, ev.onsen_items)
         if (!refs.length) return { rule: 'thread-gate', target: 'ledger', itemTake: 'unavailable', note: 'quiet Item not granted' }
@@ -3913,7 +3938,7 @@ async function applyRule(r: Rule, ev: InEvent): Promise<InboundDecision> {
   if (meshCall(ev)) {
     const id = ev.tkey?.thread ?? threadOwnerFor(ev)?.thread ?? ev.thread
     const t = id ? threadById(id) : undefined
-    const laneClosed = t?.state === 'closed' || (t?.lane && laneSummary(t.lane)?.status === 'closed')
+    const laneClosed = (t && closedForPeer(t)) || (t?.lane && laneSummary(t.lane)?.status === 'closed')
     if (t && (!t.peer || t.peer === ev.from) && (t.stopped || laneClosed)) {
       // A retired lane still forwards its non-silent results, including no_reply.
       gated = !!t.stopped && !laneClosed

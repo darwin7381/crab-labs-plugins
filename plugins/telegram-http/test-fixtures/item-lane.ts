@@ -60,6 +60,12 @@ const call = (prompt.includes('C2 scheduled receipt') || prompt.includes('peer r
     : { text: 'The owner is waiting for a decision on the original alert.', urgency: 'now' } }
   : { name: 'notify_joey', arguments: { text: 'The fixture alert was handled.', outcome: 'normal' } }
 const capped = prompt.includes('desk-wallet-backup-daily')
+if (prompt.includes('[scheduled][gen-race-hourly]')) {
+  for (const to of ['eve', 'cain']) {
+    const sent = await client.callTool({ name: 'reply_agent', arguments: { line: 'call', to, because: 'Hourly comparison', text: 'Please check your snapshot.' } })
+    if (sent.isError) throw Error('fixture call failed')
+  }
+}
 if (capped) {
   const mail = await client.callTool({ name: 'reply_agent', arguments: { line: 'mail', to: 'nestor',
     title: 'Backup report', ask: 'FYI', text: 'Backup completed.', no_reply: true } })
