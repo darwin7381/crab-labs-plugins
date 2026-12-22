@@ -209,17 +209,17 @@ Discord gateway 同樣場景：兩個 discord.js client 用同 token connect
 /plugin install discord-http@crab-labs-plugins   # 若需要 discord
 ```
 
-驗證 cache 已下載：
+驗證 cache 已下載。下列範例使用 telegram-http 1.59.64 和 discord-http 1.14.6，請先核對已安裝版本，並讓 launchd 的工作目錄指向同一份快取。
 
 ```bash
-ls ~/.claude/plugins/cache/crab-labs-plugins/telegram-http/1.0.0/
+ls -a ~/.claude/plugins/cache/crab-labs-plugins/telegram-http/1.59.64/
 # 應該看到 .claude-plugin/  .mcp.json  server.ts  skills/  package.json ...
 ```
 
 確認 `.mcp.json` 含 `?v=crab-labs` URL 差異化（避免被官方 plugin 的 dedup 邏輯 suppress）：
 
 ```bash
-cat ~/.claude/plugins/cache/crab-labs-plugins/telegram-http/1.0.0/.mcp.json
+cat ~/.claude/plugins/cache/crab-labs-plugins/telegram-http/1.59.64/.mcp.json
 ```
 
 期待輸出：
@@ -404,7 +404,7 @@ cat > "$PLIST" <<EOF
     <string>start</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>/Users/${USERNAME}/.claude/plugins/cache/crab-labs-plugins/telegram-http/1.0.0</string>
+  <string>/Users/${USERNAME}/.claude/plugins/cache/crab-labs-plugins/telegram-http/1.59.64</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key><string>/Users/${USERNAME}/.bun/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
@@ -588,15 +588,16 @@ You're not allowed yet. Run in Claude Code:
 **修法**：cache + marketplace 的 `.mcp.json` URL 加 `?v=crab-labs` query string：
 
 ```bash
-# Cache（claude 實際讀的）
-for plugin in telegram-http discord-http; do
+# Cache（claude 實際讀的）。只改 URL，保留 headersHelper 等既有設定。
+for entry in telegram-http/1.59.64 discord-http/1.14.6; do
+  plugin=${entry%/*}
+  config="$HOME/.claude/plugins/cache/crab-labs-plugins/$entry/.mcp.json"
+  [ -f "$config" ] || continue
   env_var=$(echo $plugin | tr 'a-z-' 'A-Z_'  | sed 's/HTTP/HTTP_PORT/')
   jq --arg url "http://127.0.0.1:\${$env_var}/mcp?v=crab-labs" \
     --arg key $plugin \
-    '.mcpServers = {($key): {type:"http", url: $url}}' \
-    ~/.claude/plugins/cache/crab-labs-plugins/$plugin/1.0.0/.mcp.json \
-    > /tmp/$plugin.mcp.json && mv /tmp/$plugin.mcp.json \
-    ~/.claude/plugins/cache/crab-labs-plugins/$plugin/1.0.0/.mcp.json
+    '.mcpServers[$key].url = $url' \
+    "$config" > "$config.tmp" && mv "$config.tmp" "$config"
 done
 ```
 
