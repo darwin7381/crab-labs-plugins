@@ -86,6 +86,34 @@ async function allowed(fields: object = {}, list?: string) {
   expect(mainState()).toMatchObject({ state: 'idle', stopped_prompt: prompt })
 }
 
+test('main hook versions are visible and warn once per session, including across resume and restart', async () => {
+  await start()
+  const health = async () => (await (await fetch(`http://127.0.0.1:${daemon.port}/healthz`)).json() as any).main_hook
+  const register = async (session_id: string, hook_version?: string) => {
+    const token = readFileSync(join(root, 'tok', String(daemon.port)), 'utf8').trim()
+    const result = await fetch(`http://127.0.0.1:${daemon.port}/lanes/main-event`, {
+      method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+      body: JSON.stringify({ event: 'SessionStart', pid: process.pid, source: 'resume', session_id, hook_version }),
+    })
+    expect(await result.json()).toMatchObject({ accepted: true })
+  }
+  const warnings = () => daemon.log().split('\n').filter(l => l.includes('main hook version'))
+  expect(await health()).toMatchObject({ version: '1.59.65', daemon_version: '1.59.65', status: 'ok' })
+  expect(warnings()).toHaveLength(0)
+  await register(session, '1.59.60')
+  expect(await health()).toMatchObject({ status: 'mismatch', version: '1.59.60' })
+  await register(randomUUID())
+  expect(await health()).toMatchObject({ status: 'unknown', version: null })
+  await register(session)
+  expect(warnings()).toHaveLength(2)
+  await daemon.stop()
+  await boot('')
+  await register(session, '1.59.60')
+  expect(warnings()).toHaveLength(2)
+  await hook('UserPromptSubmit')
+  expect(await health()).toMatchObject({ status: 'ok' })
+}, 30_000)
+
 test('three Tasks, one finished: Stop holds the main with the two remaining IDs and at most 60 characters per subject', async () => {
   await start()
   task('1', 'pending')

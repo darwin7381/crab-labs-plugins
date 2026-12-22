@@ -23,6 +23,7 @@
  */
 import { warnSend } from './outbound-log.ts'
 import { SONNET } from './model-ids.ts'
+import { changelogVersion } from './version-check.ts'
 import { isObservationTime } from './onsen-agent-rows.ts'
 import { COUNTDOWN_MAX_MINUTES, COUNTDOWN_TOOL, countdownEnabled, countdownJob, countdownLine, parseCountdown } from './lanes-countdown.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
@@ -1108,6 +1109,7 @@ type Fanout = { id: string; brief: string; tasks: string[]; members: string[]; r
 type OutboundCall = { owner: string; thread: string | null; cls?: string; peer?: string; callId?: string; no_reply?: boolean
   awaiting?: boolean; answer?: string }
 type State = {
+  hook_warnings?: string[]
   counters: Record<string, number>
   pending_lane_returns?: Record<string, number>   // waiting Item ID → version routed to the explicitly closed lane
   lanes: Record<string, Lane>
@@ -1474,10 +1476,27 @@ function tapWake(line: Record<string, unknown>): void {
     D.log('error', 'lanes: wake observer failed: '+err)
   }
 }
+const daemonVersion = changelogVersion()
+let mainHook: { session_id: string; version: string | null; daemon_version: string; status: string } | undefined
+
 /** /lanes/main-event (and the tests' __mainEvent): the tap sees the event, then M2 handles it */
 function mainEventIn(b: any) {
   try { onsenTap?.mainEvent?.(b) } catch (e) { D.log('error','lanes: main event observer failed: '+e) }
-  return main.mainEvent(b)
+  const reply = main.mainEvent(b)
+  const g = mainGenRow()
+  if (g && !stopping && !b.sub && b.session_id === g.session_id && Number(b.pid) === Number(g.pid)) {
+    const version = typeof b.hook_version === 'string' && /^[\w.+-]{1,64}$/.test(b.hook_version) ? b.hook_version : null
+    if (mainHook && mainHook.session_id === g.session_id && mainHook.version === version) return reply
+    mainHook = { session_id: g.session_id, version, daemon_version: daemonVersion,
+      status: !version ? 'unknown' : version === daemonVersion ? 'ok' : 'mismatch' }
+    if (version !== daemonVersion && !S.hook_warnings?.includes(g.session_id)) {
+      D.log('warn', `lanes: main hook version ${version ?? 'missing'}, daemon ${daemonVersion} session=${g.session_id}`)
+      S.hook_warnings ??= []
+      S.hook_warnings.push(g.session_id)
+      writeStateSnapshot()
+    }
+  }
+  return reply
 }
 export function mainCountdownJob(now = Date.now()) {
   const c = main?.countdown(now)
@@ -11435,8 +11454,9 @@ async function serveLanesHttp(u: URL, req: IncomingMessage, res: ServerResponse)
 /** /healthz extras */
 export function lanesHealth(): Record<string, unknown> {
   if (journal?.failed || lanesStartup) return {lanes_on:false,lanes_state:journal?.failed ? 'failed' : lanesStartup}
+  const session = D?.role === 'tg' ? main?.mainSession()?.session_id ?? null : undefined
   return { lanes_on: true, main_phase: D?.role === 'tg' ? main?.mainPhase() : undefined, main_delivery: D?.role === 'tg' ? main?.deliveryNow() : undefined,   // WO-177 一
-    main_session: D?.role === 'tg' ? main?.mainSession()?.session_id ?? null : undefined,
+    main_session: session, main_hook: session && mainHook?.session_id === session ? mainHook : undefined,
     lanes_running: D?.role === 'tg' ? running.size : undefined, lane_slots: D?.role === 'tg' && LANES_DIR ? laneSlots() : undefined, lanes_queued: D?.role === 'tg' ? [...queue.values()].filter(i => i.state === 'queued').length : undefined,
     followups_pending: D?.role === 'tg' ? Object.values(S?.followups ?? {}).filter(f => f.state === 'pending').length : undefined,
     handoffs_pending: D?.role === 'tg' && events ? journal.pending('event', e => e.state === 'open').filter(e => (e.obligations ?? []).some((o: Ob) => o.kind === 'main' && o.state === 'open')).length : undefined,
