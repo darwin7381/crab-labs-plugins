@@ -48,6 +48,70 @@ async function waitingForMain() {
   return { main, env, journal, root, transcript, logs, turn, post }
 }
 
+test('parallel PostToolUse hooks wait for the main transcript only while work is queued', async () => {
+  const { post, transcript, journal, logs } = await waitingForMain()
+  const tools = ['a', 'b', 'c', 'd']
+  writeFileSync(transcript, '{}\n')
+  const replies = tools.map(id => post(id))
+  await Bun.sleep(100)
+  expect(journal.get('msg', 'one')?.state).toBe('queued')
+  appendFileSync(transcript, tools.map(id => JSON.stringify(toolRow(id)) + '\n').join(''))
+  expect((await Promise.all(replies)).filter(r => r.additionalContext?.includes('did="one"'))).toHaveLength(1)
+  expect(logs).toHaveLength(1)
+  expect(logs[0]).toContain('check=main')
+  const start = performance.now()
+  expect((await post('no-work')).additionalContext).toBeUndefined()
+  expect(performance.now() - start).toBeLessThan(40)
+})
+
+test('a slow Onsen claim cannot rebind the local row taken by a parallel hook', async () => {
+  const { post, env, transcript, journal } = await waitingForMain()
+  writeFileSync(transcript, ['first', 'next'].map(id => JSON.stringify(toolRow(id)) + '\n').join(''))
+  const pending = Promise.withResolvers<void>()
+  let calls = 0
+  env.itemReceiver = () => ({
+    mode: { active: true }, claims: { handbackInTurn: () => false, contextPrefix: () => '', checkMainCall: () => 'open' },
+    async receive() {
+      if (calls++) return { given: new Set() }
+      await pending.promise
+      return { given: new Set(['c']) }
+    }, bind() {},
+  } as any)
+  journal.write('msg', 'call', 'queued', { kind: 'peer', via: 'tg', notif: journal.get('msg', 'one')!.notif,
+    onsen_items: [{ kind: 'call', onsen_item_id: 'c', onsen_version: 1, from: 'atlas' }] })
+  const first = post('first')
+  const next = await post('next')
+  pending.resolve()
+  expect(next.additionalContext).toContain('did="one"')
+  const late = await first
+  expect(late.additionalContext).toContain('did="call"')
+  expect(late.additionalContext).not.toContain('did="one"')
+})
+
+test('a claim that outlasts a retried hook is returned without binding it', async () => {
+  const { post, env, transcript, journal } = await waitingForMain()
+  writeFileSync(transcript, '{}\n')
+  const pending = Promise.withResolvers<void>()
+  const reports: string[] = []
+  env.itemReceiver = () => ({
+    mode: { active: true }, claims: { handbackInTurn: () => false, contextPrefix: () => '', checkMainCall: () => 'open' },
+    async receive() { await pending.promise; return { given: new Set(['c']) } },
+    report(_refs: unknown, outcome: string) { reports.push(outcome) },
+  } as any)
+  journal.write('msg', 'call', 'queued', { kind: 'peer', via: 'tg', notif: journal.get('msg', 'one')!.notif,
+    onsen_items: [{ kind: 'call', onsen_item_id: 'c', onsen_version: 1, from: 'atlas' }] })
+  const start = performance.now()
+  const reply = post('late')
+  appendFileSync(transcript, JSON.stringify(toolRow('late')) + '\n')
+  const result = await reply
+  pending.resolve()
+  expect(performance.now() - start).toBeLessThan(300)
+  expect(result.additionalContext).toContain('did="one"')
+  await Bun.sleep(10)
+  expect(reports).toEqual(['not_taken'])
+  expect(journal.get('msg', 'call')?.state).toBe('queued')
+})
+
 test('PostToolUse without agent_id and with the main prompt cannot pull a message into a background agent', async () => {
   const { main, env, journal, root, transcript, logs, turn, post } = await waitingForMain()
   const child = join(root, 'child.jsonl'), id = 'toolu_0123456789'

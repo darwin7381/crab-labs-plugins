@@ -1197,18 +1197,38 @@ export function createMain(E: MainEnv) {
   async function pull(g: Row, prompt: string, b: MainEvent, only?: Set<string>): Promise<Row[]> {
     const closing = b.event === 'Stop'
     if (!only && !pullable(g, closing)) return []
-    const check = b.event === 'PostToolUse' ? checkMainTool(g.transcript_path, g.session_id, prompt, b.tool_use_id) : 'not_required'
+    const verify = () => checkMainTool(g.transcript_path, g.session_id, prompt, b.tool_use_id)
+    let check = b.event === 'PostToolUse' ? verify() : 'not_required'
+    // The hook can precede the transcript flush. Leave a little of the 300 ms for binding and rendering.
+    const deadline = check === 'not_found' ? performance.now() + 285 : 0
+    while (check === 'not_found' && performance.now() + 40 <= deadline) {
+      await new Promise(resolve => setTimeout(resolve, 40))
+      if (stopped || J().failed || currentGen() !== g || g.prompt_id !== prompt || g.state !== 'in_turn' || !pullable(g)) return []
+      check = verify()
+    }
     const blocked = check !== 'main' && check !== 'not_required'
     logPull(b, check, blocked)
     if (blocked) return []
+    // A newly verified hook also has to fit its lookups in the retry budget. Late claims go back through receiveRows.
+    let expired = false
+    function bounded<T>(work: Promise<T>): Promise<T | null> {
+      if (!deadline) return work
+      let timer: ReturnType<typeof setTimeout>
+      const timeout = new Promise<null>(resolve => {
+        timer = setTimeout(() => { expired = true; resolve(null) }, Math.max(0, deadline - performance.now()))
+      })
+      active++
+      return Promise.race([work.finally(finished), timeout]).finally(() => clearTimeout(timer))
+    }
     const mp = only ? null : deliveryInfo()
-    const mb = mp ? await mp : null
+    const mb = mp ? await bounded(mp) : null
+    if (expired) return []
     const wall = wallDelivery(g)
     if (currentGen() !== g || g.prompt_id !== prompt || g.state !== 'in_turn') return []
     let got = items(r => (!only || only.has(r.id)) && queuedForPull(r, g, closing) && wallAllows(r, wall))     // WO-201: a failed turn's item waits for its retry time
     const verified = checked(got, g, wall.clear)
     if (verified instanceof Promise) {
-      got = await verified
+      got = await bounded(verified) ?? []
       if (currentGen() !== g || g.prompt_id !== prompt || g.state !== 'in_turn') return []
       const fresh = wallDelivery(g)
       got = got.filter(r => r.state === 'queued' && wallAllows(r, fresh))
@@ -1219,9 +1239,15 @@ export function createMain(E: MainEnv) {
       const nextHandback = !bound.some(handback) && !E.itemReceiver?.()?.claims.handbackInTurn(g.session_id) && got.find(handback)
       if (!alarm || !got.includes(alarm)) got = got.filter(r => r.attention || !handback(r) || r === nextHandback)
       got = got.filter(r => !hasCallFrom(r.onsen_items, peers) && readyInTurn(r) && !(r.onsen_items && inFlight.has(r.id)))
-      if (got.some(r => r.onsen_items)) got = await receiveRows(got, true, () => currentGen() === g && g.prompt_id === prompt && g.state === 'in_turn' && ['idle', 'busy'].includes(member() ?? ''))
+      if (got.some(r => r.onsen_items)) {
+        const claims = receiveRows(got, true, () => !expired && currentGen() === g && g.prompt_id === prompt && g.state === 'in_turn' && ['idle', 'busy'].includes(member() ?? ''))
+        got = await bounded(claims) ?? got.filter(r => !r.onsen_items)
+      }
     }
-    if (stopped || J().failed || !got.length) return []
+    if (stopped || J().failed || currentGen() !== g || g.prompt_id !== prompt || g.state !== 'in_turn') return []
+    // The journal updates active rows in place. A faster pull can have taken local rows during the claim.
+    got = got.filter(r => r.state === 'queued')
+    if (!got.length) return []
     carryResume(g, got, prompt)
     const dg = only || wallDelivery(g).active ? null : attachInfo(mb)
     const all = dg ? [...got, dg] : got
