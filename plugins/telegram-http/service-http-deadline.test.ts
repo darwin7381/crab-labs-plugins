@@ -209,8 +209,14 @@ test('disconnect after the IPv4 POST body cannot start AAAA or replay the write'
 })
 
 // Delay starting a real TCP connection instead of relying on the platform's
-// listen backlog and SYN retransmit timing. The review's Linux stall exceeded 1s.
-for (const only of [true, false]) test(`the ${only ? 'only' : 'last'} A keeps its socket past one second without an AAAA`, async () => {
+// listen backlog and SYN retransmit timing. In slow-dual the SYN retry succeeds
+// after one second, but the advertised IPv6 endpoint refuses connections.
+const first = { address: '192.0.2.1', family: 4 }
+for (const [name, answers, expected] of [
+  ['the only A keeps its socket past one second without an AAAA', [v4], [v4.address]],
+  ['the last A keeps its socket past one second without an AAAA', [first, v4, v4], [first.address, v4.address]],
+  ['slow-dual: the last A keeps its socket past one second when IPv6 refuses', [v4, v6], [v4.address]],
+] as const) test(name, async () => {
   let writes = 0
   const server = Bun.serve({ hostname: v4.address, port: 0, async fetch(req) {
     writes++
@@ -218,20 +224,26 @@ for (const only of [true, false]) test(`the ${only ? 'only' : 'last'} A keeps it
   } })
   const net = require('node:net')
   const dial = net.connect
-  let attempts = 0
+  const attempts: string[] = []
   const stub = spyOn(net, 'connect').mockImplementation((opts: any, ...rest: any[]) => {
     if (opts.host !== 'slow.test') return dial(opts, ...rest)
+    let address = ''
+    opts.lookup(opts.host, {}, (_err: unknown, ip: string) => { address = ip })
+    attempts.push(address)
     const socket = new Socket()
-    if (++attempts === 1 && !only) queueMicrotask(() => socket.destroy(Object.assign(Error('unreachable'), { code: 'ENETUNREACH' })))
-    else setTimeout(() => { if (!socket.destroyed) socket.connect(server.port!, v4.address) }, 1150)
+    if (address === v4.address) {
+      setTimeout(() => { if (!socket.destroyed) socket.connect(server.port!, address) }, 1150)
+    } else {
+      const code = address === v6.address ? 'ECONNREFUSED' : 'ENETUNREACH'
+      queueMicrotask(() => socket.destroy(Object.assign(Error(code), { code })))
+    }
     return socket
   })
   try {
-    const first = { address: '192.0.2.1', family: 4 }
-    const send = serviceFetch(undefined, { resolve: async () => only ? [v4] : [first, v4, v4] })
+    const send = serviceFetch(undefined, { resolve: async () => [...answers] })
     const r = await send('http://slow.test:' + server.port, { method: 'POST', body: 'once', signal: AbortSignal.timeout(3500) })
     expect(await r.text()).toBe('once')
-    expect(attempts).toBe(only ? 1 : 2)
+    expect(attempts).toEqual(expected)
     expect(writes).toBe(1)
   } finally { stub.mockRestore(); await server.stop(true) }
 })

@@ -60,7 +60,7 @@ export function agentOptions(origin: string) {
 type DialOptions = { resolve?: (host: string) => Promise<LookupAddress[]>; ca?: string; poolIdleMs?: number }
 const CONNECT_MS = 10_000 // includes DNS, CONNECT and TLS, never the response
 const DNS_CACHE_MS = 5000
-const TCP_CONNECT_MS = 1000 // only while another address is available
+const TCP_CONNECT_MS = 1000 // only between IPv4 candidates, before TLS
 const RETRY_CONNECT = /^(?:E(?:HOSTUNREACH|HOSTDOWN|NETUNREACH|NETDOWN|ADDRNOTAVAIL|CONNREFUSED|CONNRESET|TIMEDOUT)|UND_ERR_CONNECT_TIMEOUT)$/
 
 // Bun can return only one /etc/hosts entry with all:true. Share lookups
@@ -89,14 +89,13 @@ function directConnector(origin: string, { resolve, ca }: DialOptions): buildCon
   // Once handed to undici it is too late to fall back to another address.
   async function dial(params: DialParams) {
     const { signal } = params
-    const attempt = (ip?: LookupAddress, fallback?: true | (() => Promise<boolean>)) => new Promise<Socket>((accept, reject) => {
+    const attempt = (ip?: LookupAddress, moreIPv4 = false) => new Promise<Socket>((accept, reject) => {
       signal.throwIfAborted()
       const connect = buildConnector({
         ...tls, lookup: ip ? (_name, _options, done) => done(null, ip.address, ip.family) : undefined,
       })
       let timer: ReturnType<typeof setTimeout> | undefined
-      let pending = true
-      const connected = () => { pending = false; clearTimeout(timer) }
+      const connected = () => clearTimeout(timer)
       const cancel = () => socket.destroy(signal.reason)
       // undici 6 returns the connecting Socket but declares the return type void.
       const socket = connect({ ...params, servername: host }, (err, ready) => {
@@ -107,23 +106,14 @@ function directConnector(origin: string, { resolve, ca }: DialOptions): buildCon
         else accept(ready)
       }) as unknown as Socket
       signal.addEventListener('abort', cancel, { once: true })
-      if (fallback) {
-        // For the last A, keep TCP alive while checking for a real AAAA.
-        // Never cut off a connection that reached TLS during the lookup.
-        timer = setTimeout(async () => {
-          if (fallback !== true && !await fallback()) return
-          if (pending) socket.destroy(new errors.ConnectTimeoutError())
-        }, TCP_CONNECT_MS)
+      if (moreIPv4) {
+        timer = setTimeout(() => socket.destroy(new errors.ConnectTimeoutError()), TCP_CONNECT_MS)
         socket.once('connect', connected)
       }
     })
     if (!host) return attempt()
     if (!cached || performance.now() >= cached.expires) cached = resolveHost(host, resolve)
     const batch = cached
-    const hasIPv6 = async () => {
-      try { return (await batch.addresses(6)).length > 0 }
-      catch { return false }
-    }
     let failure: unknown
     for (const family of [4, 6] as const) {
       signal.throwIfAborted()
@@ -133,8 +123,10 @@ function directConnector(origin: string, { resolve, ca }: DialOptions): buildCon
       signal.throwIfAborted()
       const candidates = [...new Map(addresses.map(ip => [ip.address, ip])).values()]
       for (const [i, ip] of candidates.entries()) {
-        const fallback = i + 1 < candidates.length ? true : family === 4 ? hasIPv6 : undefined
-        try { return await attempt(ip, fallback) }
+        // An AAAA record does not imply working IPv6. Let the last A use
+        // the remaining deadline, falling back on a retryable failure.
+        const moreIPv4 = family === 4 && i + 1 < candidates.length
+        try { return await attempt(ip, moreIPv4) }
         catch (err) {
           signal.throwIfAborted()
           if (!RETRY_CONNECT.test((err as NodeJS.ErrnoException).code ?? '')) throw err
