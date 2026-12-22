@@ -1,7 +1,7 @@
 ## 1.59.64 — 2026-12-22
 
 - Telegram、agent-inbox 與 Discord 以核心鎖確保同一本機 `STATE_DIR` 只有一個 daemon 持有，直到程序退出。升級和回滾須先停妥舊版，詳見[交接檢查單](docs/bot-lock.md)。
-- `service-http` 在 DNS 解析時優先選用 IPv4，同一位址族保留原順序。daemon 不再需要設定 `BUN_OPTIONS=--dns-result-order=ipv4first`。
+- `service-http` 直連時若未指定位址族，會優先選用 IPv4，同一位址族保留原順序。CONNECT 代理不使用這個 lookup，daemon **必須保留** `BUN_OPTIONS=--dns-result-order=ipv4first`。
 - 本版不包含 HTTP 層重寫與 Telegram bridge 投遞可靠性改動。
 
 ## 1.59.63 — 2026-12-22

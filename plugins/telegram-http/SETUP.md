@@ -384,7 +384,9 @@ cat '/Library/Application Support/ClaudeCode/managed-settings.json'
 
 ## 6. 設定 daemon — launchd plist
 
-每個 bot 一份 plist。範例給 channel bot (port 17631)：
+每個 bot 一份 plist。以下範例適用於 channel bot (port 17631)。
+
+launchd 和 systemd 的 daemon 都**必須保留** `BUN_OPTIONS=--dns-result-order=ipv4first`。1.59.64 的 `service-http` 在直連且未指定位址族時也會優先選用 IPv4。CONNECT 代理不使用這個 lookup，仍須設定此旗標。
 
 ### 6.1 寫 plist
 
@@ -409,6 +411,7 @@ cat > "$PLIST" <<EOF
   <dict>
     <key>PATH</key><string>/Users/${USERNAME}/.bun/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
     <key>HOME</key><string>/Users/${USERNAME}</string>
+    <key>BUN_OPTIONS</key><string>--dns-result-order=ipv4first</string>
     <key>TELEGRAM_STATE_DIR</key><string>/Users/${USERNAME}/.claude/channels/telegram</string>
     <key>TELEGRAM_HTTP_PORT</key><string>17631</string>
   </dict>

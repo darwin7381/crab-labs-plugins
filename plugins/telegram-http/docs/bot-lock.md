@@ -4,7 +4,8 @@
 
 ## 1. 停機前記錄
 
-- [ ] 每個 bot 記下主機、執行帳號、解析符號連結後的實際 `STATE_DIR`、埠、角色、管理域、Label 或 unit、入口與工作目錄。記下原版本、原提交與目標快照，核實服務使用 Bun 1.5.0。1.59.64 的 `service-http` 已內建 IPv4 優先，既有的 `BUN_OPTIONS=--dns-result-order=ipv4first` 可保留。只擷取必要欄位，勿保存整份環境、命令列或憑證。
+- [ ] 每個 bot 記下主機、執行帳號、解析符號連結後的實際 `STATE_DIR`、埠、角色、管理域、Label 或 unit、入口與工作目錄。記下原版本、原提交與目標快照，核實服務使用 Bun 1.5.0。只擷取必要欄位，勿保存整份環境、命令列或憑證。
+- [ ] 確認 daemon 啟動設定**保留** `BUN_OPTIONS=--dns-result-order=ipv4first`。1.59.64 的 `service-http` 在直連且未指定位址族時也會優先選用 IPv4。CONNECT 代理不使用這個 lookup，仍須靠此旗標讓 IPv4 優先。
 - [ ] 在卸載前查管理器，記下原 PID、啟動時間、實際 Bun PID、wrapper、子程序及前置腳本。用 `ps -p "$pid" -o pid=,lstart=,stat=` 逐一留存比對基準。
 - [ ] 查遍其他 domain、unit、重複 plist、watchdog、排程及手動程序，先控制所有可能重啟或重新載入的來源。另一個狀態目錄不受這把鎖約束，兩個埠也可能同時健康。
 
