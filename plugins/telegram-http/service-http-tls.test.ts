@@ -3,8 +3,10 @@ import { execFileSync } from 'node:child_process'
 import dns from 'node:dns'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:https'
+import type { LookupFunction } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Agent, request } from 'undici/index.js'
 import { agentOptions } from './service-http.ts'
 
 test('pools never race address families and pin the TLS server name to the host (Epeius #209020)', () => {
@@ -17,15 +19,64 @@ test('pools never race address families and pin the TLS server name to the host 
   expect(agentOptions('http://127.0.0.1:17631').connect).toEqual({ autoSelectFamily: false })
 })
 
+function mockLookup(lookup: LookupFunction) {
+  const resolver: { lookup: LookupFunction } = dns
+  return spyOn(resolver, 'lookup').mockImplementation(lookup)
+}
+
 test('lookup keeps the resolver order within each family', async () => {
   const answers = ['::2', '127.0.0.2', '::1', '127.0.0.1'].map(address => ({ address, family: address.includes(':') ? 6 : 4 }))
-  const resolver = spyOn(dns, 'lookup').mockImplementation((_host, _opts, cb) => cb(null, answers))
+  const resolver = mockLookup((_host, _opts, cb) => cb(null, answers))
   try {
     const { lookup } = agentOptions('https://dual.test').connect
     const ordered = await new Promise((resolve, reject) => {
-      lookup!('dual.test', { all: true }, (err, result) => err ? reject(err) : resolve(result))
+      lookup!('dual.test', { family: 0, all: true, hints: dns.ADDRCONFIG }, (err, result) => err ? reject(err) : resolve(result))
     })
+    expect(resolver).toHaveBeenCalledWith('dual.test', { family: 0, all: true, hints: dns.ADDRCONFIG }, expect.any(Function))
     expect(ordered).toEqual([answers[1], answers[3], answers[0], answers[2]])
+  } finally { resolver.mockRestore() }
+})
+
+test('an undici Agent with family 6 dials ::1 even on a dual-stack host', async () => {
+  const server = Bun.serve({ hostname: '::1', port: 0, fetch: () => new Response('IPv6') })
+  const url = `http://dual.test:${server.port}`
+  const opts = agentOptions(url)
+  const dispatcher = new Agent({ ...opts, connect: { ...opts.connect, family: 6 } })
+  const lookup = dns.lookup
+  const resolver = mockLookup((_host, options, cb) =>
+    lookup(options.family === 6 ? '::1' : '127.0.0.1', options, cb))
+  try {
+    const response = await request(url, { dispatcher, signal: AbortSignal.timeout(3000) })
+    expect(await response.body.text()).toBe('IPv6')
+  } finally {
+    resolver.mockRestore()
+    await dispatcher.destroy()
+    server.stop(true)
+  }
+})
+
+test('family 6 passes V4MAPPED to the resolver for an A-only host', async () => {
+  const options = { family: 6, hints: dns.V4MAPPED, all: false, verbatim: true }
+  const resolver = mockLookup((_host, _opts, cb) => cb(null, '::ffff:127.0.0.1', 6))
+  try {
+    const { lookup } = agentOptions('https://four.test').connect
+    const result = await new Promise((resolve, reject) => {
+      lookup!('four.test', options, (err, address, family) => err ? reject(err) : resolve([address, family]))
+    })
+    expect(resolver).toHaveBeenCalledWith('four.test', options, expect.any(Function))
+    expect(result).toEqual(['::ffff:127.0.0.1', 6])
+  } finally { resolver.mockRestore() }
+})
+
+test('lookup(host, callback) returns one IPv4 address and its family', async () => {
+  const resolver = mockLookup((_host, _opts, cb) =>
+    cb(null, [{ address: '::1', family: 6 }, { address: '127.0.0.1', family: 4 }]))
+  try {
+    const { lookup } = agentOptions('https://dual.test').connect
+    const result = await new Promise((resolve, reject) => {
+      lookup!('dual.test', (err, address, family) => err ? reject(err) : resolve([address, family]))
+    })
+    expect(result).toEqual(['127.0.0.1', 4])
   } finally { resolver.mockRestore() }
 })
 

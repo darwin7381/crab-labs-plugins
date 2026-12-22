@@ -31,10 +31,14 @@ function networkCode(error: Error): string | undefined {
 
 export const KEEP_ALIVE = { keepAliveTimeout: 60_000, keepAliveMaxTimeout: 60_000 } as const
 
-// Bun can return AAAA first even on hosts without an IPv6 route. Match
-// --dns-result-order=ipv4first without changing the process-wide resolver.
-const ipv4First: LookupFunction = (host, options, callback) => {
-  dns.lookup(host, { all: true }, (error, addresses) => {
+// Prefer IPv4 for direct connections when either family is allowed. CONNECT
+// proxies use a separate connector and still need --dns-result-order=ipv4first.
+type LookupCallback = Parameters<LookupFunction>[2]
+function ipv4First(host: string, ...args: [LookupCallback] | [dns.LookupOptions | number, LookupCallback]) {
+  const [input, callback] = args.length === 1 ? [undefined, args[0]] as const : args
+  const options: dns.LookupOptions = typeof input === 'number' ? { family: input } : input ?? {}
+  if (options.family !== undefined && options.family !== 0) return dns.lookup(host, options, callback)
+  dns.lookup(host, { ...options, all: true }, (error, addresses) => {
     if (error) return callback(error, '')
     const ordered = [...addresses].sort((a, b) => a.family - b.family)
     if (options.all) return callback(null, ordered)
