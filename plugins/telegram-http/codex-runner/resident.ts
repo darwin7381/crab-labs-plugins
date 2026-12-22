@@ -68,13 +68,13 @@ export class AppClient {
 }
 
 /** start app-broker.ts (detached: it outlives this runner) unless something already listens at the socket */
-export function startBroker(o: { sock: string; codexBin: string; args: string[]; env: NodeJS.ProcessEnv; cwd: string; log: string }): number | null {
+export function startBroker(o: { sock: string; codexBin: string; args: string[]; env: NodeJS.ProcessEnv; cwd: string; log: string; tag?: string }): number | null {
   mkdirSync(dirname(o.sock), { recursive: true, mode: 0o700 })
   mkdirSync(dirname(o.log), { recursive: true, mode: 0o700 })
   const fd = openSync(o.log, 'a', 0o600)
   try {
     const p = spawn(process.execPath, [join(import.meta.dir, 'app-broker.ts'), o.sock, '--', o.codexBin, 'app-server', ...o.args],
-      { cwd: o.cwd, detached: true, stdio: ['ignore', fd, fd], env: { ...o.env, CODEX_BROKER_TAG: brokerTag(o.codexBin, o.args) } })
+      { cwd: o.cwd, detached: true, stdio: ['ignore', fd, fd], env: { ...o.env, CODEX_BROKER_TAG: o.tag ?? brokerTag(o.codexBin, o.args) } })
     p.unref()
     return p.pid ?? null
   } finally { closeSync(fd) }

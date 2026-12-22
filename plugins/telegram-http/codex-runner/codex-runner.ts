@@ -2023,7 +2023,7 @@ export class CodexRunner {
         if (board) env.CODEX_BOARD_TOKEN = board.token
         mkdirSync(join(this.tmuxDir({ id: 'res' } as Job), 'tmp'), { recursive: true, mode: 0o700 })
         mkdirSync(this.homeSess().dir, { recursive: true, mode: 0o700 })
-        const pid = startBroker({ sock, codexBin: this.cfg.codexBin, args: this.appArgs(), env, cwd: this.homeSess().dir, log: join(this.cfg.stateDir, 'app-broker.log') })
+        const pid = startBroker({ sock, codexBin: this.cfg.codexBin, args: this.appArgs(), env, cwd: this.homeSess().dir, log: join(this.cfg.stateDir, 'app-broker.log'), tag: this.wantTag() })
         this.log('info', `resident: app-broker started (pid ${pid}) at ${sock}`)
         for (let i = 0; i < 100 && !hello && !this.stopped; i++) { await Bun.sleep(100); if (existsSync(sock)) hello = await client.open(3_000) }
       }
@@ -2168,8 +2168,10 @@ export class CodexRunner {
     const open = jobs.filter(x => x.state === 'running')
     const last = rs.last_text, status = String(turn.status ?? ''), err = String(turn.error?.message ?? '')
     const why = rs.interrupt_why, wasReminder = rs.reminder
+    let reminding = false
     rs.turn_id = null; rs.interrupt_why = null; rs.reminder = false; rs.last_event_at = this.iso()
-    this.log('info', `resident: turn ${turn.id} ${status}${err ? ` (${cut(err, 160)})` : ''}: ${jobs.length} job(s), ${open.length} not answered`)
+    const wakes = jobs.filter(x => x.wake).length
+    this.log('info', `resident: turn ${turn.id} ${status}${err ? ` (${cut(err, 160)})` : ''}: ${jobs.length - wakes} item(s) and ${wakes} wake(s), ${open.filter(x => !x.wake).length} item(s) not answered with the answer tool`)
     for (const x of open.filter(x => x.wake)) this.resFinish(x, last, 'completed')
     const left = open.filter(x => !x.wake)
     if (status === 'failed') {
@@ -2183,20 +2185,29 @@ export class CodexRunner {
         else this.resFinish(x, `${this.name} 這一件沒有回覆（回合結束，提醒過一次也沒回）。`, 'failed')
       } else {
         rs.turn_jobs = []
+        reminding = true
         this.resRemind(why ? `上一回合${why}，runner 中斷了它` : '這一回合結束了', left)
       }
     }
     if (!rs.turn_id) rs.turn_jobs = rs.turn_jobs.filter(id => this.state.jobs.find(x => x.id === id)?.state === 'running')
     this.save()
     this.closeSpanIfIdle('done')
+    if (!reminding && status !== 'failed') this.renewIfStale()    // the moment between two turns: a new app-server now, before the next item goes in
     this.pump()
-    this.later(500, () => this.renewIfStale())
   }
-  /** an app-server an older runner started (other tools, other settings) is restarted once no turn goes on: the next connect starts a new one */
+  /** what the app-server should have been started with: its arguments and the member's persona (Codex reads <CODEX_HOME>/AGENTS.md when the
+   *  thread loads; bench 12-22 04:04Z: an edited AGENTS.md was read after the restart, the same thread resumed) */
+  wantTag(): string {
+    let persona = ''
+    try { persona = readFileSync(join(this.cfg.codexHome ?? '', 'AGENTS.md'), 'utf8') } catch {}
+    return brokerTag(this.cfg.codexBin, [...this.appArgs(), `persona:${Bun.hash(persona).toString(16)}`])
+  }
+  /** an app-server an older runner started (other tools, other settings), or with a persona since changed, is restarted once no turn goes on:
+   *  the next connect starts a new one */
   private renewIfStale(): void {
     const h = this.app?.hello, rs = this.res()
     if (!h || this.stopped || rs.turn_id || this.app?.closed || this.feeding > 0) return
-    const want = brokerTag(this.cfg.codexBin, this.appArgs())
+    const want = this.wantTag()
     if (h.tag === want) return
     this.log('info', `resident: app-server ${h.instance.slice(0, 8)} was started with other settings (tag ${h.tag ?? 'none'}, now ${want}): restarted while idle`)
     try { process.kill(h.pid, 'SIGTERM') } catch {}

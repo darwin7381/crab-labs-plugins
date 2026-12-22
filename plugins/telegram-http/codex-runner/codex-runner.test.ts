@@ -2993,6 +2993,24 @@ describe('CODEX_RUNNER_RESIDENT (12-22, Chiron mesh 57181; Joey TG chiron:3678):
     expect(onsen.reportsOf(m1)).toEqual(['in_session', 'completed'])
   }, 60_000)
 
+  test('the member\'s persona changed: the app-server is restarted between two turns (never during one), the same thread resumed', async () => {
+    const { onsen, cfg, codexLog } = take()
+    writeFileSync(join(cfg.codexHome!, 'AGENTS.md'), '# v1\n')
+    onsen.mode = 'take'
+    onsen.call('961', 'nestor', 9610); onsen.call('962', 'nestor', 9620)
+    const c1 = onsen.addItem('call', { text: 'SLEEP:1 第一件', msg_id: 9610 }, { from: 'nestor', call_id: '961' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => ev(codexLog, 'turn-start').length === 1, 15_000, 'the first turn')
+    writeFileSync(join(cfg.codexHome!, 'AGENTS.md'), '# v2\n')                 // edited while the turn goes on
+    await until(settled(onsen, c1), 15_000, 'the first answered')
+    await until(() => ev(codexLog, 'app-start').length === 2, 10_000, 'a new app-server after the turn')
+    expect(ev(codexLog, 'interrupt')).toHaveLength(0)
+    const c2 = onsen.addItem('call', { text: '第二件', msg_id: 9620 }, { from: 'nestor', call_id: '962' })
+    await until(settled(onsen, c2), 15_000, 'the second answered by the new one')
+    expect(ev(codexLog, 'thread').at(-1)).toMatchObject({ method: 'thread/resume' })
+  }, 60_000)
+
   test('the usage limit in the resident thread: its job waits (not failed); the app-server says when it lifted, the job goes in again', async () => {
     const { onsen, cfg, codexLog } = take({ wallProbeMs: 300 })
     writeFileSync(join(cfg.codexHome!, 'LIMIT'), '')
