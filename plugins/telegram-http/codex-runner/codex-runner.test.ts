@@ -15,7 +15,7 @@
 // No real tmux anywhere (a stand-in that logs). Run: bun test codex-runner/codex-runner.test.ts
 import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { CodexRunner, MAIL_PROTOCOL, alertKey, usageWall, cleanConfig, codexHomeReady, configFromEnv, declinesReply, lastUsed, madeBy, mailPrompt, procsUnder, readEvents, reposUnder, safeName, setupCodexHome, snapshot, socketsUnder, tmuxLabel, tmuxShim, unsavedWork, type Cfg } from './codex-runner.ts'
@@ -3095,6 +3095,26 @@ describe('CODEX_RUNNER_RESIDENT (12-22, Chiron mesh 57181; Joey TG chiron:3678):
     await until(settled(onsen, c1), 15_000, 'the item answered')
     expect(ev(codexLog, 'interrupt')).toHaveLength(0)
     expect(ev(codexLog, 'rollover')).toHaveLength(1)
+  }, 60_000)
+
+  test('Chiron mesh 57896: reply to joey goes into the member\'s conversation with Joey; a compaction gets the anchors line; ~/.local/bin on PATH; the fleet file linked and in the tag; the mail protocol says answer', async () => {
+    const fleet = join(tmpdir(), `fleet-doc-${process.pid}-${Date.now()}.md`)
+    writeFileSync(fleet, '# FLEET v1\n')
+    const { onsen, cfg, codexLog } = take({ reportConversation: '288', fleetDoc: fleet })
+    onsen.mode = 'take'
+    onsen.call('996', 'nestor', 9960)
+    const c1 = onsen.addItem('call', { text: 'TELLJOEY COMPACT SLEEP:2 背景做完要講', msg_id: 9960 }, { from: 'nestor', call_id: '996' })
+    const r = runner(cfg)
+    await r.start()
+    await until(settled(onsen, c1), 15_000, 'answered')
+    expect(onsen.records.some(x => x.conversation_id === '288' && x.body === '背景工作做完了')).toBe(true)
+    await until(() => ev(codexLog, 'steer').some((x: any) => String(x.text).includes('對話剛被壓縮')), 10_000, 'the anchors line')
+    const link = join(r.state.sessions[`t:${H}`]!.dir, 'AGENTS.md')
+    expect(readlinkSync(link)).toBe(fleet)
+    expect(r.childEnv().PATH!.split(':')).toContain(join(homedir(), '.local', 'bin'))
+    const before = r.wantTag(); writeFileSync(fleet, '# FLEET v2\n'); expect(r.wantTag()).not.toBe(before)
+    expect(mailPrompt({ id: 1, from: 'a', title: 't', body: 'b' }, { resident: true })).toContain('用 fleet 的 answer 回這一件')
+    rmSync(fleet, { force: true })
   }, 60_000)
 
   test('the usage limit in the resident thread: its job waits (not failed); the app-server says when it lifted, the job goes in again', async () => {

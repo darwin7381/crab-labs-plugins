@@ -104,9 +104,10 @@ export const ANSWER_TOOL = {
 export const REPLY_TOOL = {
   name: 'reply',
   description: '回一個人（Joey 或其他人）的那一件，但不結掉它：在他的對話發一則新訊息，他手機會響。一接下先用它回一句你自己的話（看到了什麼、接下來做什麼），'
-    + '之後每一段進度、卡住、要他定的事也用它，可以發很多次。做完用 answer 回最後那一則，才結掉。同伴和程式的件不用報進度，直接 answer。',
+    + '之後每一段進度、卡住、要他定的事也用它，可以發很多次。做完用 answer 回最後那一則，才結掉。同伴和程式的件不用報進度，直接 answer。'
+    + 'to 填 joey：不對哪一件，直接發到你跟 Joey 的對話（例如背景工作做完、你主動要讓他知道的事）。',
   inputSchema: { type: 'object', properties: {
-    to: { type: 'string', description: '那一件的代號，例如 #j612' },
+    to: { type: 'string', description: '那一件的代號（例如 #j612），或 joey（發到你跟 Joey 的對話）' },
     text: { type: 'string', description: '給他看的一則（markdown）' },
   }, required: ['to', 'text'] },
 }

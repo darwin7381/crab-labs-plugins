@@ -100,6 +100,11 @@ export type Cfg = {
   /** CODEX_RUNNER_FIRST_REPLY_S (60): a person's item in the resident thread with no reply and no answer after this long gets a reminder steered
    *  to the member (never a reply written for it: Joey TG mnemosyne:302). 12-22 Chiron mesh 57868: Joey's message to KOT Astra waited 21 min */
   firstReplyMs?: number
+  /** CODEX_RUNNER_FLEET_DOC (12-22, Chiron mesh 57896 §1): the fleet's file for Codex members (what each thing in the global rules is on
+   *  Codex), read with the root AGENTS.md and the persona: linked as AGENTS.md into the resident thread's folder (Codex reads the project's
+   *  AGENTS.md files from the root down to that folder when the thread loads). Default ~/Development/Joey-Crablabs-Skills/codex-members/FLEET.md;
+   *  off: none */
+  fleetDoc?: string | null
   /** how long after an answer is written its delivery is checked (WO-235; tests shorten it) */
   deliveryCheckMs?: number
   /** CODEX_RUNNER_ALERT_TO: the member told (a peer_call) when an answer still did not reach its person after being written again */
@@ -272,6 +277,8 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     wakePollMs: Math.max(1, Math.min(60, Number(env.CODEX_RUNNER_WAKE_POLL_S) || 3)) * 1000,
     resident: onUnless0(env.CODEX_RUNNER_RESIDENT),
     firstReplyMs: Math.max(5, num(env.CODEX_RUNNER_FIRST_REPLY_S, 60)) * 1000,
+    fleetDoc: /^off$/i.test((env.CODEX_RUNNER_FLEET_DOC ?? '').trim()) ? null
+      : (env.CODEX_RUNNER_FLEET_DOC ?? '').trim() || join(home, 'Development', 'Joey-Crablabs-Skills', 'codex-members', 'FLEET.md'),
     wallProbeMs: /^(0|off)$/i.test((env.CODEX_RUNNER_WALL_PROBE_S ?? '').trim()) ? 0 : Math.max(5, num(env.CODEX_RUNNER_WALL_PROBE_S, 60)) * 1000,
     priorityBad: /^(0|1)?$/.test((env.CODEX_RUNNER_PRIORITY ?? '').trim()) ? null : env.CODEX_RUNNER_PRIORITY!.trim().slice(0, 60),
     tmuxBin: tmuxBinOf(env), tmuxRoot: ((env.CODEX_RUNNER_TMUX_ROOT ?? '').trim() || '/tmp').replace(/\/+$/, '') || '/tmp',
@@ -572,7 +579,9 @@ export type ResState = { thread_id: string | null; instance: string | null; turn
   /** what the turn is doing now (the member's status line: a tool, or thinking) */
   doing?: { kind: 'thinking' | 'tool'; tool: string | null; since: string } | null
   /** the tag the member was asked to roll its turn over for (a turn keeps the tools it started with; a long turn would never see new ones) */
-  rollover_tag?: string | null }
+  rollover_tag?: string | null; rollover_turn?: string | null
+  /** the re-anchor line still to go in (the thread was compacted while no turn ran) */
+  after_compact?: string | null }
 const BUSY: ReadonlySet<JobState> = new Set(['starting', 'running', 'finishing'])
 const OPEN: ReadonlySet<JobState> = new Set(['lookup', 'queued', 'starting', 'running', 'finishing'])
 const KEEP_DONE = 200
@@ -656,10 +665,13 @@ export function contextOf(p: Record<string, any>): string[] {
  *  whether to reply, and what, is the model's own decision) */
 export const MAIL_PROTOCOL = 'runner 已經替你打開這封信（寄件人看到已讀），跑完替你勾掉。照信處理。要不要回寄件人由你決定：要回，這一跑最後一段話就是回信，'
   + 'runner 原文寄回這封信（最多 3500 字，超過 Onsen 不收）；不用回，最後一段的第一行只寫「不回信」（後面可寫原因），runner 不寄任何東西。不要用別的方法另外回這封信。'
+/** 12-22 (Chiron mesh 57896 §4): the resident member answers a mail with the answer tool, never with its last paragraph */
+export const MAIL_PROTOCOL_RESIDENT = 'runner 已經替你打開這封信（寄件人看到已讀），你回了以後替你勾掉。照信處理。要不要回寄件人由你決定：要回，用 fleet 的 answer 回這一件，'
+  + 'runner 原文寄回這封信（最多 3500 字，超過 Onsen 不收）；不用回，用 answer 回，第一行只寫「不回信」（後面可寫原因），runner 不寄任何東西。不要用別的方法另外回這封信。'
 /** WO-240: a mail as the run reads it (GET /mail/<id>'s fields; ticket: the number of its board ticket, if any; replyPolicy: v1's
  *  reply_policy, null when v1 did not answer: then no_reply decides). Facts and the protocol only: no reply text */
 export function mailPrompt(m: { id: string | number; from: string; title: string; ask?: string | null; body: string; deadline?: string | null
-  reply_to_id?: string | number | null; no_reply?: boolean }, o: { ticket?: string | null; replyPolicy?: string | null } = {}): string {
+  reply_to_id?: string | number | null; no_reply?: boolean }, o: { ticket?: string | null; replyPolicy?: string | null; resident?: boolean } = {}): string {
   const wants = o.replyPolicy ? o.replyPolicy === 'required' : m.no_reply !== true
   return [`〔信 #${m.id}〕寄件人：${m.from}｜標題：${m.title}`,
     ...(m.ask ? [`要你：${m.ask}`] : []),
@@ -667,7 +679,7 @@ export function mailPrompt(m: { id: string | number; from: string; title: string
     ...(m.deadline ? [`期限：${m.deadline}`] : []),
     ...(m.reply_to_id != null && String(m.reply_to_id) !== '' ? [`回覆 #${m.reply_to_id}`] : []),
     wants ? '寄件人要你回' : '寄件人標了不用回',
-    '── 內文 ──', m.body, '── 內文完 ──', '', MAIL_PROTOCOL].join('\n')
+    '── 內文 ──', m.body, '── 內文完 ──', '', o.resident ? MAIL_PROTOCOL_RESIDENT : MAIL_PROTOCOL].join('\n')
 }
 /** WO-240: the run's last message declines to reply: its first non-empty line, without markdown decoration (* _ # > ` and spaces) and a
  *  trailing colon, starts with 不回信 */
@@ -2026,6 +2038,7 @@ export class CodexRunner {
     if (this.appConnecting) return this.appConnecting
     this.appConnecting = (async (): Promise<boolean> => {
       const sock = this.appSock()
+      this.linkFleetDoc()
       const client = new AppClient(sock, m => this.resMessage(m), () => { if (!this.stopped) { this.log('warn', 'resident: the app-server connection closed: connecting again'); this.later(1_000, () => void this.resConnect()) } })
       let hello = existsSync(sock) ? await client.open(3_000) : null
       if (!hello) {
@@ -2059,6 +2072,24 @@ export class CodexRunner {
     })().finally(() => { this.appConnecting = null })
     return this.appConnecting
   }
+  /** <the resident folder>/AGENTS.md → the fleet's file for Codex members (never over a file the member wrote there) */
+  private linkFleetDoc(): void {
+    const doc = this.cfg.fleetDoc
+    if (!doc) return
+    const dir = this.homeSess().dir, link = join(dir, 'AGENTS.md')
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      let cur: string | null = null
+      try { cur = lstatSync(link).isSymbolicLink() ? readlinkSync(link) : 'file' } catch {}
+      if (cur === doc) return
+      if (cur === 'file') { if (!this.fleetDocNamed) { this.fleetDocNamed = true; this.log('warn', `resident: ${link} is the member's own file: the fleet file ${doc} not linked`) } return }
+      if (!existsSync(doc)) { if (!this.fleetDocNamed) { this.fleetDocNamed = true; this.log('warn', `resident: the fleet file ${doc} is not there: not linked`) } return }
+      if (cur !== null) rmSync(link, { force: true })
+      symlinkSync(doc, link)
+      this.log('info', `resident: ${link} → ${doc} (the fleet's file for Codex members, read when the thread loads)`)
+    } catch (e) { this.log('warn', `resident: the fleet file not linked into ${dir}: ${e}`) }
+  }
+  private fleetDocNamed = false
   /** the member's thread in this app-server: the one it had (or the home session's `codex exec` session: the same history), else a new one */
   private async resThread(): Promise<void> {
     const rs = this.res(), app = this.app!
@@ -2093,6 +2124,7 @@ export class CodexRunner {
     else if (m.method === 'item/started' && it && ['commandExecution', 'mcpToolCall', 'fileChange', 'webSearch'].includes(it.type))
       rs.doing = { kind: 'tool', tool: it.type === 'commandExecution' ? 'shell' : it.type === 'mcpToolCall' ? `${it.server}.${it.tool}` : it.type === 'fileChange' ? 'apply_patch' : 'web_search', since: this.iso() }
     else if (m.method === 'item/completed' && it && ['commandExecution', 'mcpToolCall', 'fileChange', 'webSearch'].includes(it.type)) rs.doing = { kind: 'thinking', tool: null, since: this.iso() }
+    if (m.method === 'thread/compacted') this.resCompacted()
     if (m.method === 'turn/started' && !rs.turn_id && p.turn?.id) rs.turn_id = p.turn.id
     else if (m.method === 'item/completed' && p.item?.type === 'agentMessage' && (!rs.turn_id || p.turnId === rs.turn_id)) rs.last_text = String(p.item.text ?? '')
     else if (m.method === 'turn/completed' && p.turn?.id && p.turn.id === rs.turn_id) { rs.doing = null; this.resTurnEnd(p.turn); return }
@@ -2113,13 +2145,17 @@ export class CodexRunner {
     if (!(await this.resConnect())) { j.state = 'queued'; this.changed(j); return }
     // no turn going on, and the app-server is older than the member's settings or persona (edited while it was idle): a new one first, so
     // this turn reads them (Codex stop review 12-22: a persona edited while idle missed the next turn)
-    if (!this.res().turn_id && this.app?.hello && this.app.hello.tag !== this.wantTag() && (await this.renewNow()) && !(await this.resConnect())) { j.state = 'queued'; this.changed(j); return }
+    if (!this.res().turn_id && this.app?.hello && this.app.hello.tag !== this.wantTag()) {
+      if (!(await this.renewNow()) || !(await this.resConnect())) { j.state = 'queued'; this.changed(j); this.later(5_000, () => this.pump()); return }
+    }
     const rs = this.res(), app = this.app!
     j.resident = true
     j.state = 'running'
     this.stats.runs++
     mkdirSync(join(j.dir!, '.codex-runner'), { recursive: true, mode: 0o700 })
-    const input = [{ type: 'text', text: this.resText(j), text_elements: [] }, ...(j.images ?? []).map(path => ({ type: 'localImage', path }))]
+    const first = rs.after_compact ? [rs.after_compact, ''] : []
+    rs.after_compact = null
+    const input = [{ type: 'text', text: [...first, this.resText(j)].join('\n'), text_elements: [] }, ...(j.images ?? []).map(path => ({ type: 'localImage', path }))]
     rs.turn_jobs.push(j.id)
     let how = ''
     if (rs.turn_id) {
@@ -2148,6 +2184,18 @@ export class CodexRunner {
     const left = (Date.parse(j.started_at ?? '') || this.now()) + (this.cfg.firstReplyMs ?? 60_000) - this.now()
     this.later(Math.max(0, left), () => { this.feedChain = this.feedChain.then(() => this.resNudge(j)).catch(() => {}) })
   }
+  /** the thread was compacted (Chiron mesh 57896 §5: a Claude member gets its anchors back from a hook): one line steered into the turn, or
+   *  put before the next turn's first item */
+  private resCompacted(): void {
+    const rs = this.res()
+    const line = `〔runner：對話剛被壓縮，先讀 ${join(this.cfg.root, 'knowledge', 'REANCHOR.md')} 和它列的定錨檔，再接著做〕`
+    this.log('info', 'resident: the thread was compacted: the anchors line goes in')
+    this.feedChain = this.feedChain.then(async () => {
+      if (!rs.turn_id || !this.app || this.app.closed) { rs.after_compact = line; this.save(); return }
+      try { await this.app.request('turn/steer', { threadId: rs.thread_id, expectedTurnId: rs.turn_id, input: [{ type: 'text', text: line, text_elements: [] }] }, 30_000) }
+      catch { rs.after_compact = line; this.save() }
+    }).catch(() => {})
+  }
   /** a person's item with neither a reply nor its answer after firstReplyMs: one reminder steered to the member (the member writes the reply;
    *  nothing is written to the person) */
   private async resNudge(j: Job): Promise<void> {
@@ -2162,6 +2210,7 @@ export class CodexRunner {
   }
   /** the member's reply to a person's item before its answer (the reply tool): a new message in that conversation, the item stays open */
   async resReply(to: string, text: string): Promise<{ ok: boolean; message: string }> {
+    if (/^joey$/i.test(String(to ?? '').trim())) return this.replyJoey(String(text ?? ''))
     const id = String(to ?? '').trim().replace(/^#/, '')
     const j = this.state.jobs.find(x => x.id === id)
     if (!j || !j.resident) return { ok: false, message: `沒有 #${id} 這一件（代號在每一件開頭的〔#j…〕）` }
@@ -2183,6 +2232,22 @@ export class CodexRunner {
     const d = r.json?.data ?? r.json ?? {}
     this.log('info', `${j.id}: reply ${k} written into conversation ${d.conversation_id ?? j.conversation_id ?? j.chat} (message ${d.message_id ?? d.id ?? '?'})`)
     return { ok: true, message: `已送到${this.resWho(j)}（第 ${k} 則，這一件還開著；做完用 answer 回）` }
+  }
+  /** reply to "joey" (Chiron mesh 57896 §2): a message of its own into the member's conversation with Joey (CODEX_RUNNER_REPORT_CONVERSATION),
+   *  e.g. when background work it started is done; send_to_agent cannot reach a person */
+  private joeySent = 0
+  async replyJoey(text: string): Promise<{ ok: boolean; message: string }> {
+    const conv = this.cfg.reportConversation
+    if (!conv) return { ok: false, message: '這位成員沒有設定跟 Joey 的對話（CODEX_RUNNER_REPORT_CONVERSATION）' }
+    const body = text.trim()
+    if (!body) return { ok: false, message: '回覆是空的' }
+    const key = `codex:joey:${this.cfg.agent}:${Date.now().toString(36)}-${++this.joeySent}`
+    let r: Answer = null
+    try { r = await this.onsen.req('POST', '/messages', { conversation_id: conv, idem_key: key, sent_at: this.iso(), body: cut(body, SAY_MAX), sender: 'main', turn_id: `codex-joey-${this.cfg.agent}` }) } catch (e) { this.stats.last_error = String(e) }
+    if (r?.status !== 200) return { ok: false, message: `沒送出（${r ? `HTTP ${r.status}` : 'Onsen 沒回應'}）；再送一次` }
+    const d = r.json?.data ?? r.json ?? {}
+    this.log('info', `reply to joey: message ${d.message_id ?? d.id ?? '?'} written into conversation ${conv}`)
+    return { ok: true, message: `已送到你跟 Joey 的對話（${conv}）` }
   }
   /** who a job is from, in a line (the tag's header and the answer tool's reply) */
   private resWho(j: Job): string {
@@ -2274,7 +2339,7 @@ export class CodexRunner {
     this.feedChain = this.feedChain.then(async () => {
       if (!(await this.resConnect())) return
       if (rs.turn_id) return                                        // an item started a turn meanwhile: it carries on from there
-      if (this.app?.hello && this.app.hello.tag !== this.wantTag() && (await this.renewNow()) && !(await this.resConnect())) return
+      if (this.app?.hello && this.app.hello.tag !== this.wantTag() && (!(await this.renewNow()) || !(await this.resConnect()))) throw new Error('the app-server could not be renewed')
       const r = await this.app!.request('turn/start', { threadId: rs.thread_id, input: [{ type: 'text', text, text_elements: [] }] }, 120_000)
       if (!rs.turn_id || rs.turn_id !== r?.turn?.id) { rs.turn_id = r?.turn?.id ?? null; rs.turn_started_at = this.iso(); rs.last_text = ''; rs.turns++ }
       rs.turn_jobs = [...new Set([...rs.turn_jobs, ...open.map(x => x.id)])]
@@ -2288,9 +2353,11 @@ export class CodexRunner {
   wantTag(): string {
     let persona = ''
     try { persona = readFileSync(join(this.cfg.codexHome ?? '', 'AGENTS.md'), 'utf8') } catch {}
+    // 12-22 (Chiron mesh 57896 §1): the root AGENTS.md (the fleet's global rules, linked) and the fleet's file for Codex members count too
+    for (const f of [join(this.cfg.root, 'AGENTS.md'), this.cfg.fleetDoc]) if (f) try { persona += '\n\u0000' + readFileSync(f, 'utf8') } catch {}
     let tools = ''
     try { tools = readFileSync(join(import.meta.dir, 'fleet-mcp.ts'), 'utf8') } catch {}   // the tools' own code: a new version is loaded at the next idle moment
-    return brokerTag(this.cfg.codexBin, [...this.appArgs(), `persona:${Bun.hash(persona).toString(16)}`, `tools:${Bun.hash(tools).toString(16)}`])
+    return brokerTag(this.cfg.codexBin, [...this.appArgs(), `persona:${Bun.hash(persona).toString(16)}`, `tools:${Bun.hash(tools).toString(16)}`, 'env:v2'])
   }
   /** restart the app-server now (no turn going on): its socket gone, the next connect starts a new one; false: it did not end */
   private async renewNow(): Promise<boolean> {
@@ -2298,7 +2365,12 @@ export class CodexRunner {
     if (!h) return false
     this.log('info', `resident: app-server ${h.instance.slice(0, 8)} was started with other settings or an older persona: a new one before the next turn`)
     try { process.kill(h.pid, 'SIGTERM') } catch {}
-    for (let i = 0; i < 100 && existsSync(this.appSock()); i++) await Bun.sleep(100)
+    for (let i = 0; i < 50 && existsSync(this.appSock()); i++) await Bun.sleep(100)
+    if (existsSync(this.appSock())) {                                 // 12-22 08:11Z: kot-astra's app-server sat 28 s on SIGTERM; no turn may start in it
+      this.log('warn', `resident: app-server ${h.instance.slice(0, 8)} (pid ${h.pid}) still up 5 s after SIGTERM: SIGKILL`)
+      try { process.kill(h.pid, 'SIGKILL') } catch {}
+      for (let i = 0; i < 100 && existsSync(this.appSock()); i++) await Bun.sleep(100)
+    }
     return !existsSync(this.appSock())
   }
   /** an app-server an older runner started (other tools, other settings), or with a persona since changed, is restarted once no turn goes on:
@@ -2321,7 +2393,7 @@ export class CodexRunner {
       ...left.map(x => `- #${x.id} ${this.resWho(x)}：${cut((x.own_text ?? x.text).split('\n').find(l => l.trim()) ?? '', 120)}`)].join('\n')
     this.feedChain = this.feedChain.then(async () => {
       if (!(await this.resConnect())) return
-      if (!rs.turn_id && this.app?.hello && this.app.hello.tag !== this.wantTag() && (await this.renewNow()) && !(await this.resConnect())) return
+      if (!rs.turn_id && this.app?.hello && this.app.hello.tag !== this.wantTag() && (!(await this.renewNow()) || !(await this.resConnect()))) throw new Error('the app-server could not be renewed')
       const r = await this.app!.request('turn/start', { threadId: rs.thread_id, input: [{ type: 'text', text, text_elements: [] }] }, 120_000)
       if (!rs.turn_id || rs.turn_id !== r?.turn?.id) { rs.turn_id = r?.turn?.id ?? null; rs.turn_started_at = this.iso(); rs.last_text = ''; rs.turns++ }
       rs.turn_jobs = [...new Set([...rs.turn_jobs, ...left.map(x => x.id)])]
@@ -2352,8 +2424,9 @@ export class CodexRunner {
       const rs = this.res()
       if (rs.turn_id && this.app?.hello && !this.app.closed) {
         const want = this.wantTag()
-        if (this.app.hello.tag !== want && rs.rollover_tag !== want) {
+        if (this.app.hello.tag !== want && rs.rollover_turn !== rs.turn_id) {       // once per turn (12-22 08:10Z it was asked twice)
           rs.rollover_tag = want
+          rs.rollover_turn = rs.turn_id
           const text = '〔runner：你的工具或人格檔更新了（例如新的 reply 工具），這一回合看不到，要下一回合才有。把手上這一步做到能停的地方，還沒做完的寫進主檔，然後結束這一回合；runner 會馬上開下一回合讓你接著做，還開著的件也會列給你〕'
           try { await this.app.request('turn/steer', { threadId: rs.thread_id, expectedTurnId: rs.turn_id, input: [{ type: 'text', text, text_elements: [] }] }, 30_000); this.log('info', `resident: turn ${rs.turn_id} asked to roll over (new tools or persona)`) }
           catch (e) { rs.rollover_tag = null; this.log('warn', `resident: rollover not asked: ${e}`) }
@@ -2682,7 +2755,7 @@ export class CodexRunner {
         ticket ??= /WO-(\d+)/i.exec(String(d.title ?? ''))?.[1] ?? /WO-(\d+)/i.exec(body.split('\n').find(l => l.trim()) ?? '')?.[1] ?? null
         Object.assign(m, { from: String(d.from ?? j.caller ?? ''), title: String(d.title ?? ''), ticket })
         j.text = mailPrompt({ id: m.id, from: m.from!, title: m.title!, ask: d.ask, body, deadline: d.deadline, reply_to_id: d.reply_to_id, no_reply: d.no_reply === true },
-          { ticket, replyPolicy })
+          { ticket, replyPolicy, resident: this.residentOn() && !devAsk(j.text) })
         this.log('info', `${j.id}: mail #${m.id} from ${m.from} opened (${d.status ?? '?'})${ticket ? `, ticket WO-${ticket}` : ''}${replyPolicy ? `, reply ${replyPolicy}` : v1ok ? '' : ', v1 not read'}`)
         this.changed(j)
         return 'ok'
@@ -2887,6 +2960,9 @@ export class CodexRunner {
       if (this.cfg.wake) { env.CODEX_WAKE_DIR = this.wakeDir(); env.CODEX_WAKE_SESSION = j.key }   // codex-wake: where, and which session
       if (this.shimDir) env.PATH = `${this.shimDir}:${env.PATH || '/usr/bin:/bin'}`
     }
+    // 12-22 (Chiron mesh 57896 §6): the fleet's own commands (owner, ops) live in ~/.local/bin, which a launchd PATH lacks
+    const local = join(homedir(), '.local', 'bin')
+    if (!(env.PATH ?? '').split(':').includes(local)) env.PATH = `${env.PATH || '/usr/bin:/bin'}:${local}`
     return env
   }
   /** a job's own tmux folder: <tmuxRoot>/cx-<agent>-<job id> */
