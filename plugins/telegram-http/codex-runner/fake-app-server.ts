@@ -25,6 +25,13 @@ type Turn = { id: string; queue: string[]; interrupted: boolean; done: boolean }
 let active: Turn | null = null
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 
+async function reply(to: string, text: string): Promise<void> {
+  if (!SOCK) return
+  try {
+    const r = await fetch('http://runner/reply', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ to, text }), unix: SOCK } as any)
+    log({ ev: 'reply', to, status: r.status, reply: await r.text() })
+  } catch (e) { log({ ev: 'reply-error', to, error: String(e) }) }
+}
 async function answer(to: string, text: string): Promise<void> {
   if (!SOCK) return
   try {
@@ -46,6 +53,8 @@ async function run(t: Turn): Promise<void> {
 async function step(t: Turn, text: string, tags: string[]): Promise<'ok' | 'over'> {
   {
     note('item/completed', { threadId: thread, turnId: t.id, item: { type: 'userMessage', id: `u${++n}`, content: [{ type: 'text', text }] } })
+    const nudge = /^〔runner：#(j\d+)（[^\n]*還沒回他/.exec(text)
+    if (nudge) { await reply(`#${nudge[1]}`, '看到提醒了，馬上處理'); return 'ok' }   // the first-reply reminder: the member writes a reply itself
     if (/^〔runner：/.test(text)) {                               // a reminder: each listed one answered late (NEVER: not even then)
       for (const m of text.matchAll(/^- #(j\d+)/gm)) if (!/NEVER/.test(text)) { await answer(`#${m[1]}`, `late answer ${m[1]}`); tags.push(m[1]!) }
       note('item/completed', { threadId: thread, turnId: t.id, item: { type: 'agentMessage', id: `a${++n}`, text: 'reminder handled' } })
@@ -58,6 +67,7 @@ async function step(t: Turn, text: string, tags: string[]): Promise<'ok' | 'over
       note('turn/completed', { threadId: thread, turn: { id: t.id, status: 'failed', error: { message: m } } })
       return 'over'
     }
+    { const t0 = /〔#(j\d+)/.exec(text)?.[1]; if (t0 && /REPLYFIRST/.test(text)) await reply(`#${t0}`, `先回一句：${text.split('\n').slice(1).find(l => l.trim()) ?? ''}`) }
     const s = /SLEEP:(\d+(?:\.\d+)?)/.exec(text)
     if (s) {
       note('item/started', { threadId: thread, turnId: t.id, item: { type: 'commandExecution', id: `c${++n}`, command: `sleep ${s[1]}`, status: 'inProgress' } })

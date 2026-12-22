@@ -3030,6 +3030,55 @@ describe('CODEX_RUNNER_RESIDENT (12-22, Chiron mesh 57181; Joey TG chiron:3678):
     expect(t2.pid).toBe(apps[1].pid)                                            // its turn ran in the new app-server
   }, 60_000)
 
+  test('reply: a person\'s item gets a reply first (a new message, the item stays open), its answer later closes it; reply on a Call is refused', async () => {
+    const { onsen, cfg, codexLog } = take()
+    onsen.mode = 'take'
+    const m1 = onsen.addItem('message', pm(9810, { text: 'REPLYFIRST SLEEP:1.5 幫我看一下' }), { from: 'joey' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => onsen.records.filter(x => x.conversation_id === '7001').length >= 1, 15_000, 'the reply')
+    expect(settled(onsen, m1)()).toBe(false)                                    // still open after the reply
+    expect(onsen.records[0].body).toContain('先回一句：REPLYFIRST')
+    await until(settled(onsen, m1), 15_000, 'the answer')
+    const recs = onsen.records.filter(x => x.conversation_id === '7001')
+    expect(recs).toHaveLength(2)
+    expect(recs[1].body).toContain('answer to:')
+    expect(ev(codexLog, 'turn-start')[0].text).toContain('先用 fleet 的 reply 回他一句')
+    const j = r.state.jobs.find(x => x.source === 'person')!
+    expect(j.replies).toBe(1)
+    expect(await r.resReply(`#${j.id}`, '再一句')).toMatchObject({ ok: false })          // answered: closed
+  }, 60_000)
+
+  test('a person\'s item with no reply after firstReplyMs: a reminder steered to the member, who replies itself; nothing written to the person by the runner', async () => {
+    const { onsen, cfg, codexLog } = take({ firstReplyMs: 400 })
+    onsen.mode = 'take'
+    onsen.call('982', 'nestor', 9820)
+    const m1 = onsen.addItem('message', pm(9821, { text: 'SLEEP:3 長一點的事' }), { from: 'joey' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => ev(codexLog, 'steer').some((x: any) => String(x.text).includes('你還沒回他一句')), 10_000, 'the reminder')
+    await until(() => onsen.records.some(x => x.conversation_id === '7001' && String(x.body).includes('看到提醒了')), 10_000, 'the member\'s own reply')
+    for (const x of onsen.records) expect(String(x.body)).not.toContain('〔runner：')   // the reminder never reaches the person
+    await until(settled(onsen, m1), 15_000, 'answered')
+    expect(ev(codexLog, 'steer').filter((x: any) => String(x.text).includes('你還沒回他一句'))).toHaveLength(1)   // once
+    const c = onsen.addItem('call', { text: 'SLEEP:1 一通呼叫', msg_id: 9820 }, { from: 'nestor', call_id: '982' })
+    await until(() => r.state.jobs.some(x => x.call_id === '982' && x.state === 'running'), 10_000, 'the Call running')
+    const cj = r.state.jobs.find(x => x.call_id === '982')!
+    expect((await r.resReply(`#${cj.id}`, '進度')).message).toContain('不報進度')
+    await until(settled(onsen, c), 15_000, 'the Call answered')
+  }, 60_000)
+
+  test('the status line of a resident member: what its turn does (a tool, or thinking), never codex exec', async () => {
+    const { onsen, cfg } = take()
+    onsen.mode = 'take'
+    onsen.call('991', 'nestor', 9910)
+    onsen.addItem('call', { text: 'SLEEP:2 跑一個指令', msg_id: 9910 }, { from: 'nestor', call_id: '991' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.observation().sessions[0].doing?.tool === 'shell', 10_000, 'the shell shown')
+    expect(JSON.stringify(r.observation())).not.toContain('codex exec')
+  }, 30_000)
+
   test('the usage limit in the resident thread: its job waits (not failed); the app-server says when it lifted, the job goes in again', async () => {
     const { onsen, cfg, codexLog } = take({ wallProbeMs: 300 })
     writeFileSync(join(cfg.codexHome!, 'LIMIT'), '')

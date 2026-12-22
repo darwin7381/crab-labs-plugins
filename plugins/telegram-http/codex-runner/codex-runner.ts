@@ -97,6 +97,9 @@ export type Cfg = {
   codexBin: string; sandbox: string; max: number; timeoutMs: number; killGraceMs: number; waitS: number
   /** how often a running person's job is checked for new commentary (CODEX_RUNNER_PROGRESS; tests shorten it) */
   progressEveryMs?: number
+  /** CODEX_RUNNER_FIRST_REPLY_S (60): a person's item in the resident thread with no reply and no answer after this long gets a reminder steered
+   *  to the member (never a reply written for it: Joey TG mnemosyne:302). 12-22 Chiron mesh 57868: Joey's message to KOT Astra waited 21 min */
+  firstReplyMs?: number
   /** how long after an answer is written its delivery is checked (WO-235; tests shorten it) */
   deliveryCheckMs?: number
   /** CODEX_RUNNER_ALERT_TO: the member told (a peer_call) when an answer still did not reach its person after being written again */
@@ -268,6 +271,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     wakeBad: /^(0|1)?$/.test((env.CODEX_RUNNER_WAKE ?? '').trim()) ? null : env.CODEX_RUNNER_WAKE!.trim().slice(0, 60),
     wakePollMs: Math.max(1, Math.min(60, Number(env.CODEX_RUNNER_WAKE_POLL_S) || 3)) * 1000,
     resident: onUnless0(env.CODEX_RUNNER_RESIDENT),
+    firstReplyMs: Math.max(5, num(env.CODEX_RUNNER_FIRST_REPLY_S, 60)) * 1000,
     wallProbeMs: /^(0|off)$/i.test((env.CODEX_RUNNER_WALL_PROBE_S ?? '').trim()) ? 0 : Math.max(5, num(env.CODEX_RUNNER_WALL_PROBE_S, 60)) * 1000,
     priorityBad: /^(0|1)?$/.test((env.CODEX_RUNNER_PRIORITY ?? '').trim()) ? null : env.CODEX_RUNNER_PRIORITY!.trim().slice(0, 60),
     tmuxBin: tmuxBinOf(env), tmuxRoot: ((env.CODEX_RUNNER_TMUX_ROOT ?? '').trim() || '/tmp').replace(/\/+$/, '') || '/tmp',
@@ -514,6 +518,9 @@ export type Job = {
   /** CODEX_RUNNER_RESIDENT: this job is in the member's resident thread (no process of its own); reminded: a turn ended with it unanswered
    *  and the next one listed it */
   resident?: boolean; reminded?: boolean
+  /** CODEX_RUNNER_RESIDENT: the member's replies to a person's item before its answer (the reply tool), when it first said anything (a reply or
+   *  the answer), and whether the first-reply reminder was steered */
+  replies?: number; first_reply_at?: string; nudged?: boolean
   /** CODEX_RUNNER_FORK: this run is a fork of its session (codex exec fork <of>) while that session's run <main> goes on */
   fork?: { of: string; main: string }
   /** CODEX_RUNNER_FORK: the forks' answers this run started with (put back if the usage limit stops it) */
@@ -561,7 +568,9 @@ export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, S
   /** CODEX_RUNNER_RESIDENT: the member's one thread; the app-server instance it is loaded in; the turn going on and the jobs in it */
   resident?: ResState } & ItemsState
 export type ResState = { thread_id: string | null; instance: string | null; turn_id: string | null; turn_jobs: string[]; turn_started_at: string | null
-  last_text: string; last_event_at: string | null; turns: number; reminder: boolean; interrupt_why: string | null }
+  last_text: string; last_event_at: string | null; turns: number; reminder: boolean; interrupt_why: string | null
+  /** what the turn is doing now (the member's status line: a tool, or thinking) */
+  doing?: { kind: 'thinking' | 'tool'; tool: string | null; since: string } | null }
 const BUSY: ReadonlySet<JobState> = new Set(['starting', 'running', 'finishing'])
 const OPEN: ReadonlySet<JobState> = new Set(['lookup', 'queued', 'starting', 'running', 'finishing'])
 const KEEP_DONE = 200
@@ -2043,6 +2052,7 @@ export class CodexRunner {
       this.save()
       this.pump()
       this.renewIfStale()
+      for (const x of this.state.jobs) if (x.resident && x.state === 'running' && (x.source === 'person' || x.source === 'say')) this.armNudge(x)
       return true
     })().finally(() => { this.appConnecting = null })
     return this.appConnecting
@@ -2076,9 +2086,14 @@ export class CodexRunner {
       const j = this.state.jobs.find(x => x.id === id)
       if (j && j.state === 'running' && j.dir && j.n) try { appendFileSync(join(j.dir, '.codex-runner', `run-${j.n}.jsonl`), line + '\n') } catch {}
     }
+    const it = p.item
+    if (m.method === 'turn/started') rs.doing = { kind: 'thinking', tool: null, since: this.iso() }
+    else if (m.method === 'item/started' && it && ['commandExecution', 'mcpToolCall', 'fileChange', 'webSearch'].includes(it.type))
+      rs.doing = { kind: 'tool', tool: it.type === 'commandExecution' ? 'shell' : it.type === 'mcpToolCall' ? `${it.server}.${it.tool}` : it.type === 'fileChange' ? 'apply_patch' : 'web_search', since: this.iso() }
+    else if (m.method === 'item/completed' && it && ['commandExecution', 'mcpToolCall', 'fileChange', 'webSearch'].includes(it.type)) rs.doing = { kind: 'thinking', tool: null, since: this.iso() }
     if (m.method === 'turn/started' && !rs.turn_id && p.turn?.id) rs.turn_id = p.turn.id
     else if (m.method === 'item/completed' && p.item?.type === 'agentMessage' && (!rs.turn_id || p.turnId === rs.turn_id)) rs.last_text = String(p.item.text ?? '')
-    else if (m.method === 'turn/completed' && p.turn?.id && p.turn.id === rs.turn_id) { this.resTurnEnd(p.turn); return }
+    else if (m.method === 'turn/completed' && p.turn?.id && p.turn.id === rs.turn_id) { rs.doing = null; this.resTurnEnd(p.turn); return }
     if (this.now() - this.resSavedAt > 5_000) { this.resSavedAt = this.now(); this.save() }
   }
   /** one job into the thread: steered into the turn going on, else a turn of its own (one at a time, in the order they came) */
@@ -2124,7 +2139,48 @@ export class CodexRunner {
     rs.last_event_at = this.iso()
     this.log('info', `${j.id}: ${how} (resident thread ${rs.thread_id}, ${j.images?.length ?? 0} image(s))`)
     this.changed(j)
-    if (this.cfg.progress && j.source === 'person' && j.conversation_id) this.watchProgress(j, j.n)
+    if (j.source === 'person' || j.source === 'say') this.armNudge(j)
+  }
+  private armNudge(j: Job): void {
+    if (j.first_reply_at || j.nudged) return
+    const left = (Date.parse(j.started_at ?? '') || this.now()) + (this.cfg.firstReplyMs ?? 60_000) - this.now()
+    this.later(Math.max(0, left), () => { this.feedChain = this.feedChain.then(() => this.resNudge(j)).catch(() => {}) })
+  }
+  /** a person's item with neither a reply nor its answer after firstReplyMs: one reminder steered to the member (the member writes the reply;
+   *  nothing is written to the person) */
+  private async resNudge(j: Job): Promise<void> {
+    const rs = this.res()
+    if (j.state !== 'running' || j.first_reply_at || j.nudged || !rs.turn_id || !this.app || this.app.closed) return
+    j.nudged = true
+    const waited = Math.round((this.now() - (Date.parse(j.started_at ?? '') || this.now())) / 1000)
+    const text = `〔runner：#${j.id}（${this.resWho(j)}）送進來 ${waited} 秒了，你還沒回他一句。先用 fleet 的 reply 回他一句你自己的話（看到了什麼、接下來做什麼），再接著做；每一段進度也用 reply，做完用 answer 回〕`
+    try { await this.app.request('turn/steer', { threadId: rs.thread_id, expectedTurnId: rs.turn_id, input: [{ type: 'text', text, text_elements: [] }] }); this.log('info', `${j.id}: no reply after ${waited} s: reminder steered into turn ${rs.turn_id}`) }
+    catch (e) { this.log('warn', `${j.id}: the first-reply reminder was not steered: ${e instanceof Error ? e.message : e}`) }
+    this.changed(j)
+  }
+  /** the member's reply to a person's item before its answer (the reply tool): a new message in that conversation, the item stays open */
+  async resReply(to: string, text: string): Promise<{ ok: boolean; message: string }> {
+    const id = String(to ?? '').trim().replace(/^#/, '')
+    const j = this.state.jobs.find(x => x.id === id)
+    if (!j || !j.resident) return { ok: false, message: `沒有 #${id} 這一件（代號在每一件開頭的〔#j…〕）` }
+    if (j.state !== 'running') return { ok: false, message: `#${id} 已經用 answer 結掉了（${j.state}）` }
+    if (j.wake) return { ok: false, message: `#${id} 是叫醒，不用回` }
+    if (j.source !== 'person' && j.source !== 'say') return { ok: false, message: `#${id} 是${this.resWho(j)}：同伴和程式的件不報進度（艦隊規則：進度不逐步報給同伴），做完用 answer 回那一件` }
+    const body = String(text ?? '').trim()
+    if (!body) return { ok: false, message: '回覆是空的' }
+    const k = (j.replies ?? 0) + 1
+    const rec = j.source === 'person'
+      ? { conversation_id: j.conversation_id, idem_key: `codex:reply:${this.cfg.agent}:${j.id}:${k}`, sent_at: this.iso(), body: cut(body, SAY_MAX), sender: 'main', turn_id: `codex-${j.id}` }
+      : { agent: this.cfg.agent, client: 'telegram', chat: j.chat, direction: 'out', idem_key: `codex:reply:${this.cfg.agent}:${j.id}:${k}`, sent_at: this.iso(),
+        body: cut(body, SAY_MAX), sender: 'main', client_msg_id: `cx-${j.id}-r${k}`, turn_id: `codex-${j.id}` }
+    const r = await this.postOut(j, rec)
+    if (r?.status !== 200) return { ok: false, message: `沒送出（${r ? `HTTP ${r.status}` : 'Onsen 沒回應'}）；再送一次` }
+    j.replies = k
+    j.first_reply_at ??= this.iso()
+    this.changed(j)
+    const d = r.json?.data ?? r.json ?? {}
+    this.log('info', `${j.id}: reply ${k} written into conversation ${d.conversation_id ?? j.conversation_id ?? j.chat} (message ${d.message_id ?? d.id ?? '?'})`)
+    return { ok: true, message: `已送到${this.resWho(j)}（第 ${k} 則，這一件還開著；做完用 answer 回）` }
   }
   /** who a job is from, in a line (the tag's header and the answer tool's reply) */
   private resWho(j: Job): string {
@@ -2135,7 +2191,9 @@ export class CodexRunner {
     return `${j.caller ?? '?'} 的${what}${j.call_id ? ` Call ${j.call_id}` : ''}`
   }
   private resText(j: Job): string {
+    const person = j.source === 'person' || j.source === 'say'
     const head = j.wake ? `〔#${j.id}｜${this.resWho(j)}｜${this.iso().slice(11, 16)}Z｜不用回〕`
+      : person ? `〔#${j.id}｜${this.resWho(j)}｜${(j.received_at ?? this.iso()).slice(11, 16)}Z｜先用 fleet 的 reply 回他一句（to="#${j.id}"），每一段進度也用 reply；做完用 answer 回、結掉這一件〕`
       : `〔#${j.id}｜${this.resWho(j)}｜${(j.received_at ?? this.iso()).slice(11, 16)}Z｜處理完用 fleet 的 answer 工具回這一件：to="#${j.id}"${j.mail ? '；不回信就寫「不回信」' : ''}〕`
     return [head, this.promptText(j)].join('\n')
   }
@@ -2148,6 +2206,7 @@ export class CodexRunner {
     if (j.wake) { this.resFinish(j, String(text ?? ''), 'completed'); return { ok: true, message: `#${id} 是叫醒，不用回；記下了` } }
     const body = String(text ?? '').trim()
     if (!body) return { ok: false, message: '回覆是空的' }
+    j.first_reply_at ??= this.iso()
     this.resFinish(j, body, 'completed')
     return { ok: true, message: `#${id} 的回覆交給 runner 送出（${this.resWho(j)}）` }
   }
@@ -2203,7 +2262,9 @@ export class CodexRunner {
   wantTag(): string {
     let persona = ''
     try { persona = readFileSync(join(this.cfg.codexHome ?? '', 'AGENTS.md'), 'utf8') } catch {}
-    return brokerTag(this.cfg.codexBin, [...this.appArgs(), `persona:${Bun.hash(persona).toString(16)}`])
+    let tools = ''
+    try { tools = readFileSync(join(import.meta.dir, 'fleet-mcp.ts'), 'utf8') } catch {}   // the tools' own code: a new version is loaded at the next idle moment
+    return brokerTag(this.cfg.codexBin, [...this.appArgs(), `persona:${Bun.hash(persona).toString(16)}`, `tools:${Bun.hash(tools).toString(16)}`])
   }
   /** restart the app-server now (no turn going on): its socket gone, the next connect starts a new one; false: it did not end */
   private async renewNow(): Promise<boolean> {
@@ -2286,6 +2347,12 @@ export class CodexRunner {
           let b: any = {}
           try { b = await req.json() } catch {}
           const r = this.resAnswer(String(b.to ?? ''), String(b.text ?? ''))
+          return Response.json(r, { status: r.ok ? 200 : 400 })
+        }
+        if (req.method === 'POST' && u.pathname === '/reply') {
+          let b: any = {}
+          try { b = await req.json() } catch {}
+          const r = await this.resReply(String(b.to ?? ''), String(b.text ?? ''))
           return Response.json(r, { status: r.ok ? 200 : 400 })
         }
         if (req.method === 'GET' && u.pathname === '/open') {
@@ -3536,7 +3603,9 @@ export class CodexRunner {
     return { presence: 'online', presence_reason: null, lifecycle: 'ready', main_session_id: 'main',
       sessions: [{ id: 'main', kind: 'main', thread_id: null, activity: run ? 'running' : 'idle', activity_since: run ? s.span!.started_at : (s.idle_since ?? reported),
         turn: run ? { id: s.span!.id, started_at: s.span!.started_at, trigger: s.span!.trigger } : null,
-        doing: run ? { kind: 'tool', tool: this.cfg.engine === 'agy' ? 'agy -p' : TOOL, since: s.span!.started_at } : null,
+        // 12-22 (Chiron mesh 57868): the resident member shows what its turn is doing (a tool, or thinking), not `codex exec`
+        doing: run && this.residentOn() && s.resident?.turn_id ? (s.resident.doing ?? { kind: 'thinking', tool: null, since: s.resident.turn_started_at ?? s.span!.started_at })
+          : run ? { kind: 'tool', tool: this.cfg.engine === 'agy' ? 'agy -p' : TOOL, since: s.span!.started_at } : null,
         blockers: this.walled() ? [{ id: 'usage_limit', reason: 'usage_limit', since: s.walled_since ?? reported, until: s.walled_until!, menu_kind: null, assignee: null, action_id: null,
           summary: `用量到上限，等到 ${s.walled_until!.slice(0, 16).replace('T', ' ')}Z` }] : [], last_turn: s.last_turn }],
       background: { agents: 0, shells: 0, tasks: busy.length, monitors: 0, ...(sendJobs ? { agent_details: jobRows(s.jobs, this.now(), detail) } : {}) },

@@ -94,11 +94,20 @@ async function runner(path: string, init?: RequestInit): Promise<{ status: numbe
 
 export const ANSWER_TOOL = {
   name: 'answer',
-  description: '回你收到的某一件（每一件開頭的〔#j…〕是它的代號）。runner 把這段話送回那一件的來處：呼叫的結果和回覆、對方的對話、信的回信。'
-    + '處理完一件就回那一件，不用等這一回合結束；一件只回一次。不用回的信寫「不回信」。叫醒（背景工作結束）不用回。',
+  description: '回你收到的某一件、並結掉它（每一件開頭的〔#j…〕是它的代號）。runner 把這段話送回那一件的來處：呼叫的結果和回覆、對方的對話、信的回信。'
+    + '處理完一件就回那一件，不用等這一回合結束；一件只回一次，回了就結掉。人的件（Joey 的訊息）在結掉前先用 reply 回他一句、報進度。不用回的信寫「不回信」。叫醒（背景工作結束）不用回。',
   inputSchema: { type: 'object', properties: {
     to: { type: 'string', description: '那一件的代號，例如 #j612' },
     text: { type: 'string', description: '給那一件寄件人看的回覆全文（markdown）' },
+  }, required: ['to', 'text'] },
+}
+export const REPLY_TOOL = {
+  name: 'reply',
+  description: '回一個人（Joey 或其他人）的那一件，但不結掉它：在他的對話發一則新訊息，他手機會響。一接下先用它回一句你自己的話（看到了什麼、接下來做什麼），'
+    + '之後每一段進度、卡住、要他定的事也用它，可以發很多次。做完用 answer 回最後那一則，才結掉。同伴和程式的件不用報進度，直接 answer。',
+  inputSchema: { type: 'object', properties: {
+    to: { type: 'string', description: '那一件的代號，例如 #j612' },
+    text: { type: 'string', description: '給他看的一則（markdown）' },
   }, required: ['to', 'text'] },
 }
 export const OPEN_TOOL = {
@@ -119,6 +128,10 @@ export async function handle(name: string, args: Record<string, unknown>): Promi
       const r = await runner('/answer', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ to: args.to, text: args.text }) })
       return text(String(r.json?.message ?? `HTTP ${r.status}`), r.status !== 200)
     }
+    if (name === 'reply') {
+      const r = await runner('/reply', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ to: args.to, text: args.text }) })
+      return text(String(r.json?.message ?? `HTTP ${r.status}`), r.status !== 200)
+    }
     if (name === 'open_items') {
       const r = await runner('/open')
       const open = Array.isArray(r.json?.open) ? r.json.open : []
@@ -131,7 +144,7 @@ export async function handle(name: string, args: Record<string, unknown>): Promi
 if (import.meta.main) {
   const server = new Server({ name: 'fleet', version: '1.0.0' }, { capabilities: { tools: {} } })
   const watchTool = { ...WATCH_TOOL, inputSchema: { ...WATCH_TOOL.inputSchema, properties: Object.fromEntries(Object.entries(WATCH_TOOL.inputSchema.properties).filter(([k]) => k !== 'until' && k !== 'timeout')) } }
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [ANSWER_TOOL, OPEN_TOOL, SEND_TOOL, CHAT_HISTORY_TOOL, watchTool] }))
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [REPLY_TOOL, ANSWER_TOOL, OPEN_TOOL, SEND_TOOL, CHAT_HISTORY_TOOL, watchTool] }))
   server.setRequestHandler(CallToolRequestSchema, async req => handle(req.params.name, (req.params.arguments ?? {}) as Record<string, unknown>) as any)
   await server.connect(new StdioServerTransport())
 }
