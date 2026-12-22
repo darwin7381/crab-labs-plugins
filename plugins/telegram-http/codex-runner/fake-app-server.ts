@@ -1,6 +1,8 @@
 // A stand-in for `codex app-server` (stdio JSON-RPC) in the tests: fake-codex.ts runs this when its first argument is app-server.
 // Each input's text decides what the "model" does:
 //   SLEEP:n   a command that takes n seconds (events before and after)
+//   NOTE:name commentary before and after that command
+//   CALLOUT:id:to   a fleet send_to_agent Call receipt
 //   HANG      nothing more happens until the turn is interrupted
 //   LIMIT     (or <CODEX_HOME>/LIMIT exists) the turn fails with Codex's usage-limit text
 //   NOANSWER  the item is not answered with the answer tool
@@ -46,7 +48,7 @@ async function run(t: Turn): Promise<void> {
   t.done = true
   if (active === t) active = null
   if (t.interrupted) { log({ ev: 'interrupted', turn: t.id }); note('turn/completed', { threadId: thread, turn: { id: t.id, status: 'interrupted', error: null } }); return }
-  note('item/completed', { threadId: thread, turnId: t.id, item: { type: 'agentMessage', id: `a${++n}`, text: `turn done: ${tags.join(' ')}` } })
+  note('item/completed', { threadId: thread, turnId: t.id, item: { type: 'agentMessage', id: `a${++n}`, phase: 'final_answer', text: `turn done: ${tags.join(' ')}` } })
   note('turn/completed', { threadId: thread, turn: { id: t.id, status: 'completed', error: null } })
 }
 /** one input; what was steered in meanwhile is handled between the parts of a long command (as the model sees a steer after its tool call) */
@@ -71,7 +73,16 @@ async function step(t: Turn, text: string, tags: string[]): Promise<'ok' | 'over
     }
     { const t0 = /〔#(j\d+)/.exec(text)?.[1]; if (t0 && /REPLYFIRST/.test(text)) await reply(`#${t0}`, `先回一句：${text.split('\n').slice(1).find(l => l.trim()) ?? ''}`) }
     if (/\bCOMPACT\b/.test(text)) note('thread/compacted', { threadId: thread, turnId: t.id })
+    const call = /\bCALLOUT:(\d+):([\w-]+)/.exec(text)
+    if (call) note('item/completed', { threadId: thread, turnId: t.id, item: {
+      type: 'mcpToolCall', id: `m${++n}`, server: 'fleet', tool: 'send_to_agent', arguments: { line: 'call' }, status: 'completed',
+      result: { content: [{ type: 'text', text: `送出了：${JSON.stringify({ results: [{ to: call[2], call_id: call[1] }] })}` }] },
+    } })
     const s = /SLEEP:(\d+(?:\.\d+)?)/.exec(text)
+    const label = /\bNOTE:(\w+)/.exec(text)?.[1]
+    const commentary = (what: string) => note('item/completed', { threadId: thread, turnId: t.id,
+      item: { type: 'agentMessage', id: `a${++n}`, phase: 'commentary', text: `${what} ${label}` } })
+    if (label) commentary('checking')
     if (s) {
       note('item/started', { threadId: thread, turnId: t.id, item: { type: 'commandExecution', id: `c${++n}`, command: `sleep ${s[1]}`, status: 'inProgress' } })
       const end = Date.now() + Number(s[1]) * 1000
@@ -83,6 +94,7 @@ async function step(t: Turn, text: string, tags: string[]): Promise<'ok' | 'over
     }
     if (/\bHANG\b/.test(text)) while (!t.interrupted) await sleep(50)
     if (t.interrupted) return 'ok'
+    if (label) commentary('checked')
     const tag = /〔#(j\d+)/.exec(text)?.[1]
     if (tag) {
       tags.push(tag)

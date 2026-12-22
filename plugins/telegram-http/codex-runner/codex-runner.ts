@@ -59,7 +59,7 @@
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
 import { agyArgv, readAgyEvents } from './agy.ts'
 import { readRegs, writeReg, type WakeReg } from './codex-wake.ts'
-import { AppClient, startBroker, execLine, brokerTag, type Rpc } from './resident.ts'
+import { AppClient, startBroker, execLine, callReceipts, brokerTag, type Rpc } from './resident.ts'
 import { serviceJson, warnWrite } from '../outbound-log.ts'
 import { serviceFetch, stderrLog, type HttpLog } from '../service-http.ts'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
@@ -1434,12 +1434,11 @@ export class CodexRunner {
   /** WO-237: the Calls this member made to `to`, newest first, as Codex's runs show them (Onsen's /send answer with to and call_id): job, id */
   private outgoingTo(to: string, max = 5): Array<{ job: Job; callId: string }> {
     const out: Array<{ job: Job; callId: string }> = []
-    const re = /\\?"to\\?":\\?"([\w-]+)\\?"[^}]{0,300}?\\?"call_id\\?":\\?"(\d+)\\?"/g
     for (const j of this.state.jobs.slice(-60).reverse()) {
       if (!j.dir || !j.n) continue
       let text = ''
       try { text = readFileSync(join(j.dir, '.codex-runner', `run-${j.n}.jsonl`), 'utf8') } catch { continue }
-      const ids = [...text.matchAll(re)].filter(m => m[1] === to).map(m => m[2]!)
+      const ids = callReceipts(text).filter(c => c.to === to).map(c => c.call_id)
       for (const id of [...new Set(ids)].reverse()) { out.push({ job: j, callId: id }); if (out.length >= max) return out }
     }
     return out
@@ -2114,7 +2113,9 @@ export class CodexRunner {
     if (p.threadId && rs.thread_id && p.threadId !== rs.thread_id) return
     if (!p.threadId && m.method !== 'error') return
     rs.last_event_at = this.iso()
-    const line = execLine(m)
+    // WO-237: each running job gets this event, so only attach receipts when the turn identifies one job.
+    const singleJob = rs.turn_jobs.length === 1 && !!rs.turn_id && p.turnId === rs.turn_id
+    const line = execLine(m, singleJob)
     if (line) for (const id of rs.turn_jobs) {
       const j = this.state.jobs.find(x => x.id === id)
       if (j && j.state === 'running' && j.dir && j.n) try { appendFileSync(join(j.dir, '.codex-runner', `run-${j.n}.jsonl`), line + '\n') } catch {}

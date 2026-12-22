@@ -81,8 +81,14 @@ export function startBroker(o: { sock: string; codexBin: string; args: string[];
 }
 export const sockReady = (p: string): boolean => existsSync(p)
 
-/** an app-server notification as a line of `codex exec --json` (what readEvents, the progress notes and the observation read) */
-export function execLine(m: Rpc): string | null {
+/** WO-237: /send receipts in an output string or its JSONL encoding. Keep only what routes a peer's answer. */
+export function callReceipts(text: string): Array<{ to: string; call_id: string }> {
+  const re = /\\?"to\\?":\\?"([\w-]+)\\?"[^}]{0,300}?\\?"call_id\\?":\\?"(\d+)\\?"/g
+  return Array.from(text.matchAll(re), m => ({ to: m[1]!, call_id: m[2]! }))
+}
+
+/** An app-server notification as a line of `codex exec --json`. The phase is recorded for the log only. */
+export function execLine(m: Rpc, singleJob = true): string | null {
   const p = m.params ?? {}
   const it = p.item
   switch (m.method) {
@@ -97,10 +103,20 @@ export function execLine(m: Rpc): string | null {
     case 'item/started': case 'item/completed': {
       if (!it) return null
       const type = m.method === 'item/started' ? 'item.started' : 'item.completed'
-      if (it.type === 'agentMessage') return m.method === 'item/completed' ? JSON.stringify({ type, item: { id: it.id, type: 'agent_message', text: it.text ?? '' } }) : null
-      if (it.type === 'commandExecution') return JSON.stringify({ type, item: { id: it.id, type: 'command_execution', command: it.command ?? '', aggregated_output: m.method === 'item/completed' ? String(it.aggregatedOutput ?? '').slice(-4000) : '', exit_code: it.exitCode ?? null, status: it.status } })
+      if (it.type === 'agentMessage') return m.method === 'item/completed' ? JSON.stringify({ type, item: { id: it.id, type: 'agent_message', text: it.text ?? '', phase: it.phase } }) : null
+      if (it.type === 'commandExecution') {
+        const output = m.method === 'item/completed' ? String(it.aggregatedOutput ?? '') : ''
+        const calls = singleJob && output.length > 4000 ? callReceipts(output) : []
+        return JSON.stringify({ type, item: { id: it.id, type: 'command_execution', command: it.command ?? '', aggregated_output: output.slice(-4000),
+          exit_code: it.exitCode ?? null, status: it.status, ...(calls.length ? { calls } : {}) } })
+      }
       if (it.type === 'fileChange' && m.method === 'item/completed') return JSON.stringify({ type, item: { id: it.id, type: 'file_change', changes: (it.changes ?? []).map((c: any) => ({ path: c.path, kind: c.kind?.type ?? c.kind })) } })
-      if (it.type === 'mcpToolCall') return JSON.stringify({ type, item: { id: it.id, type: 'mcp_tool_call', server: it.server, tool: it.tool, status: it.status } })
+      if (it.type === 'mcpToolCall') {
+        const calls = singleJob && m.method === 'item/completed' && it.status === 'completed'
+          && it.server === 'fleet' && it.tool === 'send_to_agent' && it.arguments?.line === 'call'
+          ? callReceipts(JSON.stringify(it.result?.content ?? [])) : []
+        return JSON.stringify({ type, item: { id: it.id, type: 'mcp_tool_call', server: it.server, tool: it.tool, status: it.status, ...(calls.length ? { calls } : {}) } })
+      }
       return null
     }
     default: return null

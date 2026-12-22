@@ -21,6 +21,7 @@ import { spawnSync } from 'node:child_process'
 import { CodexRunner, MAIL_PROTOCOL, alertKey, usageWall, cleanConfig, codexHomeReady, configFromEnv, declinesReply, lastUsed, madeBy, mailPrompt, procsUnder, readEvents, reposUnder, safeName, setupCodexHome, snapshot, socketsUnder, tmuxLabel, tmuxShim, unsavedWork, type Cfg } from './codex-runner.ts'
 import { checkObservation } from '../test-fixtures/status-v1-check.ts'
 import { readRegs, writeReg, parseDuration } from './codex-wake.ts'
+import { callReceipts, execLine } from './resident.ts'
 
 const FAKE = join(import.meta.dir, 'fake-codex.ts')
 const TOKEN = 'mesh_test_codex_runner'
@@ -2872,10 +2873,98 @@ test('text-only recipient gets no files on a scheduled report, retry or DM, with
 
 describe('CODEX_RUNNER_RESIDENT (12-22, Chiron mesh 57181; Joey TG chiron:3678): one resident conversation, as a Claude member', () => {
   const H = 'codex#t-0a0b0c0d'
+  const progress = configFromEnv({ HOME: '/x', CODEX_RUNNER_PROGRESS: '1' }).progress
   const take = (over: Partial<Cfg> = {}) => setup({ take: true, takeRecheckMs: 150, homeThread: H, resident: true, ...over })
   const settled = (o: FakeOnsen, id: string) => () => ['completed', 'cancelled'].includes(o.items.get(id)?.state)
   const ev = (log: () => any[], e: string) => log().filter((x: any) => x.ev === e)
   const replyTo = (o: FakeOnsen, mid: number) => o.sends.find(x => x.payload.reply_to_id === mid)
+
+  test('resident events preserve the app-server phase and leave legacy messages unclassified', () => {
+    const item = { id: 'a1', type: 'agentMessage', text: 'hello' }
+    const completed = (extra = {}) => JSON.parse(execLine({ method: 'item/completed', params: { item: { ...item, ...extra } } })!)
+    expect(completed()).toEqual({ type: 'item.completed', item: { id: 'a1', type: 'agent_message', text: 'hello' } })
+    for (const phase of [null, 'commentary', 'partial_answer', 'final_answer'])
+      expect(completed({ phase }).item.phase).toBe(phase)
+    expect(execLine({ method: 'item/started', params: { item: { ...item, phase: 'commentary' } } })).toBeNull()
+  })
+
+  test('WO-237 keeps Call receipts from long commands and fleet results only for an unambiguous job', () => {
+    const receipt = { to: 'nestor', call_id: '19801' }
+    const output = JSON.stringify({ results: [{ ...receipt, detail: 'unrelated' }] })
+    const completed = (item: object, singleJob = true) => JSON.parse(execLine({ method: 'item/completed', params: { item } }, singleJob)!).item
+    const command = { type: 'commandExecution', command: 'send', aggregatedOutput: output + 'x'.repeat(4000), exitCode: 0 }
+    expect(completed(command)).toMatchObject({ command: 'send', exit_code: 0, aggregated_output: 'x'.repeat(4000), calls: [receipt] })
+    expect(completed(command, false).calls).toBeUndefined()
+    expect(callReceipts(JSON.stringify(completed({ ...command, aggregatedOutput: output })))).toEqual([receipt])
+    const tool = { type: 'mcpToolCall', server: 'fleet', tool: 'send_to_agent', status: 'completed', arguments: { line: 'call' },
+      result: { content: [{ type: 'text', text: `送出了：${output}` }] } }
+    expect(completed(tool).calls).toEqual([receipt])
+    expect(JSON.stringify(completed(tool))).not.toContain('unrelated')
+    expect(completed(tool, false).calls).toBeUndefined()
+    expect(completed({ ...tool, status: 'failed' }).calls).toBeUndefined()
+    expect(completed({ ...tool, server: 'other' }).calls).toBeUndefined()
+    expect(completed({ ...tool, tool: 'chat_history' }).calls).toBeUndefined()
+    expect(completed({ ...tool, arguments: { line: 'mail' } }).calls).toBeUndefined()
+  })
+
+  test('WO-237 routes a resident Call back to its conversation and leaves later receipts in a shared turn unattributed', async () => {
+    const { onsen, cfg } = take()
+    onsen.mode = 'take'
+    const a = onsen.addItem('message', pm(9802, { text: 'CALLOUT:19801:nestor SLEEP:2' }), { from: 'joey' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.state.resident?.doing?.tool === 'shell', 10_000, 'the first Call made')
+    const b = onsen.addItem('message', pm(9803, { from: 'bob', conversation_id: '7002', client: null, text: 'CALLOUT:19802:nestor' }), { from: 'bob' })
+    await until(() => settled(onsen, a)() && settled(onsen, b)(), 15_000, 'both answers')
+    const receipts = r.state.jobs.map(j => callReceipts(readFileSync(join(j.dir!, '.codex-runner', `run-${j.n}.jsonl`), 'utf8')))
+    expect(receipts).toEqual([[{ to: 'nestor', call_id: '19801' }], []])
+
+    onsen.call('19801', 'codex', 44150, { thread_id: '25652' })
+    onsen.call('19803', 'nestor', 44155, { thread_id: '25652' })
+    const answer = onsen.addItem('call', { text: 'my answer', msg_id: 44155 }, { from: 'nestor', call_id: '19803' })
+    await until(settled(onsen, answer), 10_000, 'the peer answered')
+    expect(r.state.jobs.find(j => j.call_id === '19803')).toMatchObject({ answer_to: '19801', conversation_id: '7001' })
+    expect(onsen.records).toHaveLength(3)
+    expect(onsen.records[2]).toMatchObject({ conversation_id: '7001' })
+  }, 40_000)
+
+  test('resident commentary stays in the log with CODEX_RUNNER_PROGRESS=1, even on a quick turn with a fallback answer', async () => {
+    const { onsen, cfg } = take({ progress })
+    expect(cfg.progress).toBe(true)
+    onsen.mode = 'take'
+    const id = onsen.addItem('message', pm(9801, { text: 'NOTE:quick NOANSWER' }), { from: 'joey' })
+    const r = runner(cfg)
+    await r.start()
+    await until(settled(onsen, id), 15_000, 'the final answer')
+    const j = r.state.jobs[0]!
+    const lines = readFileSync(join(j.dir!, '.codex-runner', `run-${j.n}.jsonl`), 'utf8').trim().split('\n')
+    const messages = lines.map(l => JSON.parse(l).item).filter(it => it?.type === 'agent_message')
+    expect(messages.map(it => it.phase)).toEqual(['commentary', 'commentary', undefined, 'final_answer'])
+    expect(onsen.records.map(x => x.body)).toEqual([`turn done: ${j.id}`])
+    expect(j.progress_sent).toBeUndefined()
+    expect(j.steps?.progress).toBeUndefined()
+  }, 20_000)
+
+  test('resident commentary never counts as a reply or goes out on restart, so the member still gets its first-reply reminder', async () => {
+    const { onsen, cfg, codexLog } = take({ progress, progressEveryMs: 30, firstReplyMs: 1000 })
+    onsen.mode = 'take'
+    const id = onsen.addItem('message', pm(9804, { text: 'NOTE:restart SLEEP:2.5' }), { from: 'joey' })
+    const a = runner(cfg)
+    await a.start()
+    await until(() => a.state.resident?.last_text === 'checking restart', 10_000, 'first commentary')
+    await Bun.sleep(120)   // several progress polls on a non-resident run
+    expect(onsen.records).toHaveLength(0)
+    expect(a.state.jobs[0]?.first_reply_at).toBeUndefined()
+    await a.stop({ offline: false })
+    const b = runner(cfg)
+    await b.start()
+    await until(settled(onsen, id), 15_000, 'answered after restart')
+    expect(ev(codexLog, 'turn-start')).toHaveLength(1)
+    expect(ev(codexLog, 'steer')).toHaveLength(1)
+    expect(b.state.jobs[0]).toMatchObject({ nudged: true, replies: 1 })
+    expect(b.state.jobs[0]?.progress_sent).toBeUndefined()
+    expect(onsen.records.map(x => x.body)).toEqual(['看到提醒了，馬上處理', 'answer to: NOTE:restart SLEEP:2.5'])
+  }, 35_000)
 
   test('the setting: on unless 0; only a Codex member with a home thread', () => {
     expect(configFromEnv({ HOME: '/x' }).resident).toBe(true)
