@@ -3011,6 +3011,25 @@ describe('CODEX_RUNNER_RESIDENT (12-22, Chiron mesh 57181; Joey TG chiron:3678):
     expect(ev(codexLog, 'thread').at(-1)).toMatchObject({ method: 'thread/resume' })
   }, 60_000)
 
+  test('a persona edited while the member is idle is read by the next turn (the app-server renewed before it starts)', async () => {
+    const { onsen, cfg, codexLog } = take()
+    writeFileSync(join(cfg.codexHome!, 'AGENTS.md'), '# v1\n')
+    onsen.mode = 'take'
+    onsen.call('971', 'nestor', 9710); onsen.call('972', 'nestor', 9720)
+    const c1 = onsen.addItem('call', { text: '第一件', msg_id: 9710 }, { from: 'nestor', call_id: '971' })
+    const r = runner(cfg)
+    await r.start()
+    await until(settled(onsen, c1), 15_000, 'the first answered')
+    await Bun.sleep(300)
+    expect(ev(codexLog, 'app-start')).toHaveLength(1)
+    writeFileSync(join(cfg.codexHome!, 'AGENTS.md'), '# v2\n')                 // edited while idle
+    const c2 = onsen.addItem('call', { text: '第二件', msg_id: 9720 }, { from: 'nestor', call_id: '972' })
+    await until(settled(onsen, c2), 20_000, 'the second answered')
+    const apps = ev(codexLog, 'app-start'), t2 = ev(codexLog, 'turn-start').at(-1)
+    expect(apps).toHaveLength(2)
+    expect(t2.pid).toBe(apps[1].pid)                                            // its turn ran in the new app-server
+  }, 60_000)
+
   test('the usage limit in the resident thread: its job waits (not failed); the app-server says when it lifted, the job goes in again', async () => {
     const { onsen, cfg, codexLog } = take({ wallProbeMs: 300 })
     writeFileSync(join(cfg.codexHome!, 'LIMIT'), '')

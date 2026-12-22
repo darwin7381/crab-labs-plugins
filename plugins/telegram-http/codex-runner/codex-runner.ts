@@ -2094,6 +2094,9 @@ export class CodexRunner {
   private async resInput(j: Job): Promise<void> {
     if (this.stopped || j.state !== 'starting') return
     if (!(await this.resConnect())) { j.state = 'queued'; this.changed(j); return }
+    // no turn going on, and the app-server is older than the member's settings or persona (edited while it was idle): a new one first, so
+    // this turn reads them (Codex stop review 12-22: a persona edited while idle missed the next turn)
+    if (!this.res().turn_id && this.app?.hello && this.app.hello.tag !== this.wantTag() && (await this.renewNow()) && !(await this.resConnect())) { j.state = 'queued'; this.changed(j); return }
     const rs = this.res(), app = this.app!
     j.resident = true
     j.state = 'running'
@@ -2201,6 +2204,15 @@ export class CodexRunner {
     let persona = ''
     try { persona = readFileSync(join(this.cfg.codexHome ?? '', 'AGENTS.md'), 'utf8') } catch {}
     return brokerTag(this.cfg.codexBin, [...this.appArgs(), `persona:${Bun.hash(persona).toString(16)}`])
+  }
+  /** restart the app-server now (no turn going on): its socket gone, the next connect starts a new one; false: it did not end */
+  private async renewNow(): Promise<boolean> {
+    const h = this.app?.hello
+    if (!h) return false
+    this.log('info', `resident: app-server ${h.instance.slice(0, 8)} was started with other settings or an older persona: a new one before the next turn`)
+    try { process.kill(h.pid, 'SIGTERM') } catch {}
+    for (let i = 0; i < 100 && existsSync(this.appSock()); i++) await Bun.sleep(100)
+    return !existsSync(this.appSock())
   }
   /** an app-server an older runner started (other tools, other settings), or with a persona since changed, is restarted once no turn goes on:
    *  the next connect starts a new one */
