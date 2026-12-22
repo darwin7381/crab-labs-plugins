@@ -1,3 +1,8 @@
+## 1.59.65 — 2026-12-22
+
+- 主線的 `PostToolUse` 缺少工具 ID 時，可用本次工具名稱、完整輸入與主線 transcript 中唯一相符的呼叫及結果驗證。驗證通過就能在回合中收到緊急交接，例行項目沿用原倒數規則。
+- [取件日誌](docs/main-tool-pull.md) 新增 `id_field`，協助排查舊 hook 漏送 ID。升級時請核對主線載入的 `main-hook.py` 路徑。工具結果可能等 hook 結束才寫進 transcript。
+
 ## 1.59.64 — 2026-12-22
 
 - Telegram、agent-inbox 與 Discord 以核心鎖確保同一本機 `STATE_DIR` 只有一個 daemon 持有，直到程序退出。升級和回滾須先停妥舊版，詳見[交接檢查單](docs/bot-lock.md)。

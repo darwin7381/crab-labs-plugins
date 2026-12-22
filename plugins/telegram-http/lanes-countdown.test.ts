@@ -1,6 +1,6 @@
 import { mainHookFields } from './test-fixtures/main-tool.ts'
 import { afterEach, expect, test } from 'bun:test'
-import { copyFileSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -39,7 +39,9 @@ async function setup(agent = 'nestor', openWorkStop?: object) {
   }
   boot()
   let turn = 0
-  const hook = (event: string, data: object = {}) => L.__mainEvent({ event, session_id: sid, pid: process.pid, prompt_id: 'p' + turn, ...mainHookFields(event, join(dir, sid + '.jsonl')), ...data })
+  const transcript = join(dir, sid + '.jsonl')
+  const send = (event: string, data: object) => L.__mainEvent({ event, session_id: sid, pid: process.pid, prompt_id: 'p' + turn, ...data })
+  const hook = (event: string, data: object = {}) => send(event, { ...mainHookFields(event, transcript), ...data })
   expect((await hook('SessionStart', { source: 'startup' })).accepted).toBe(true)
   const start = (offer?: any) => { turn++; return hook('UserPromptSubmit', { dids: offer?.meta.did.split(',') ?? [] }) }
   const stop = async () => {
@@ -61,8 +63,71 @@ async function setup(agent = 'nestor', openWorkStop?: object) {
     await L.__main().pump()
   }
   await start()
-  return { boot, start, stop, hook, call, hand, offers, notices }
+  return { boot, start, stop, hook, call, hand, offers, notices, send, sid, transcript }
 }
+
+test('a 47-minute turn receives now handoffs at ID-less tool boundaries while routine work waits for its tier', async () => {
+  const { call, hand, offers, send, sid, transcript, start, stop } = await setup()
+  // Three recent handoff wakes raise the idle batch delay from 5 to 15 minutes.
+  await stop()
+  for (let i = 1; i <= 3; i++) {
+    await hand('wake-' + i, 'feed', 'update', 'now')
+    await start(offers.shift())
+    L.mainReplied(null, i)
+    await stop()
+  }
+  await start()
+  const prompt = L.__main().currentGen()!.prompt_id
+  const started = now
+  const deliveries = new Map([[1, 'busy-now'], [13, 'first-now'], [27, 'routine'], [34, 'second-now'],
+    [36, 'joey-question'], [39, 'incoming-call'], [44, 'urgent-letter']])
+  const row = (event: string) => L.__journal().rows('msg').find(r => r.event === event)!
+  const append = (type: string, block: object) => appendFileSync(transcript, JSON.stringify({
+    type, sessionId: sid, isSidechain: false, timestamp: new Date(now).toISOString(),
+    ...(type === 'user' && { promptId: prompt }), message: { role: type, content: [block] },
+  }) + '\n')
+  for (let m = 1; m <= 47; m++) {
+    now = started + m * minute
+    const id = 'toolu_' + m, input = { command: 'tail -n ' + m + ' progress.log' }
+    append('assistant', { type: 'tool_use', name: 'Bash', input, id })
+    await send('PreToolUse', { tool_name: 'Bash', transcript_path: transcript })
+    if (m === 1) await hand('busy-now', 'feed', 'update', 'now')
+    if (m === 12) await hand('routine')
+    if (m === 13) await hand('first-now', 'feed', 'update', 'now')
+    if (m === 32) await call({ minutes: 15, waiting_for: 'build' })
+    if (m === 33) {
+      await hand('held-feed')
+      await hand('held-alert', 'alert', 'report', 'can_wait', 'mail')
+      expect(row('held-alert').attention).toMatchObject({ urgency: 'now', interruptCountdown: false })
+    }
+    if (m === 34) await hand('second-now', 'feed', 'update', 'now', 'feed')
+    if (m === 36) direct('joey-question', { source: 'telegram', from: 'joey', meta: { chat_id: '1', message_id: '12580', user: 'joey' } })
+    if (m === 39) await hand('incoming-call', 'peer_call', 'question', 'can_wait', 'call')
+    if (m === 44) await hand('urgent-letter', 'peer_mail', '【特急】', 'can_wait', 'mail')
+    append('user', { type: 'tool_result', tool_use_id: id, content: 'ok' })
+    const { additionalContext } = await send('PostToolUse', {
+      tool_name: 'Bash', tool_input: input, transcript_path: transcript, tool_response: 'ok',
+    })
+    const expected = deliveries.get(m)
+    if (m === 47) {
+      for (const text of ['倒數到了', 'held-feed', 'held-alert']) expect(additionalContext).toContain(text)
+    } else if (expected) {
+      expect(additionalContext).toContain(expected)
+      expect(additionalContext).not.toMatch(/held-|倒數到了/)
+      expect(row(expected)).toMatchObject({ state: 'bound', via_pull: true, prompt_id: prompt })
+      if (expected.endsWith('-now')) {
+        expect(row(expected)).toMatchObject({ idle_delay: (m === 1 ? 15 : 5) * minute, attention: { urgency: 'now', interruptCountdown: true } })
+        expect(L.__main().waitingForBatch(row(expected))).toBe(false)
+      }
+    } else expect(additionalContext).toBeFalsy()
+    if (m >= 12 && m < 27) expect(row('routine').state).toBe('queued')
+    if (m >= 33 && m < 47) {
+      expect(row('held-feed').state).toBe('queued')
+      expect(row('held-alert').state).toBe('queued')
+    }
+  }
+  expect(offers).toHaveLength(0)
+})
 
 test('WO-S10 main ends its turn, Joey gets through, restart keeps one merged wake and every report', async () => {
   const { boot, start, stop, hook, call, hand, offers, notices } = await setup()

@@ -12,7 +12,7 @@ every event to the tg daemon's /lanes/main-event (TELEGRAM_HTTP_PORT, the loopba
   PreToolUse    (every tool, WO-148 lab) tool_brief: the one input field that says what the call is about (brief()), for a long turn's 「在處理」;
                 the daemon masks secret-looking values before it shows or sends it. tool_input stays as it was (a btcc-receipt Bash, send_to_agent's line)
   PostToolUse   every tool's input (each string cut to 3000 chars) and result (text, cut to 20000 chars; tool_error) go to the daemon, which
-                keeps this turn's calls. It can pull queued items into additionalContext after matching tool_use_id in the main transcript.
+                keeps this turn's calls. It can pull queued items into additionalContext after verifying the call in the main transcript.
   Stop          items still queued are pulled (decision block); else, once per turn, a turn that still owes what it works on (the daemon's M3
                 check, 002w: a Joey line, a peer's answer, a receipt of an event of this turn, or of the work a turn that took in nothing carries
                 on, handed to the main or open on what it owns) is held (decision block, naming each event); else
@@ -199,6 +199,9 @@ def main():
         body['tool_input'] = {'line': ti.get('line'), 'to': ti.get('to'), 'reply_to': ti.get('reply_to'), 'no_reply': ti.get('no_reply')}
     if ev == 'PostToolUse':                              # every tool: the daemon keeps this turn's calls (reply / send_to_agent keep their to, reply_to, text keys)
         body['tool_input'] = trim_input(p.get('tool_input'))
+        if body['tool_use_id'] is None:
+            # An empty substitute or a clipped prefix cannot identify a call.
+            body['tool_input_complete'] = body['tool_input'] == p.get('tool_input')
         tr = p.get('tool_response')
         body['tool_response'] = response_text(tr)
         body['tool_error'] = bool(tr.get('is_error')) if isinstance(tr, dict) else False

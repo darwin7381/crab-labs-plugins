@@ -134,7 +134,8 @@ How items move:
 - **Bind.** At the first hook event with a new `prompt_id`, the daemon binds to that turn every item offered to this gen, plus any queued item the
   prompt names (`did="..."`).
 - **Pull.** A busy gen takes eligible queued items at its next verified PostToolUse or at Stop. The daemon matches the full tool ID against
-  an assistant `tool_use` in the registered main transcript before binding queued items to the running prompt. An unverified call leaves them
+  an assistant `tool_use` in the registered main transcript. When the ID is absent, the newest main assistant message must contain a unique
+  match by tool name and complete input, with a subsequent main `tool_result` for that call. An unverified call leaves items
   queued. See [the check, log fields and Nestor's incident timeline](main-tool-pull.md).
 
 Fields:
@@ -630,6 +631,7 @@ What the hook sends to `POST /lanes/main-event`:
 - Main events include `{event, session_id, prompt_id, pid, transcript_path, source, tool_name, error}`.
 - PostToolUse, UserPromptSubmit and Stop include `has_agent_id` and `has_agent_type`. PostToolUse also includes `tool_use_id`.
   These fields also accompany `{event, session_id, pid, sub: true}` on the short subagent path.
+  When the main hook receives no ID, it sends `tool_use_id: null` and `tool_input_complete` to distinguish missing or clipped input.
 - UserPromptSubmit: `dids`, the `did="..."` values in the prompt;
 - PostToolUse of every tool: `tool_input` (each string cut to 3000 characters; `to`, `reply_to`, `text` for reply / send_to_agent), `tool_response`
   (as text, cut to 20000) and `tool_error`. The daemon keeps the running turn's calls (the last 40) for the summary gate;

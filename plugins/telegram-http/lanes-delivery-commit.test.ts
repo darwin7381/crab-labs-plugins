@@ -36,6 +36,10 @@ function fixture() {
 const toolRow = (id: string) => ({ type: 'assistant', sessionId: sid, promptId: 'p', isSidechain: false,
   message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Read', input: {} }] } })
 
+const resultRow = (id: string) => ({ type: 'user', sessionId: sid, promptId: 'p', isSidechain: false,
+  message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] } })
+const appendRows = (path: string, ...rows: object[]) => appendFileSync(path, rows.map(r => JSON.stringify(r) + '\n').join(''))
+
 async function waitingForMain() {
   const { main, env, journal, root, notif, transcript } = fixture()
   const logs: string[] = []
@@ -47,6 +51,109 @@ async function waitingForMain() {
     main.mainEvent({ ...turn, event: 'PostToolUse', tool_name: 'Read', tool_use_id, ...extra })
   return { main, env, journal, root, transcript, logs, turn, post }
 }
+
+test('an ID-less PostToolUse pulls a now handoff through the Python hook only at a fresh main result', async () => {
+  const { main, journal, root, transcript, logs, turn } = await waitingForMain()
+  journal.write('msg', 'one', 'queued', { kind: 'handoff', attention: { urgency: 'now', at: Date.now() } })
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    return Response.json(await main.mainEvent(await req.json()))
+  } })
+  async function hook(fields: object = {}) {
+    const proc = Bun.spawn(['python3', join(import.meta.dir, 'lanes-hooks', 'main-hook.py')], {
+      env: { PATH: process.env.PATH, CLAUDE_PID: '123', TELEGRAM_HTTP_PORT: String(server.port), MCP_TOKEN_DIR: root },
+      stdin: 'pipe', stdout: 'pipe',
+    })
+    proc.stdin.write(JSON.stringify({ ...turn, hook_event_name: 'PostToolUse', transcript_path: transcript, tool_name: 'Read',
+      tool_input: { options: { range: [1, 2], mode: 'text' }, file_path: '/example' }, tool_response: 'ok', ...fields }))
+    proc.stdin.end()
+    const text = await new Response(proc.stdout).text()
+    expect(await proc.exited).toBe(0)
+    return text ? JSON.parse(text).hookSpecificOutput : null
+  }
+  try {
+    const call = { ...toolRow('a'), promptId: undefined, message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'a', name: 'Read', input: { file_path: '/example', options: { mode: 'text', range: [1, 2] } } },
+    ] } }
+    appendRows(transcript, call)
+    await main.mainEvent({ ...turn, event: 'PreToolUse', tool_name: 'Read' })
+    appendRows(transcript, resultRow('a'), { type: 'attachment', sessionId: sid })
+    expect(await hook()).toMatchObject({ hookEventName: 'PostToolUse', additionalContext: expect.stringContaining('one') })
+    expect(journal.get('msg', 'one')).toMatchObject({ state: 'bound', via_pull: true, prompt_id: 'p' })
+    expect(logs[0]).toContain('check=main id_field=true')
+    journal.write('msg', 'two', 'queued', { kind: 'joey', notif: journal.get('msg', 'one')!.notif })
+    expect(await hook()).toBeNull()
+    expect(journal.get('msg', 'two')?.state).toBe('queued')
+    // Invalid and clipped inputs must never become exact matches for {} or a 3000-character prefix.
+    appendRows(transcript, toolRow('b'), resultRow('b'))
+    expect(await hook({ tool_input: null })).toBeNull()
+    const prefix = 'x'.repeat(3000)
+    appendRows(transcript, { ...call, message: { content: [{ type: 'tool_use', name: 'Read', id: 'c', input: { file_path: prefix } }] } }, resultRow('c'))
+    expect(await hook({ tool_input: { file_path: prefix + 'y' } })).toBeNull()
+    expect(journal.get('msg', 'two')?.state).toBe('queued')
+  } finally { server.stop(true) }
+})
+
+test('an ID-less PostToolUse cannot use a child, an incomplete pair, a mismatched call or a different hook path', async () => {
+  const { env, root, journal, transcript, logs, post } = await waitingForMain()
+  const child = join(root, 'child.jsonl')
+  let lookups = 0
+  env.mailboxForDigest = () => { lookups++; return null }
+  const call = toolRow('a'), result = resultRow('a')
+  appendRows(child, call, result)
+  const blocked = async (rows: object[], extra = {}) => {
+    appendRows(transcript, ...rows)
+    expect((await post(undefined, { tool_input: {}, ...extra })).additionalContext).toBeUndefined()
+    expect(journal.get('msg', 'one')?.state).toBe('queued')
+  }
+  for (const fields of [{ isSidechain: true }, { agentId: 'child' }, { querySource: 'agent' }, { sessionId: 'other' }, { promptId: 'other' }]) {
+    await blocked([{ ...call, ...fields }, result])
+    await blocked([call, { ...result, ...fields }])
+  }
+  for (const extra of [{ has_agent_id: true }, { has_agent_type: true }, { transcript_path: child },
+    { tool_name: 'Bash' }, { tool_input: { file_path: 'different' } }, { tool_use_id: 'wrong' }]) {
+    await blocked([call, result], extra)
+  }
+  await blocked([call])
+  expect(logs.at(-1)).toContain('check=missing_result')
+  await blocked([result, call])
+  await blocked([call, resultRow('other')])
+  await blocked([call, result, { ...call, message: { content: [{ type: 'tool_use', id: 'later', name: 'Bash', input: {} }] } }])
+  expect(lookups).toBe(0)
+  appendRows(transcript, toolRow('fresh'), resultRow('fresh'))
+  expect((await post(undefined, { tool_input: {} })).additionalContext).toContain('one')
+})
+
+test('an ID-less PostToolUse blocks ambiguous main calls and leaves the handoff for Stop', async () => {
+  const { main, journal, transcript, logs, turn, post } = await waitingForMain()
+  appendRows(transcript, toolRow('first'), toolRow('second'), resultRow('first'), resultRow('second'))
+  expect((await post(undefined, { tool_input: {} })).additionalContext).toBeUndefined()
+  expect(logs[0]).toContain('check=ambiguous')
+  expect(journal.get('msg', 'one')?.state).toBe('queued')
+  expect((await main.mainEvent({ ...turn, event: 'Stop', phase: 'check' })).block).toContain('one')
+})
+
+test('an old hook cannot reuse a main call seen with an empty queue, or a partial transcript', async () => {
+  const { main, env, submit, journal, transcript, notif } = fixture()
+  const logs: string[] = []
+  env.log = (_, text) => { if (text.startsWith('lanes: pull ')) logs.push(text) }
+  await submit()
+  const post = () => main.mainEvent({ event: 'PostToolUse', pid: 123, session_id: sid, prompt_id: 'p',
+    transcript_path: transcript, tool_name: 'Read', tool_input: {} })
+  appendRows(transcript, toolRow('old'), resultRow('old'))
+  await post()
+  journal.write('msg', 'one', 'queued', { kind: 'joey', via: 'tg', notif })
+  expect((await post()).additionalContext).toBeUndefined()
+  appendRows(transcript, toolRow('b'), resultRow('b'))
+  appendFileSync(transcript, JSON.stringify(toolRow('c')))
+  expect((await post()).additionalContext).toBeUndefined()
+  appendFileSync(transcript, '\n')
+  appendRows(transcript, { padding: 'x'.repeat(1024 * 1024) }, toolRow('d'), resultRow('d'))
+  expect((await post()).additionalContext).toBeUndefined()
+  expect(journal.get('msg', 'one')?.state).toBe('queued')
+  appendRows(transcript, toolRow('fresh'), resultRow('fresh'))
+  expect((await post()).additionalContext).toContain('one')
+  expect(logs.at(-1)).toContain('check=main id_field=false')
+})
 
 test('PostToolUse without agent_id and with the main prompt cannot pull a message into a background agent', async () => {
   const { main, env, journal, root, transcript, logs, turn, post } = await waitingForMain()

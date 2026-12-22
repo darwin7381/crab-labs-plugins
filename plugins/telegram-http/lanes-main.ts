@@ -171,7 +171,7 @@ export type MainEnv = {
 
 export type MainEvent = {
   event: string; session_id?: string; prompt_id?: string; pid?: number; transcript_path?: string; source?: string
-  tool_use_id?: string; has_agent_id?: boolean; has_agent_type?: boolean
+  tool_use_id?: string | null; tool_input_complete?: boolean; has_agent_id?: boolean; has_agent_type?: boolean
   /** Delivery ids outside the text of a task notification, when the prompt contains one. */
   channel_dids?: string[]
   stop_hook_active?: boolean; task_list_id?: string
@@ -251,9 +251,13 @@ export function createMain(E: MainEnv) {
   let registryAlertOpen: boolean | null = null              // WO-205: the registry alert is open; null = not known since this daemon started
   type TurnCursor = { turn_mark: ReturnType<typeof turnMark>; interrupted_uuid: string | null; turn_since: number }
   const cursors = new WeakMap<Row, TurnCursor>() // volatile read position for each gen's current turn
+  // PreToolUse and interruption polls can already see the assistant block. Only a new
+  // turn or a PostToolUse advances the lower bound for matching a call without an ID.
+  const toolMarks = new WeakMap<Row, TurnCursor['turn_mark']>()
   function startCursor(g: Row, marker: string | null = null): TurnCursor {
     const cursor = { turn_mark: turnMark(g.transcript_path), interrupted_uuid: marker, turn_since: Date.now() }
     cursors.set(g, cursor)
+    toolMarks.set(g, cursor.turn_mark)
     return cursor
   }
   const lastEventAt = new Map<string, number>()          // gen → ms of its last hook event (silence = the stuck rule)
@@ -1186,12 +1190,17 @@ export function createMain(E: MainEnv) {
   }
   function logPull(b: MainEvent, check: string, blocked: boolean): void {
     const id = typeof b.tool_use_id === 'string' && b.tool_use_id.slice(0, 12).replace(/[^a-zA-Z0-9_-]/g, '?') || '-'
-    E.log(blocked ? 'warn' : 'info', `lanes: pull ${blocked ? 'BLOCKED ' : ''}event=${b.event} tool_use_id=${id} agent_id=${!!b.has_agent_id} agent_type=${!!b.has_agent_type} check=${check}`)
+    // The current hook sends null for a missing ID. Older hooks omitted the field altogether.
+    const field = b.event === 'PostToolUse' && b.tool_use_id == null ? ` id_field=${Object.hasOwn(b, 'tool_use_id')}` : ''
+    E.log(blocked ? 'warn' : 'info', `lanes: pull ${blocked ? 'BLOCKED ' : ''}event=${b.event} tool_use_id=${id} agent_id=${!!b.has_agent_id} agent_type=${!!b.has_agent_type} check=${check}${field}`)
   }
   async function pull(g: Row, prompt: string, b: MainEvent, only?: Set<string>): Promise<Row[]> {
     const closing = b.event === 'Stop'
+    const previous = toolMarks.get(g)
+    // Even if nothing is owed, this call must not prove a later background hook.
+    if (b.event === 'PostToolUse') toolMarks.set(g, cursors.get(g)?.turn_mark ?? null)
     if (!only && !pullable(g, closing)) return []
-    const check = b.event === 'PostToolUse' ? checkMainTool(g.transcript_path, g.session_id, prompt, b.tool_use_id) : 'not_required'
+    const check = b.event === 'PostToolUse' ? checkMainTool(g.transcript_path, g.session_id, prompt, b, previous) : 'not_required'
     const blocked = check !== 'main' && check !== 'not_required'
     logPull(b, check, blocked)
     if (blocked) return []
