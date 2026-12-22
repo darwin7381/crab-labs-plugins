@@ -195,6 +195,9 @@ test('a model picker tap with a missing manifest and absent main gets one reply 
     await control.handleControlSlash('/model', '', async (_text, options) => {
       for (const row of options?.keyboard ?? []) buttons.push(...row.map(button => button.callback_data))
     })
+    expect(control.modelChoices().map(choice => choice.value)).toEqual([
+      'claude-fable-5-2', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'default',
+    ])
     expect(buttons.length).toBeGreaterThanOrEqual(2)
     expect(await control.handleCallbackData(buttons[1]!, '', async text => { f.messages.push(text) })).toBe(true)
     for (let i = 0; i < 100 && f.messages.length < 2; i++) await Bun.sleep(10) // the result follows the notice

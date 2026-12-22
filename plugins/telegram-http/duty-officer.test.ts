@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync } from 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  DutyOfficer, buildBundle, checkDo, classify, fit, numberedMenu, pendingIn, redact, scanTranscript, tailLines, thash,
+  DutyOfficer, MODEL, buildBundle, checkDo, classify, fit, numberedMenu, pendingIn, redact, scanTranscript, tailLines, thash,
   type Decision, type ModelResult, type OfficerDeps, type PaneInfo, type Sent, type Tmux,
 } from './duty-officer.ts'
 
@@ -419,15 +419,16 @@ describe('officer', () => {
 
   test('a safeguards refusal is retried once with the fallback model; with none set, Joey gets the raw screen', async () => {
     const models: Array<string | undefined> = []
-    const refused = { decision: null, meta: { refused: true, model: 'claude-opus-5-5' }, fail: "refused by claude-opus-5-5's safeguards" }
+    expect(MODEL).toBe('claude-opus-5-6')
+    const refused = { decision: null, meta: { refused: true, model: MODEL }, fail: `refused by ${MODEL}'s safeguards` }
     const r = rig({ onKey: (k, p) => { if (k === 'Enter') p.pane = IDLE } })
     ;(r.o as any).d.model = async (_b: any, _p: any, _t: any, m?: string) => { models.push(m); return m ? { decision: decision(), meta: { model: m }, fail: null } : refused }
     await r.advance(0)
     await r.advance(9000)
     await r.settle()
-    expect(models).toEqual([undefined, 'claude-sonnet-5-5'])
+    expect(models).toEqual([undefined, 'claude-sonnet-5-6'])
     expect(r.keys).toEqual(['Enter'])
-    expect(r.log().find(e => e.event === 'model_refused').retry_with).toBe('claude-sonnet-5-5')
+    expect(r.log().find(e => e.event === 'model_refused').retry_with).toBe('claude-sonnet-5-6')
 
     const r2 = rig()
     writeFileSync(join(r2.dir, 'config.json'), JSON.stringify({ enabled: ['claude-x'], fallback_model: null }))

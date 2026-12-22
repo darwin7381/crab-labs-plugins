@@ -22,6 +22,7 @@
  * (main writes), run/ (per-run MCP configs, stderr).
  */
 import { warnSend } from './outbound-log.ts'
+import { SONNET } from './model-ids.ts'
 import { isObservationTime } from './onsen-agent-rows.ts'
 import { COUNTDOWN_MAX_MINUTES, COUNTDOWN_TOOL, countdownEnabled, countdownJob, countdownLine, parseCountdown } from './lanes-countdown.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
@@ -126,8 +127,7 @@ export function transcriptUsage(path: string, ids: Iterable<string>): Map<string
   return out
 }
 const RESUME_MAX_AGE_MS = Number(process.env.LANES_RESUME_MAX_AGE_MS ?? 24 * 3600_000)
-// lanes-golive: the lane model's fleet default is Sonnet 5.5 (configurable, LANES_MODEL); the lab ran Haiku 5.5, the merged code Opus 5.5
-export const LANE_MODEL_DEFAULT = 'claude-sonnet-5-5'
+export const LANE_MODEL_DEFAULT = SONNET
 const MODEL = process.env.LANES_MODEL || LANE_MODEL_DEFAULT
 export const laneModel = (): string => MODEL
 /** lanes-topics (item 3): the model a lane of this kind runs. A worker lane (a work topic) and a fork lane (the main's side task) do the main's own work, so

@@ -1,4 +1,4 @@
-// lanes-golive: defaults for the fleet. The lane model is Sonnet 5.5 unless LANES_MODEL says otherwise. The Jev (TypeSafe) key, approved by Joey for the
+// lanes-golive: defaults for the fleet. The lane model is Sonnet 5.6 unless LANES_MODEL says otherwise. The Jev (TypeSafe) key, approved by Joey for the
 // outbound checks, is read where the fleet registers a key: the agent's workspace .secrets/typesafe.env (TYPESAFE_API_KEY and TYPESAFE_KEY_FILE still win);
 // the lab's ~/.genesis/typesafe.env is not read. The main's hooks find the same file through CLAUDE_PROJECT_DIR.
 import { test, expect, afterAll } from 'bun:test'
@@ -16,9 +16,9 @@ afterAll(() => {
   for (const [k, v] of [['LANES_MODEL', was.model], ['TYPESAFE_API_KEY', was.key], ['TYPESAFE_KEY_FILE', was.file], ['TYPESAFE_BASE_URL', was.base]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v }
 })
 
-test('the lane model defaults to claude-sonnet-5-5', () => {
-  expect(L.LANE_MODEL_DEFAULT).toBe('claude-sonnet-5-5')
-  expect(L.laneModel()).toBe('claude-sonnet-5-5')
+test('the lane model defaults to claude-sonnet-5-6', () => {
+  expect(L.LANE_MODEL_DEFAULT).toBe('claude-sonnet-5-6')
+  expect(L.laneModel()).toBe('claude-sonnet-5-6')
 })
 
 test('the Jev key: <workspace>/.secrets/typesafe.env by default (the fleet registry\'s place), TYPESAFE_KEY_FILE wins; the key from that file is what Jev gets', async () => {
