@@ -63,7 +63,7 @@ import { AppClient, startBroker, execLine, brokerTag, type Rpc } from './residen
 import { serviceJson, warnWrite } from '../outbound-log.ts'
 import { serviceFetch, stderrLog, type HttpLog } from '../service-http.ts'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, appendFileSync, lstatSync } from 'node:fs'
+import { closeSync, copyFileSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, appendFileSync, lstatSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { basename, dirname, extname, join, relative } from 'node:path'
 import { OnsenInbox, OnsenPuller, itemKey, type HandResult, type PullItem } from '../onsen-inbox.ts'
@@ -528,6 +528,8 @@ export type Job = {
   /** CODEX_RUNNER_RESIDENT: the member's replies to a person's item before its answer (the reply tool), when it first said anything (a reply or
    *  the answer), and whether the first-reply reminder was steered */
   replies?: number; first_reply_at?: string; nudged?: boolean
+  /** CODEX_RUNNER_RESIDENT: when a wake was put into the thread (ms), and that it went in a second time (its turn ended before the model saw it) */
+  given_at?: number; regiven?: boolean
   /** CODEX_RUNNER_FORK: this run is a fork of its session (codex exec fork <of>) while that session's run <main> goes on */
   fork?: { of: string; main: string }
   /** CODEX_RUNNER_FORK: the forks' answers this run started with (put back if the usage limit stops it) */
@@ -549,7 +551,8 @@ export type Job = {
   /** CODEX_RUNNER_PRIORITY=1: the schedule a scheduled run belongs to (refs.schedule): its older fires still queued are merged into the newest */
   schedule?: string
   /** CODEX_RUNNER_WAKE=1: this run is the member woken by its own registration (codex-wake): which one, and done or overdue */
-  wake?: { id: string; label: string; what: 'done' | 'overdue' }
+  /** note: what the resident thread reads (wakeNote) */
+  wake?: { id: string; label: string; what: 'done' | 'overdue'; note?: string }
   updated_at?: string; first_started_at?: string
   before?: Record<string, string>
   outcome?: 'completed' | 'failed'; result_text?: string; files?: string[]; skipped_files?: string[]
@@ -580,8 +583,39 @@ export type ResState = { thread_id: string | null; instance: string | null; turn
   doing?: { kind: 'thinking' | 'tool'; tool: string | null; since: string } | null
   /** the tag the member was asked to roll its turn over for (a turn keeps the tools it started with; a long turn would never see new ones) */
   rollover_tag?: string | null; rollover_turn?: string | null
-  /** the re-anchor line still to go in (the thread was compacted while no turn ran) */
-  after_compact?: string | null }
+  /** when the turn's last model or tool item started (ms): what was put in before it was seen; the wakes this turn got; when a reminder was
+   *  put into a turn already going (ms) */
+  item_at?: number; turn_wakes?: number; note_at?: number
+  /** once per thread (12-22, Chiron #217445): when its memory went into a new thread without the old wakes ('new': it never had any); the turn
+   *  asked to end for it; how often it failed */
+  moved?: string; move_asked?: string | null; move_fails?: number }
+/** a client's context entry of the app-server (additionalContext): 'untrusted' is a named tool output to the model, 'application' a developer
+ *  message. Neither is a user message, so a compaction keeps it only while it is in the set sent last */
+type Ctx = Record<string, { value: string; kind: 'untrusted' | 'application'; name?: string }>
+/** what goes from an old thread's last compaction into the new one: its summary, people's words, peers' Calls and mails; not the wakes, alerts and
+ *  schedules, the runner's lines, nor what Codex writes at every thread's start (AGENTS.md, <…> context) */
+export function carried(history: any[]): any[] {
+  const text = (x: any): string => (x.content ?? []).map((c: any) => c?.text ?? '').join('')
+  return history.filter(x => x?.type === 'compaction' || (x?.type === 'message' && x.role === 'user'
+    && !/^\s*(# AGENTS\.md|<|〔runner|〔背景工作(結束|逾時)〕|〔#j\d+｜(背景工作叫醒|[^｜\n]*?的(排程|警報)))/.test(text(x))))
+    .map(x => x.type === 'message' ? { type: 'message', role: 'user', content: x.content } : x)
+}
+/** the last compaction's history in a rollout (hundreds of MB: read from its end) */
+export function lastCompacted(path: string): any[] | null {
+  const fd = openSync(path, 'r')
+  try {
+    const size = fstatSync(fd).size
+    for (let span = 8 << 20; ; span *= 4) {
+      const n = Math.min(span, size), buf = Buffer.alloc(n)
+      readSync(fd, buf, 0, n, size - n)
+      const lines = buf.toString('utf8').split('\n')
+      for (let i = lines.length - 1; i >= (n < size ? 1 : 0); i--) if (/^\{"timestamp":"[^"]*","(?:ordinal":\d+,")?type":"compacted"/.test(lines[i]!)) return JSON.parse(lines[i]!).payload?.replacement_history ?? null
+      if (n === size) return null
+    }
+  } finally { closeSync(fd) }
+}
+/** Codex cuts a context entry over 10,000 tokens (its count: 4 bytes a token) in the middle; a longer text goes to a file */
+const CTX_MAX_BYTES = 36_000
 const BUSY: ReadonlySet<JobState> = new Set(['starting', 'running', 'finishing'])
 const OPEN: ReadonlySet<JobState> = new Set(['lookup', 'queued', 'starting', 'running', 'finishing'])
 const KEEP_DONE = 200
@@ -596,6 +630,9 @@ const rowText = (s: string, max: number) => Array.from(redact(s).replace(/\s+/g,
 
 function jobRows(jobs: Job[], now: number, detail: boolean): JobActivity[] {
   const rows: JobActivity[] = []
+  // one scan per folder per report: a resident turn's wakes all share one folder (mail 217442: 470 open jobs x 1419 files)
+  const used = new Map<string, number>()
+  const usedAt = (d: string): number => { let t = used.get(d); if (t === undefined) used.set(d, t = lastUsed(d)); return t }
   for (const j of jobs) {
     const open = OPEN.has(j.state), eventAt = jobEventAt(j)
     if (!open && now - eventAt >= JOB_VISIBLE_MS) continue
@@ -605,7 +642,7 @@ function jobRows(jobs: Job[], now: number, detail: boolean): JobActivity[] {
     const result = state === 'running' ? null : state === 'finished' ? j.dev?.pushed ?? j.dev?.push_error ?? '已完成'
       : j.why ?? j.result_text?.split('\n', 1)[0] ?? '已停止'
     // A later job may reuse the same session folder. Its writes do not extend a settled row's lifetime.
-    const activity = open && j.dir ? Math.max(eventAt, lastUsed(j.dir)) : eventAt
+    const activity = open && j.dir ? Math.max(eventAt, usedAt(j.dir)) : eventAt
     rows.push({ id: j.id, kind: 'job', ...(j.caller ? { for: rowText(j.caller, 120) } : {}),
       description: rowText(description, dev?.repo ? 300 : 80), started_at: j.first_started_at ?? j.started_at ?? j.received_at,
       last_activity_at: new Date(Math.min(activity, now)).toISOString(), state: !detail && state === 'finished' ? 'stopped' : state,
@@ -720,6 +757,15 @@ export function wakePrompt(r: WakeReg, what: 'done' | 'overdue', o: { exit?: str
       `登記於 ${r.registered_at}，期限 ${r.deadline} 到了還沒結束（${r.kind === 'file' ? '檔案還沒出現' : `pid ${r.pid} 還在`}）。它結束時 runner 會再叫你一次；要停就自己停掉它，再 \`codex-wake cancel ${r.id}\`。`,
       ...(r.log ? [`紀錄：${r.log}`] : [])]
   return [...head, '', WAKE_FOOTER].join('\n')
+}
+/** what the resident thread reads for a wake (Chiron #217445): one line and the log's last lines; the rest is in the log */
+export function wakeNote(r: WakeReg, what: 'done' | 'overdue', o: { exit?: string | null; tail?: string; now: number }): string {
+  const who = `「${r.label}」（${r.id}）`
+  const line = what === 'overdue'
+    ? `${who}到期限了還沒結束（${r.kind === 'file' ? `等的檔還沒出現：${r.file}` : `pid ${r.pid} 還在`}）。結束時會再叫你一次；要停就自己停掉它，再 \`codex-wake cancel ${r.id}\`。`
+    : r.kind === 'file' ? `${who}等的檔出現了：${r.file}。`
+      : `${who}結束了，${r.kind === 'run' ? `結束碼 ${o.exit ?? '不知道（沒留下結束碼就不在了）'}` : `pid ${r.pid}（看不到結束碼）`}，登記後 ${ago(r.registered_at, o.now)}。`
+  return [line + (r.log ? `紀錄：${r.log}` : ''), ...(o.tail ? [`紀錄最後幾行：\n${tail(o.tail, 8, 600)}`] : [])].join('\n')
 }
 export const WAKE_FOOTER = 'runner 在你用 codex-wake 登記的背景工作有了結果時叫醒你。沒有人在等這一跑的回覆，最後一段話不會送給任何人；接著做下一步，要讓誰知道就用你平常寄東西的方法。'
 /** the account's usage limit in a run's error (Codex: 「You've hit your usage limit. … try again at Dec 27th, 2026 8:41 AM」, the Mac's local
@@ -1190,28 +1236,29 @@ export class CodexRunner {
       if (done) {
         let tail = ''
         if (r.log) try { const t = readFileSync(r.log, 'utf8'); tail = t.split('\n').slice(-21).join('\n').trim(); if (tail.length > 2000) tail = '…' + tail.slice(-2000) } catch {}
-        this.wakeJob(r, 'done', wakePrompt(r, 'done', { exit, tail, now }))
+        this.wakeJob(r, 'done', wakePrompt(r, 'done', { exit, tail, now }), wakeNote(r, 'done', { exit, tail, now }))
         try { renameSync(join(this.wakeDir(), 'pending', `${r.id}.json`), join(this.wakeDir(), 'fired', `${r.id}.json`)) } catch {}
       } else if (!r.overdue_fired && Date.parse(r.deadline) <= now) {
-        this.wakeJob(r, 'overdue', wakePrompt(r, 'overdue', { now }))
+        this.wakeJob(r, 'overdue', wakePrompt(r, 'overdue', { now }), wakeNote(r, 'overdue', { now }))
         writeReg(this.wakeDir(), { ...r, overdue_fired: new Date(now).toISOString() })
       }
     }
   }
   /** a run of the session that registered (its key), started by the runner itself: no Onsen item, no Call, no answer sent anywhere */
-  private wakeJob(r: WakeReg, what: 'done' | 'overdue', text: string): void {
+  private wakeJob(r: WakeReg, what: 'done' | 'overdue', text: string, note: string): void {
     // one queued wake per session: a later one joins it (the run reads them all), and a wake never holds a slot a Call needs (openSlots)
     const queued = this.state.jobs.find(x => x.wake && x.key === r.session && x.state === 'queued')
     if (queued) {
       const body = (t: string) => t.endsWith(WAKE_FOOTER) ? t.slice(0, -WAKE_FOOTER.length).trimEnd() : t
       queued.text = [body(queued.text), body(text), WAKE_FOOTER].join('\n\n')
+      queued.wake!.note = [queued.wake!.note, note].filter(Boolean).join('\n')
       this.log('info', `${queued.id}: wake (${what}) ${r.id} 「${r.label}」 joins it (session ${r.session})`)
       this.changed(queued)
       return
     }
     const thread = r.session.startsWith('t:') ? r.session.slice(2) : null
     const j: Job = { id: `j${++this.state.seq}`, source: 'call', kind: 'wake', key: r.session, thread, thread_given: !!thread, text, attachments: [],
-      state: 'queued', received_at: this.iso(), call_id: null, number: null, caller: this.cfg.agent, wake: { id: r.id, label: r.label, what } }
+      state: 'queued', received_at: this.iso(), call_id: null, number: null, caller: this.cfg.agent, wake: { id: r.id, label: r.label, what, note } }
     this.state.jobs.push(j)
     this.log('info', `${j.id}: wake (${what}) ${r.id} 「${r.label}」 → session ${r.session}${this.state.sessions[r.session] ? '' : ' (not known here: a new one)'}`)
     this.changed(j)
@@ -2061,10 +2108,11 @@ export class CodexRunner {
         const lost = rs.turn_id !== null
         try { await this.resThread() } catch (e) { this.log('error', `resident: the thread could not be loaded: ${e}`); client.close(); this.app = null; this.later(10_000, () => void this.resConnect()); return false }
         rs.instance = hello.instance
-        if (lost) { rs.turn_id = null; this.resRemind('codex-runner 重新啟動時，app-server 也換了一個，上一回合被中斷了') }
+        if (lost) { rs.turn_id = null; this.resWakesAgain(this.resWakes()); this.resRemind('codex-runner 重新啟動時，app-server 也換了一個，上一回合被中斷了') }
       }
       this.log('info', `resident: app-server ${hello.instance.slice(0, 8)} (pid ${hello.pid}), thread ${rs.thread_id}${rs.turn_id ? `, turn ${rs.turn_id} going on` : ''}`)
       this.save()
+      if (!rs.turn_id) this.resMoveSoon()
       this.pump()
       this.renewIfStale()
       for (const x of this.state.jobs) if (x.resident && x.state === 'running' && (x.source === 'person' || x.source === 'say')) this.armNudge(x)
@@ -2090,10 +2138,11 @@ export class CodexRunner {
     } catch (e) { this.log('warn', `resident: the fleet file not linked into ${dir}: ${e}`) }
   }
   private fleetDocNamed = false
+  private threadBase(): Record<string, unknown> { return { cwd: this.homeSess().dir, approvalPolicy: 'never', sandbox: this.cfg.sandbox, ...(this.cfg.model ? { model: this.cfg.model } : {}) } }
   /** the member's thread in this app-server: the one it had (or the home session's `codex exec` session: the same history), else a new one */
   private async resThread(): Promise<void> {
     const rs = this.res(), app = this.app!
-    const base = { cwd: this.homeSess().dir, approvalPolicy: 'never', sandbox: this.cfg.sandbox, ...(this.cfg.model ? { model: this.cfg.model } : {}) }
+    const base = this.threadBase()
     const id = rs.thread_id ?? this.homeSess().session_id ?? null
     if (id) {
       try { const r = await app.request('thread/resume', { threadId: id, ...base, excludeTurns: true }, 120_000); rs.thread_id = r?.thread?.id ?? id; return }
@@ -2101,6 +2150,7 @@ export class CodexRunner {
     }
     const r = await app.request('thread/start', base, 120_000)
     rs.thread_id = r.thread.id
+    rs.moved = 'new'
     this.log('info', `resident: new thread ${rs.thread_id}`)
   }
   /** what the app-server says */
@@ -2114,6 +2164,7 @@ export class CodexRunner {
     if (p.threadId && rs.thread_id && p.threadId !== rs.thread_id) return
     if (!p.threadId && m.method !== 'error') return
     rs.last_event_at = this.iso()
+    if (this.moving) { if (m.method === 'turn/completed') this.moving(String(p.turn?.status ?? '')); return }   // the compaction before the move: no turn of ours
     const line = execLine(m)
     if (line) for (const id of rs.turn_jobs) {
       const j = this.state.jobs.find(x => x.id === id)
@@ -2124,7 +2175,12 @@ export class CodexRunner {
     else if (m.method === 'item/started' && it && ['commandExecution', 'mcpToolCall', 'fileChange', 'webSearch'].includes(it.type))
       rs.doing = { kind: 'tool', tool: it.type === 'commandExecution' ? 'shell' : it.type === 'mcpToolCall' ? `${it.server}.${it.tool}` : it.type === 'fileChange' ? 'apply_patch' : 'web_search', since: this.iso() }
     else if (m.method === 'item/completed' && it && ['commandExecution', 'mcpToolCall', 'fileChange', 'webSearch'].includes(it.type)) rs.doing = { kind: 'thinking', tool: null, since: this.iso() }
-    if (m.method === 'thread/compacted') this.resCompacted()
+    // Codex 0.177.3 says a compaction with this item only; thread/compacted is deprecated and never came (Chiron #217445: 123 compactions, no line)
+    if (m.method === 'item/completed' && it?.type === 'contextCompaction') this.resCompacted()
+    if (m.method === 'item/started' && it && it.type !== 'contextCompaction' && it.type !== 'userMessage') {   // the model went on: it has read what was put in before
+      rs.item_at = this.now()
+      this.resWakesDone(this.resWakes().filter(x => (x.given_at ?? 0) < rs.item_at!))
+    }
     if (m.method === 'turn/started' && !rs.turn_id && p.turn?.id) rs.turn_id = p.turn.id
     else if (m.method === 'item/completed' && p.item?.type === 'agentMessage' && (!rs.turn_id || p.turnId === rs.turn_id)) rs.last_text = String(p.item.text ?? '')
     else if (m.method === 'turn/completed' && p.turn?.id && p.turn.id === rs.turn_id) { rs.doing = null; this.resTurnEnd(p.turn); return }
@@ -2153,13 +2209,13 @@ export class CodexRunner {
     j.state = 'running'
     this.stats.runs++
     mkdirSync(join(j.dir!, '.codex-runner'), { recursive: true, mode: 0o700 })
-    const first = rs.after_compact ? [rs.after_compact, ''] : []
-    rs.after_compact = null
-    const input = [{ type: 'text', text: [...first, this.resText(j)].join('\n'), text_elements: [] }, ...(j.images ?? []).map(path => ({ type: 'localImage', path }))]
     rs.turn_jobs.push(j.id)
+    if (j.wake) return this.resGiveWake(j)
+    const input = [{ type: 'text', text: this.resText(j), text_elements: [] }, ...(j.images ?? []).map(path => ({ type: 'localImage', path }))]
+    const additionalContext = this.resContext()
     let how = ''
     if (rs.turn_id) {
-      try { await app.request('turn/steer', { threadId: rs.thread_id, expectedTurnId: rs.turn_id, input }); how = `steered into turn ${rs.turn_id}` }
+      try { await app.request('turn/steer', { threadId: rs.thread_id, expectedTurnId: rs.turn_id, input, additionalContext }); how = `steered into turn ${rs.turn_id}` }
       catch (e) {
         const msg = e instanceof Error ? e.message : String(e)
         if (!/expected active turn|no active turn|not active|no turn/i.test(msg)) { rs.turn_jobs = rs.turn_jobs.filter(x => x !== j.id); throw e }
@@ -2169,32 +2225,129 @@ export class CodexRunner {
     }
     if (!how) {
       const keep = rs.turn_jobs.filter(x => x === j.id)
-      const r = await app.request('turn/start', { threadId: rs.thread_id, input, ...(this.cfg.effort ? { effort: this.cfg.effort } : {}) }, 120_000)
+      const r = await app.request('turn/start', { threadId: rs.thread_id, input, additionalContext, ...(this.cfg.effort ? { effort: this.cfg.effort } : {}) }, 120_000)
         .catch(e => { rs.turn_jobs = rs.turn_jobs.filter(x => x !== j.id); throw e })
-      if (rs.turn_id && rs.turn_id === r?.turn?.id) how = `steered into turn ${rs.turn_id}`   // it was going after all: the input joined it
-      else { rs.turn_id = r?.turn?.id ?? null; rs.turn_jobs = keep; rs.turn_started_at = this.iso(); rs.last_text = ''; rs.reminder = false; rs.interrupt_why = null; rs.turns++; how = `turn ${rs.turn_id} started` }
+      { rs.turn_id = r?.turn?.id ?? null; rs.turn_jobs = keep; rs.turn_started_at = this.iso(); rs.last_text = ''; rs.reminder = false; rs.interrupt_why = null; rs.turns++; rs.turn_wakes = 0; how = `turn ${rs.turn_id} started` }
     }
     rs.last_event_at = this.iso()
     this.log('info', `${j.id}: ${how} (resident thread ${rs.thread_id}, ${j.images?.length ?? 0} image(s))`)
     this.changed(j)
     if (j.source === 'person' || j.source === 'say') this.armNudge(j)
   }
+  // What stays in the thread (Chiron #217445, 12-22): a compaction keeps the newest 64,000 tokens of USER messages (Codex 0.177.3,
+  // compact_remote_v2.rs). Every item was one, and the wakes filled it: 108 and 169 old wakes, ~60,000 of the ~150,000 tokens left after each
+  // compaction. Only what a person wrote and one line per other item are user messages now.
+  /** the items of peers and programs still open, whole: a compaction keeps them while they are in the set (each input sends the set again; an
+   *  entry already in the thread is not repeated), an answered one goes at the next */
+  private resContext(): Ctx {
+    const out: Ctx = {}
+    for (const x of this.state.jobs) if (x.resident && x.state === 'running' && x.source === 'call' && !x.wake) out[x.id] = { value: this.ctxText(x), kind: 'untrusted', name: x.id }
+    return out
+  }
+  private ctxText(j: Job): string {
+    const text = this.promptText(j), foot = `\n\n〔處理完用 fleet 的 answer 工具回這一件：to="#${j.id}"${j.mail ? '；不回信就寫「不回信」' : ''}〕`
+    if (Buffer.byteLength(text) <= CTX_MAX_BYTES || !j.dir) return text + foot
+    const f = join(j.dir, '.codex-runner', `item-${j.id}.txt`)
+    try { if (!existsSync(f)) { mkdirSync(dirname(f), { recursive: true, mode: 0o700 }); writeFileSync(f, text, { mode: 0o600 }) } } catch (e) { this.log('warn', `${j.id}: its text not written to ${f}: ${e}`); return text + foot }
+    return `${cut(text, 4000)}\n\n（太長，只放開頭；全文在 ${f}，先讀完再做）${foot}`
+  }
+  /** what the runner itself puts into the thread: into the turn going on (the model sees it at its next step), or the history when none is */
+  private async resInject(items: Array<Record<string, unknown>>): Promise<void> {
+    await this.app!.request('thread/inject_items', { threadId: this.res().thread_id, items: items.map(item => ({ item, retention: 'default' })) }, 30_000)
+  }
+  /** a line of the runner's own (an instruction of the harness: developer, not a user message a compaction would keep) */
+  private resNote(text: string): Promise<void> { return this.resInject([{ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] }]) }
+  /** a turn that starts from context alone (a wake, the runner's reminder); false: a turn is going on, nothing was given */
+  private async resStartTurn(ctx: Ctx, jobs: string[]): Promise<boolean> {
+    const rs = this.res()
+    if (rs.turn_id) return false
+    let r: any
+    try { r = await this.app!.request('turn/start', { threadId: rs.thread_id, input: [], additionalContext: { ...this.resContext(), ...ctx }, ...(this.cfg.effort ? { effort: this.cfg.effort } : {}) }, 120_000) }
+    catch (e) { if (/input must not be empty/i.test(e instanceof Error ? e.message : String(e))) return false; throw e }   // Codex had a turn going: it takes no input-less steer
+    rs.turn_id = r?.turn?.id ?? null; rs.turn_jobs = [...new Set([...rs.turn_jobs.filter(id => this.state.jobs.find(x => x.id === id)?.state === 'running'), ...jobs])]
+    rs.turn_started_at = this.iso(); rs.last_text = ''; rs.reminder = false; rs.interrupt_why = null; rs.turns++; rs.turn_wakes = 0
+    return true
+  }
+  private moving: ((status: string) => void) | null = null
+  private resMoveSoon(): void {
+    if (!this.res().moved) this.feedChain = this.feedChain.then(() => this.resMove()).catch(e => this.log('error', `resident: move: ${e}`))
+  }
+  /** once, between two turns: the wakes from before 12-22 are user messages, and nothing pushes them out any more. The thread is compacted, and its
+   *  summary and what people and peers wrote start a new thread (bench 12-22 13:41Z: the new one answered as the old one). What comes in
+   *  meanwhile waits in feedChain. It fails: the old thread goes on, tried again after the next turn, three times */
+  private async resMove(): Promise<void> {
+    const rs = this.res()
+    if (rs.moved || rs.turn_id || this.stopped || this.walled() || !(await this.resConnect()) || rs.turn_id) return
+    const old = rs.thread_id!, t0 = this.now()
+    try {
+      const path = (await this.app!.request('thread/read', { threadId: old }, 60_000))?.thread?.path
+      if (!path || !existsSync(path)) throw new Error(`no rollout (${path})`)
+      const ended = new Promise<string>(res => { this.moving = res })
+      this.log('info', `resident: thread ${old}: compacted, then moved to a new one without the old wakes`)
+      await this.app!.request('thread/compact/start', { threadId: old }, 30_000)
+      const status = await Promise.race([ended, Bun.sleep(300_000).then(() => 'no end after 300 s')])
+      if (status !== 'completed') throw new Error(`the compaction: ${status}`)
+      const history = lastCompacted(path) ?? []
+      const items = carried(history)
+      if (!items.some(x => x.type === 'compaction')) throw new Error(`no summary in ${path}`)
+      const r = await this.app!.request('thread/start', this.threadBase(), 120_000)
+      await this.app!.request('thread/inject_items', { threadId: r.thread.id, items: items.map(item => ({ item, retention: 'default' })) }, 60_000)
+      rs.thread_id = this.homeSess().session_id = r.thread.id; rs.moved = this.iso()
+      await this.resNote(this.anchorsLine()).catch(e => this.log('warn', `resident: the anchors line did not go in: ${e}`))
+      this.log('info', `resident: thread ${old} → ${rs.thread_id} in ${Math.round((this.now() - t0) / 1000)} s: ${items.length} of ${history.length} entries carried`)
+    } catch (e) {
+      rs.move_fails = (rs.move_fails ?? 0) + 1
+      if (rs.move_fails >= 3) rs.moved = 'failed'
+      this.log('error', `resident: thread ${old} not moved (${rs.move_fails}): ${e instanceof Error ? e.message : e}; it goes on`)
+    } finally { this.moving = null; this.save() }
+  }
+  private resWakes(): Job[] { return this.state.jobs.filter(x => x.wake && x.resident && x.state === 'running') }
+  /** a wake: the output of a tool named codex_wake (its log's lines are data, not anyone's words) */
+  private async resGiveWake(j: Job): Promise<void> {
+    const rs = this.res()
+    const text = `〔#${j.id}｜${this.resWho(j)}｜${this.iso().slice(11, 16)}Z｜不用回〕\n${j.wake!.note ?? this.promptText(j)}`
+    j.given_at = this.now()
+    let how = ''
+    try {
+      if (await this.resStartTurn({ [`${j.id}${j.regiven ? 'b' : ''}`]: { value: text, kind: 'untrusted', name: 'codex_wake' } }, [j.id])) how = `turn ${rs.turn_id} started`
+      else { how = `put into turn ${rs.turn_id}`; await this.resInject([{ type: 'function_call_output', name: 'codex_wake', namespace: 'agent', output: text }]) }
+    } catch (e) { rs.turn_jobs = rs.turn_jobs.filter(x => x !== j.id); throw e }
+    rs.turn_wakes = (rs.turn_wakes ?? 0) + 1
+    rs.last_event_at = this.iso()
+    this.log('info', `${j.id}: ${how} (resident thread ${rs.thread_id}, a wake)`)
+    if (j.state === 'running') this.changed(j)
+  }
+  /** wakes the model has read: over (no one waits for an answer). In one go: 12-22 20:45 +08, 499 of them ended one by one at a turn's end held
+   *  the event loop for over ten minutes (Hephaestus #217439) */
+  private resWakesDone(list: Job[]): void {
+    if (!list.length) return
+    const rs = this.res(), at = this.iso(), ids = new Set(list.map(x => x.id))
+    for (const x of list) { x.state = 'done'; x.outcome = 'completed'; x.ended_at = x.updated_at = at; x.result_text = '（叫醒已經進了常駐對話）'; x.files = []; x.skipped_files = []; this.stats.completed++ }
+    rs.turn_jobs = rs.turn_jobs.filter(id => !ids.has(id))
+    this.state.last_activity_at = at
+    this.changed()
+  }
+  /** wakes put in after the model's last step: the turn ended, or its app-server went, before it read them; once more */
+  private resWakesAgain(list: Job[]): void {
+    const rs = this.res(), ids = new Set(list.map(x => x.id))
+    for (const x of list) { x.state = 'queued'; x.resident = undefined; x.regiven = true }
+    rs.turn_jobs = rs.turn_jobs.filter(id => !ids.has(id))
+    if (list.length) { this.log('info', `resident: ${list.length} wake(s) not read before the turn ended: given again`); this.changed() }
+  }
   private armNudge(j: Job): void {
     if (j.first_reply_at || j.nudged) return
     const left = (Date.parse(j.started_at ?? '') || this.now()) + (this.cfg.firstReplyMs ?? 60_000) - this.now()
     this.later(Math.max(0, left), () => { this.feedChain = this.feedChain.then(() => this.resNudge(j)).catch(() => {}) })
   }
-  /** the thread was compacted (Chiron mesh 57896 §5: a Claude member gets its anchors back from a hook): one line steered into the turn, or
-   *  put before the next turn's first item */
+  /** the thread was compacted (Chiron mesh 57896 §5: a Claude member gets its anchors back from a hook): the anchors' line and what is open */
+  private anchorsLine(): string {
+    const open = this.state.jobs.filter(x => x.resident && x.state === 'running' && !x.wake)
+    return [`〔runner：對話剛被壓縮，先讀 ${join(this.cfg.root, 'knowledge', 'REANCHOR.md')} 和它列的定錨檔，再接著做。${open.length ? '還開著的只有下面這幾件，其他代號都已經結了' : '沒有還開著的件，你看到的代號都已經結了'}〕`,
+      ...open.map(x => `- #${x.id} ${this.resWho(x)}`)].join('\n')
+  }
   private resCompacted(): void {
-    const rs = this.res()
-    const line = `〔runner：對話剛被壓縮，先讀 ${join(this.cfg.root, 'knowledge', 'REANCHOR.md')} 和它列的定錨檔，再接著做〕`
     this.log('info', 'resident: the thread was compacted: the anchors line goes in')
-    this.feedChain = this.feedChain.then(async () => {
-      if (!rs.turn_id || !this.app || this.app.closed) { rs.after_compact = line; this.save(); return }
-      try { await this.app.request('turn/steer', { threadId: rs.thread_id, expectedTurnId: rs.turn_id, input: [{ type: 'text', text: line, text_elements: [] }] }, 30_000) }
-      catch { rs.after_compact = line; this.save() }
-    }).catch(() => {})
+    this.feedChain = this.feedChain.then(() => this.resNote(this.anchorsLine())).catch(e => this.log('warn', `resident: the anchors line did not go in: ${e instanceof Error ? e.message : e}`))
   }
   /** a person's item with neither a reply nor its answer after firstReplyMs: one reminder steered to the member (the member writes the reply;
    *  nothing is written to the person) */
@@ -2204,8 +2357,8 @@ export class CodexRunner {
     j.nudged = true
     const waited = Math.round((this.now() - (Date.parse(j.started_at ?? '') || this.now())) / 1000)
     const text = `〔runner：#${j.id}（${this.resWho(j)}）送進來 ${waited} 秒了，你還沒回他一句。先用 fleet 的 reply 回他一句你自己的話（看到了什麼、接下來做什麼），再接著做；每一段進度也用 reply，做完用 answer 回〕`
-    try { await this.app.request('turn/steer', { threadId: rs.thread_id, expectedTurnId: rs.turn_id, input: [{ type: 'text', text, text_elements: [] }] }); this.log('info', `${j.id}: no reply after ${waited} s: reminder steered into turn ${rs.turn_id}`) }
-    catch (e) { this.log('warn', `${j.id}: the first-reply reminder was not steered: ${e instanceof Error ? e.message : e}`) }
+    try { await this.resNote(text); this.log('info', `${j.id}: no reply after ${waited} s: reminder put into turn ${rs.turn_id}`) }
+    catch (e) { this.log('warn', `${j.id}: the first-reply reminder did not go in: ${e instanceof Error ? e.message : e}`) }
     this.changed(j)
   }
   /** the member's reply to a person's item before its answer (the reply tool): a new message in that conversation, the item stays open */
@@ -2214,8 +2367,8 @@ export class CodexRunner {
     const id = String(to ?? '').trim().replace(/^#/, '')
     const j = this.state.jobs.find(x => x.id === id)
     if (!j || !j.resident) return { ok: false, message: `沒有 #${id} 這一件（代號在每一件開頭的〔#j…〕）` }
-    if (j.state !== 'running') return { ok: false, message: `#${id} 已經用 answer 結掉了（${j.state}）` }
     if (j.wake) return { ok: false, message: `#${id} 是叫醒，不用回` }
+    if (j.state !== 'running') return { ok: false, message: `#${id} 已經用 answer 結掉了（${j.state}）` }
     if (j.source !== 'person' && j.source !== 'say') return { ok: false, message: `#${id} 是${this.resWho(j)}：同伴和程式的件不報進度（艦隊規則：進度不逐步報給同伴），做完用 answer 回那一件` }
     const body = String(text ?? '').trim()
     if (!body) return { ok: false, message: '回覆是空的' }
@@ -2257,20 +2410,19 @@ export class CodexRunner {
     const what = j.kind === 'alert' ? '警報' : j.kind === 'scheduled' ? '排程' : '呼叫'
     return `${j.caller ?? '?'} 的${what}${j.call_id ? ` Call ${j.call_id}` : ''}`
   }
+  /** the user message of an item: a person's words whole; for a peer's or a program's item its head, the text beside it (resContext) */
   private resText(j: Job): string {
-    const person = j.source === 'person' || j.source === 'say'
-    const head = j.wake ? `〔#${j.id}｜${this.resWho(j)}｜${this.iso().slice(11, 16)}Z｜不用回〕`
-      : person ? `〔#${j.id}｜${this.resWho(j)}｜${(j.received_at ?? this.iso()).slice(11, 16)}Z｜先用 fleet 的 reply 回他一句（to="#${j.id}"），每一段進度也用 reply；做完用 answer 回、結掉這一件〕`
-      : `〔#${j.id}｜${this.resWho(j)}｜${(j.received_at ?? this.iso()).slice(11, 16)}Z｜處理完用 fleet 的 answer 工具回這一件：to="#${j.id}"${j.mail ? '；不回信就寫「不回信」' : ''}〕`
-    return [head, this.promptText(j)].join('\n')
+    const at = `${(j.received_at ?? this.iso()).slice(11, 16)}Z`
+    if (j.source === 'person' || j.source === 'say') return [`〔#${j.id}｜${this.resWho(j)}｜${at}｜先用 fleet 的 reply 回他一句（to="#${j.id}"），每一段進度也用 reply；做完用 answer 回、結掉這一件〕`, this.promptText(j)].join('\n')
+    return `〔#${j.id}｜${this.resWho(j)}｜${at}〕內文在 ${j.id}，照它做`     // short: this line stays in the thread for good
   }
   /** the member answered a job (the answer tool) */
   resAnswer(to: string, text: string): { ok: boolean; message: string } {
     const id = String(to ?? '').trim().replace(/^#/, '')
     const j = this.state.jobs.find(x => x.id === id)
     if (!j || !j.resident) return { ok: false, message: `沒有 #${id} 這一件（代號在每一件開頭的〔#j…〕）` }
+    if (j.wake) return { ok: true, message: `#${id} 是叫醒，不用回` }
     if (j.state !== 'running') return { ok: false, message: `#${id} 已經回過了，或已經結束（${j.state}）` }
-    if (j.wake) { this.resFinish(j, String(text ?? ''), 'completed'); return { ok: true, message: `#${id} 是叫醒，不用回；記下了` } }
     const body = String(text ?? '').trim()
     if (!body) return { ok: false, message: '回覆是空的' }
     j.first_reply_at ??= this.iso()
@@ -2296,19 +2448,24 @@ export class CodexRunner {
     const jobs = rs.turn_jobs.map(id => this.state.jobs.find(x => x.id === id)).filter((x): x is Job => !!x)
     const open = jobs.filter(x => x.state === 'running')
     const last = rs.last_text, status = String(turn.status ?? ''), err = String(turn.error?.message ?? '')
-    const why = rs.interrupt_why, wasReminder = rs.reminder
+    const unseen = !!rs.note_at && rs.note_at >= (rs.item_at ?? 0)       // a reminder put in after the model's last step: it did not read it
+    const why = rs.interrupt_why, wasReminder = rs.reminder && !unseen
+    if (unseen) for (const x of open) x.reminded = undefined
     let reminding = false
-    rs.turn_id = null; rs.interrupt_why = null; rs.reminder = false; rs.last_event_at = this.iso()
-    const wakes = jobs.filter(x => x.wake).length
-    this.log('info', `resident: turn ${turn.id} ${status}${err ? ` (${cut(err, 160)})` : ''}: ${jobs.length - wakes} item(s) and ${wakes} wake(s), ${open.filter(x => !x.wake).length} item(s) not answered with the answer tool`)
-    for (const x of open.filter(x => x.wake)) this.resFinish(x, last, 'completed')
+    rs.turn_id = null; rs.interrupt_why = null; rs.reminder = false; rs.note_at = undefined; rs.last_event_at = this.iso()
+    const wakes = rs.turn_wakes ?? 0, items = jobs.filter(x => !x.wake).length
+    this.log('info', `resident: turn ${turn.id} ${status}${err ? ` (${cut(err, 160)})` : ''}: ${items} item(s) and ${wakes} wake(s), ${open.filter(x => !x.wake).length} item(s) not answered with the answer tool`)
+    const wall = status === 'failed' ? usageWall(err, this.now()) : null
+    const again = this.resWakes().filter(x => (wall || !x.regiven) && (x.given_at ?? 0) >= (rs.item_at ?? 0))
+    this.resWakesAgain(again)
+    this.resWakesDone(this.resWakes())
+    if (status === 'completed') this.resMoveSoon()                              // before anything else goes in
     const left = open.filter(x => !x.wake)
     if (status === 'failed') {
-      const wall = usageWall(err, this.now())
       if (wall) { this.resWall(left, wall, err); return }
       for (const x of left) this.resFinish(x, [`${this.name} 這一件沒做完：這一回合出錯（${cut(err, 300) || 'failed'}）。`, last ? `\n做到的最後一段：\n${cut(last, 4000)}` : ''].join('\n').trim(), 'failed')
     } else if (left.length) {
-      if (status === 'completed' && !why && left.length === 1 && jobs.length === 1 && last) this.resFinish(left[0]!, last, 'completed')   // one item, its turn's last word
+      if (status === 'completed' && !why && left.length === 1 && items === 1 && !wakes && last) this.resFinish(left[0]!, last, 'completed')   // one item, its turn's last word
       else if (wasReminder || left.every(x => x.reminded)) for (const x of left) {
         if (last) this.resFinish(x, last, 'completed')
         else this.resFinish(x, `${this.name} 這一件沒有回覆（回合結束，提醒過一次也沒回）。`, 'failed')
@@ -2319,29 +2476,28 @@ export class CodexRunner {
       }
     }
     if (!rs.turn_id) rs.turn_jobs = rs.turn_jobs.filter(id => this.state.jobs.find(x => x.id === id)?.state === 'running')
-    const rolled = !!rs.rollover_tag
+    const rolled = !!rs.rollover_tag || (!!rs.move_asked && rs.move_asked === turn.id), moving = rs.move_asked === turn.id
     rs.rollover_tag = null
     this.save()
     this.closeSpanIfIdle('done')
     if (!reminding && status !== 'failed') {
-      if (rolled) this.resContinue()                                // asked to roll over: the next turn starts at once, in the new app-server
+      if (rolled) this.resContinue(moving)                                // asked to roll over: the next turn starts at once, in the new app-server
       else this.renewIfStale()                                      // the moment between two turns: a new app-server now, before the next item goes in
     }
     this.pump()
   }
   /** after a rollover: a turn that says the new tools or persona are in, so the member goes on with what it stopped (its open items get their
    *  own reminder when the turn ends) */
-  private resContinue(): void {
+  private resContinue(moved = false): void {
     const rs = this.res()
     const open = rs.turn_jobs.map(id => this.state.jobs.find(x => x.id === id)).filter((x): x is Job => !!x && x.state === 'running' && !x.wake)
-    const text = ['〔runner：新的工具和人格檔已經換上（例如 reply）。接著做你上一回合停下來的事；先讀主檔和定錨檔〕',
+    const text = [moved ? '〔runner：舊的背景工作通知清過了，你的記憶接續。接著做你上一回合停下來的事；先讀主檔和定錨檔〕' : '〔runner：新的工具和人格檔已經換上（例如 reply）。接著做你上一回合停下來的事；先讀主檔和定錨檔〕',
       ...open.map(x => `- #${x.id} ${this.resWho(x)} 還開著`)].join('\n')
     this.feedChain = this.feedChain.then(async () => {
       if (!(await this.resConnect())) return
       if (rs.turn_id) return                                        // an item started a turn meanwhile: it carries on from there
       if (this.app?.hello && this.app.hello.tag !== this.wantTag() && (!(await this.renewNow()) || !(await this.resConnect()))) throw new Error('the app-server could not be renewed')
-      const r = await this.app!.request('turn/start', { threadId: rs.thread_id, input: [{ type: 'text', text, text_elements: [] }] }, 120_000)
-      if (!rs.turn_id || rs.turn_id !== r?.turn?.id) { rs.turn_id = r?.turn?.id ?? null; rs.turn_started_at = this.iso(); rs.last_text = ''; rs.turns++ }
+      if (!(await this.resStartTurn({ [`runner${rs.turns}`]: { value: text, kind: 'application' } }, rs.turn_jobs))) return   // an item started a turn meanwhile
       rs.turn_jobs = [...new Set([...rs.turn_jobs, ...open.map(x => x.id)])]
       rs.last_event_at = this.iso()
       this.log('info', `resident: turn ${rs.turn_id} goes on after the rollover (${open.length} item(s) still open)`)
@@ -2377,7 +2533,7 @@ export class CodexRunner {
    *  the next connect starts a new one */
   private renewIfStale(): void {
     const h = this.app?.hello, rs = this.res()
-    if (!h || this.stopped || rs.turn_id || this.app?.closed || this.feeding > 0) return
+    if (!h || this.stopped || rs.turn_id || this.app?.closed || this.feeding > 0 || this.moving) return
     const want = this.wantTag()
     if (h.tag === want) return
     this.log('info', `resident: app-server ${h.instance.slice(0, 8)} was started with other settings (tag ${h.tag ?? 'none'}, now ${want}): restarted while idle`)
@@ -2394,8 +2550,7 @@ export class CodexRunner {
     this.feedChain = this.feedChain.then(async () => {
       if (!(await this.resConnect())) return
       if (!rs.turn_id && this.app?.hello && this.app.hello.tag !== this.wantTag() && (!(await this.renewNow()) || !(await this.resConnect()))) throw new Error('the app-server could not be renewed')
-      const r = await this.app!.request('turn/start', { threadId: rs.thread_id, input: [{ type: 'text', text, text_elements: [] }] }, 120_000)
-      if (!rs.turn_id || rs.turn_id !== r?.turn?.id) { rs.turn_id = r?.turn?.id ?? null; rs.turn_started_at = this.iso(); rs.last_text = ''; rs.turns++ }
+      if (!(await this.resStartTurn({ [`runner${rs.turns}`]: { value: text, kind: 'application' } }, rs.turn_jobs))) { rs.note_at = this.now(); await this.resNote(text) }
       rs.turn_jobs = [...new Set([...rs.turn_jobs, ...left.map(x => x.id)])]
       rs.reminder = true; rs.interrupt_why = null; rs.last_event_at = this.iso()
       this.log('info', `resident: turn ${rs.turn_id} lists ${left.length} job(s) not answered (${why})`)
@@ -2428,10 +2583,16 @@ export class CodexRunner {
           rs.rollover_tag = want
           rs.rollover_turn = rs.turn_id
           const text = '〔runner：你的工具或人格檔更新了（例如新的 reply 工具），這一回合看不到，要下一回合才有。把手上這一步做到能停的地方，還沒做完的寫進主檔，然後結束這一回合；runner 會馬上開下一回合讓你接著做，還開著的件也會列給你〕'
-          try { await this.app.request('turn/steer', { threadId: rs.thread_id, expectedTurnId: rs.turn_id, input: [{ type: 'text', text, text_elements: [] }] }, 30_000); this.log('info', `resident: turn ${rs.turn_id} asked to roll over (new tools or persona)`) }
+          try { await this.resNote(text); this.log('info', `resident: turn ${rs.turn_id} asked to roll over (new tools or persona)`) }
           catch (e) { rs.rollover_tag = null; this.log('warn', `resident: rollover not asked: ${e}`) }
           this.save()
         }
+      }
+      if (rs.turn_id && !rs.moved && rs.move_asked !== rs.turn_id && this.app && !this.app.closed) {      // a long turn is asked once to end for the move
+        rs.move_asked = rs.turn_id
+        try { await this.resNote('〔runner：你的對話裡堆著一百多則舊的背景工作通知，佔掉一大半空間，害你每十幾分鐘就要壓縮一次。要清掉一次，得等這一回合結束。把手上這一步做到能停的地方，還沒做完的寫進主檔，然後結束這一回合；runner 清完（一到兩分鐘，記憶會接續）馬上開下一回合讓你接著做，還開著的件也會列給你〕'); this.log('info', `resident: turn ${rs.turn_id} asked to end for the move`) }
+        catch (e) { rs.move_asked = null; this.log('warn', `resident: the move not asked: ${e}`) }
+        this.save()
       }
       if (rs.turn_id && this.app && !this.app.closed) {
         let at = Date.parse(rs.last_event_at ?? rs.turn_started_at ?? '') || this.now()

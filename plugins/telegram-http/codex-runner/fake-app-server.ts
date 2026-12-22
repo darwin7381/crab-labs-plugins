@@ -6,6 +6,8 @@
 //   NOANSWER  the item is not answered with the answer tool
 //   otherwise the item is answered (answer tool → the runner's socket) with "answer to: <its first line>"
 // A reminder turn (〔runner：…〕) answers each listed #j… with "late answer"; a wake (｜不用回〕) is not answered.
+// As Codex 0.177.3: additionalContext is a set (an entry not in the last set is read after the input's own text), a turn may start from it alone,
+// a steer without input is refused, thread/inject_items goes into the turn going on or the history; COMPACT is one contextCompaction item.
 import { appendFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -20,7 +22,7 @@ const note = (method: string, params: Record<string, unknown>): void => send({ m
 log({ ev: 'app-start', args, sock: SOCK })
 
 let thread = `th-${process.pid}`
-let n = 0
+let n = 0, threads = 0
 type Turn = { id: string; queue: string[]; interrupted: boolean; done: boolean; wrapUp?: boolean }
 let active: Turn | null = null
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
@@ -57,6 +59,7 @@ async function step(t: Turn, text: string, tags: string[]): Promise<'ok' | 'over
     if (/TELLJOEY/.test(text)) await reply('joey', '背景工作做完了')
     const nudge = /^〔runner：#(j\d+)（[^\n]*還沒回他/.exec(text)
     if (nudge) { await reply(`#${nudge[1]}`, '看到提醒了，馬上處理'); return 'ok' }   // the first-reply reminder: the member writes a reply itself
+    if (/^〔runner：對話剛被壓縮/.test(text)) return 'ok'
     if (/^〔runner：/.test(text)) {                               // a reminder: each listed one answered late (NEVER: not even then)
       for (const m of text.matchAll(/^- #(j\d+)/gm)) if (!/NEVER/.test(text)) { await answer(`#${m[1]}`, `late answer ${m[1]}`); tags.push(m[1]!) }
       note('item/completed', { threadId: thread, turnId: t.id, item: { type: 'agentMessage', id: `a${++n}`, text: 'reminder handled' } })
@@ -70,7 +73,7 @@ async function step(t: Turn, text: string, tags: string[]): Promise<'ok' | 'over
       return 'over'
     }
     { const t0 = /〔#(j\d+)/.exec(text)?.[1]; if (t0 && /REPLYFIRST/.test(text)) await reply(`#${t0}`, `先回一句：${text.split('\n').slice(1).find(l => l.trim()) ?? ''}`) }
-    if (/\bCOMPACT\b/.test(text)) note('thread/compacted', { threadId: thread, turnId: t.id })
+    if (/\bCOMPACT\b/.test(text)) { note('item/started', { threadId: thread, turnId: t.id, item: { type: 'contextCompaction', id: `k${++n}` } }); note('item/completed', { threadId: thread, turnId: t.id, item: { type: 'contextCompaction', id: `k${n}` } }) }
     const s = /SLEEP:(\d+(?:\.\d+)?)/.exec(text)
     if (s) {
       note('item/started', { threadId: thread, turnId: t.id, item: { type: 'commandExecution', id: `c${++n}`, command: `sleep ${s[1]}`, status: 'inProgress' } })
@@ -89,13 +92,22 @@ async function step(t: Turn, text: string, tags: string[]): Promise<'ok' | 'over
       const first = text.split('\n').slice(1).find(l => l.trim()) ?? ''
       if (!/｜不用回〕/.test(text) && !/NOANSWER/.test(text)) await answer(`#${tag}`, `answer to: ${first}`)
     }
-    note('item/completed', { threadId: thread, turnId: t.id, item: { type: 'agentMessage', id: `a${++n}`, text: `handled ${tag ?? '?'}` } })
+    note('item/started', { threadId: thread, turnId: t.id, item: { type: 'agentMessage', id: `a${++n}`, text: '' } })
+    note('item/completed', { threadId: thread, turnId: t.id, item: { type: 'agentMessage', id: `a${n}`, text: `handled ${tag ?? '?'}` } })
     await sleep(30)
   }
   return 'ok'
 }
-const textOf = (input: any[]): string => (input ?? []).filter(i => i.type === 'text').map(i => i.text).join('\n')
+let ctx: Record<string, string> = {}
+/** the input's own text, then what the context set brings that it did not have (no set sent: the one there stays) */
+const textOf = (p: any): string => {
+  const next = p.additionalContext as Record<string, { value: string }> | undefined
+  const fresh = Object.entries(next ?? {}).filter(([k, v]) => ctx[k] !== v.value).map(([, v]) => v.value)
+  if (next) { ctx = Object.fromEntries(Object.entries(next).map(([k, v]) => [k, v.value])); log({ ev: 'context', keys: Object.keys(next) }) }
+  return [...(p.input ?? []).filter((i: any) => i.type === 'text').map((i: any) => i.text), ...fresh].join('\n')
+}
 
+const rollout = (id: string): string => join(process.env.CODEX_HOME ?? '/tmp', `rollout-${id}.jsonl`)
 let buf = ''
 process.stdin.on('data', d => {
   buf += d.toString()
@@ -110,17 +122,33 @@ process.stdin.on('data', d => {
     const bad = (message: string): void => send({ id: m.id, error: { code: -32600, message } })
     switch (m.method) {
       case 'initialize': ok({ userAgent: 'fake-app-server' }); break
-      case 'thread/start': log({ ev: 'thread', method: m.method, cwd: p.cwd, sandbox: p.sandbox, approval: p.approvalPolicy }); ok({ thread: { id: thread } }); break
+      case 'thread/start': if (threads++) thread = `th-${process.pid}-${threads}`; log({ ev: 'thread', method: m.method, cwd: p.cwd, sandbox: p.sandbox, approval: p.approvalPolicy }); ok({ thread: { id: thread } }); break
       case 'thread/resume':
         log({ ev: 'thread', method: m.method, id: p.threadId })
         if (String(p.threadId).startsWith('gone')) { bad(`no rollout found for thread id ${p.threadId}`); break }
-        thread = p.threadId; ok({ thread: { id: thread } }); break
+        threads++; thread = p.threadId; ok({ thread: { id: thread } }); break
+      case 'thread/compact/start': {                             // its own turn, one contextCompaction item, a line in the rollout
+        const id = `turn-${++n}`
+        log({ ev: 'compact', id: p.threadId })
+        ok({})
+        if (existsSync(join(process.env.CODEX_HOME ?? '/nonexistent', 'NOCOMPACT'))) { note('turn/started', { threadId: p.threadId, turn: { id } }); note('turn/completed', { threadId: p.threadId, turn: { id, status: 'failed', error: { message: 'no' } } }); break }
+        const u = (text: string) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] })
+        const history = [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'permissions' }] }, u('# AGENTS.md instructions for /x'), u('〔#j1｜背景工作叫醒 w-1「舊的」｜01:00Z｜不用回〕\n尾巴'),
+          u('〔#j2｜joey 的訊息（對話 7001）｜01:00Z｜先用 reply〕\n他說的'), u('〔#j3｜scheduler 的排程 Call 5｜01:00Z｜x〕\n排程'), u('〔#j4｜nestor 的呼叫 Call 6｜01:00Z｜x〕\n放行'), { type: 'compaction', encrypted_content: 'SUMMARY' }]
+        appendFileSync(rollout(p.threadId), JSON.stringify({ timestamp: 't', ordinal: 1, type: 'compacted', payload: { replacement_history: history } }) + '\n' + JSON.stringify({ timestamp: 't', type: 'event_msg', payload: {} }) + '\n')
+        note('turn/started', { threadId: p.threadId, turn: { id } })
+        setTimeout(() => { note('item/completed', { threadId: p.threadId, turnId: id, item: { type: 'contextCompaction', id: `k${++n}` } }); note('turn/completed', { threadId: p.threadId, turn: { id, status: 'completed', error: null } }) }, 100)
+        break
+      }
+      case 'thread/read': appendFileSync(rollout(p.threadId), ''); ok({ thread: { id: p.threadId, path: rollout(p.threadId) } }); break
       case 'turn/start': {
-        const text = textOf(p.input)
+        const users = (p.input ?? []).filter((i: any) => i.type === 'text').map((i: any) => i.text).join('\n')
+        if (active && !active.done && !p.input?.length) { bad('input must not be empty'); break }
+        const text = textOf(p)
         if (active && !active.done) { active.queue.push(text); log({ ev: 'steer', via: 'start', text, turn: active.id }); ok({ turn: { id: active.id, status: 'inProgress' } }); break }
         const t: Turn = { id: `turn-${++n}`, queue: [text], interrupted: false, done: false }
         active = t
-        log({ ev: 'turn-start', text, turn: t.id })
+        log({ ev: 'turn-start', text, user: users, turn: t.id, thread: p.threadId })
         ok({ turn: { id: t.id, status: 'inProgress' } })
         void run(t)
         break
@@ -128,10 +156,20 @@ process.stdin.on('data', d => {
       case 'turn/steer': {
         if (!active || active.done) { bad('no active turn to steer'); break }
         if (p.expectedTurnId !== active.id) { bad(`expected active turn id \`${p.expectedTurnId}\` but found \`${active.id}\``); break }
-        const text = textOf(p.input)
+        if (!p.input?.length) { bad('input must not be empty'); break }
+        const text = textOf(p)
         active.queue.push(text)
-        log({ ev: 'steer', text, turn: active.id })
+        log({ ev: 'steer', text, user: (p.input ?? []).filter((i: any) => i.type === 'text').map((i: any) => i.text).join('\n'), turn: active.id })
         ok({ turnId: active.id })
+        break
+      }
+      case 'thread/inject_items': {
+        const items = (p.items ?? []).map((i: any) => i.item ?? i)
+        const text = items.map((i: any) => i.output ?? (i.content ?? []).map((c: any) => c.text).join('\n')).join('\n')
+        const into = active && !active.done && !existsSync(join(process.env.CODEX_HOME ?? '/nonexistent', 'FINISHING')) ? active : null
+        if (into) into.queue.push(text)                          // FINISHING: the turn is ending: Codex records it in the history and says ok all the same
+        log({ ev: 'inject', text, roles: items.map((i: any) => i.role ?? i.type), turn: into?.id ?? null, thread: p.threadId })
+        ok({})
         break
       }
       case 'turn/interrupt':

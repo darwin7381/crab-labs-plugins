@@ -2914,7 +2914,7 @@ describe('CODEX_RUNNER_RESIDENT (12-22, Chiron mesh 57181; Joey TG chiron:3678):
     expect(Date.now() - t0).toBeLessThan(5_000)
     expect(ev(codexLog, 'turn-start')).toHaveLength(1)                          // one conversation: no second run, no fork
     expect(ev(codexLog, 'steer')[0].text).toContain('nestor 的呼叫 Call 902')
-    expect(ev(codexLog, 'steer')[0].text).toContain('to="#j')
+    expect(ev(codexLog, 'steer')[0].text).toContain('answer 工具回這一件：to="#j')
     await until(() => settled(onsen, c2)() && settled(onsen, a1)(), 10_000, 'the steered ones answered')
     expect(settled(onsen, c1)()).toBe(false)                                    // the long one still going
     expect(replyTo(onsen, 9020)?.payload.text).toContain('answer to: 放行令')
@@ -2993,6 +2993,124 @@ describe('CODEX_RUNNER_RESIDENT (12-22, Chiron mesh 57181; Joey TG chiron:3678):
     expect(onsen.reportsOf(m1)).toEqual(['in_session', 'completed'])
   }, 60_000)
 
+  const wake = (r: CodexRunner, id: string, over: Record<string, unknown> = {}) => {
+    const f = join(tmpdir(), `wake-flag-${process.pid}-${id}`); writeFileSync(f, '')
+    writeReg(r.wakeDir(), { id, label: `工作 ${id}`, kind: 'file', file: f, session: `t:${H}`, registered_at: new Date().toISOString(), deadline: new Date(Date.now() + 3600_000).toISOString(), ...over } as any)
+  }
+
+  test('Chiron #217445: what a compaction would keep: a peer\'s item is one line of user text, its body in the context set while it is open; a wake and the runner\'s lines are no user message at all', async () => {
+    const { onsen, cfg, codexLog } = take({ wake: true, wakePollMs: 100 })
+    onsen.mode = 'take'
+    onsen.call('971', 'nestor', 9710); onsen.call('972', 'nestor', 9720); onsen.call('973', 'nestor', 9730)
+    const c1 = onsen.addItem('call', { text: 'SLEEP:3 BODY-ONE', msg_id: 9710 }, { from: 'nestor', call_id: '971' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => ev(codexLog, 'turn-start').length === 1, 15_000, 'the turn')
+    const logf = join(tmpdir(), `wake-log-${process.pid}`); writeFileSync(logf, Array.from({ length: 30 }, (_, i) => `line ${i}`).join('\n'))
+    wake(r, 'w-one', { log: logf })
+    await until(() => ev(codexLog, 'inject').some((x: any) => x.text.includes('w-one')), 5_000, 'the wake went in')
+    const c2 = onsen.addItem('call', { text: 'BODY-TWO', msg_id: 9720 }, { from: 'nestor', call_id: '972' })
+    await until(settled(onsen, c2), 10_000, 'the second answered')
+    const c3 = onsen.addItem('call', { text: 'BODY-THREE', msg_id: 9730 }, { from: 'nestor', call_id: '973' })
+    await until(() => settled(onsen, c3)() && settled(onsen, c1)(), 15_000, 'all answered')
+    expect(replyTo(onsen, 9720)?.payload.text).toContain('answer to: BODY-TWO')   // it read the body
+    const users = [...ev(codexLog, 'turn-start'), ...ev(codexLog, 'steer')].map((x: any) => x.user)
+    expect(users).toHaveLength(3)
+    for (const u of users) { expect(u).not.toContain('BODY'); expect(u).not.toContain('w-one'); expect(u.length).toBeLessThan(80) }
+    const id = (c: string) => r.state.jobs.find(x => x.call_id === c)!.id
+    expect(ev(codexLog, 'context').map((x: any) => x.keys)).toEqual([[id('971')], [id('971'), id('972')], [id('971'), id('973')]])   // the answered one left the set
+    const w = ev(codexLog, 'inject').find((x: any) => x.text.includes('w-one'))
+    expect(w.roles).toEqual(['function_call_output'])
+    expect(w.text).toContain('line 29'); expect(w.text).not.toContain('line 21'); expect(w.text).toContain(logf)
+    expect(r.state.jobs.find(x => x.wake?.id === 'w-one')?.state).toBe('done')
+  }, 60_000)
+
+  test('a wake with no turn going on starts one without a user message; one put in while the turn was ending is given again', async () => {
+    const { onsen, cfg, codexLog } = take({ wake: true, wakePollMs: 100 })
+    onsen.mode = 'take'
+    onsen.call('974', 'nestor', 9740)
+    const r = runner(cfg)
+    await r.start()
+    wake(r, 'w-idle')
+    await until(() => ev(codexLog, 'turn-start').length === 1, 15_000, 'a turn of its own')
+    expect(ev(codexLog, 'turn-start')[0].user).toBe('')
+    expect(ev(codexLog, 'turn-start')[0].text).toContain('w-idle')
+    await until(() => r.state.jobs.find(x => x.wake?.id === 'w-idle')?.state === 'done' && !r.state.resident!.turn_id, 10_000, 'over')
+    const c1 = onsen.addItem('call', { text: 'SLEEP:1.5 長的', msg_id: 9740 }, { from: 'nestor', call_id: '974' })
+    await until(() => ev(codexLog, 'turn-start').length === 2, 10_000, 'the long turn')
+    writeFileSync(join(cfg.codexHome!, 'FINISHING'), '')                          // from here Codex only records what is put in: the turn never reads it
+    wake(r, 'w-late')
+    // the fake goes on for a second after it: hold the model's steps back so the last one is before the wake
+    await until(() => ev(codexLog, 'inject').some((x: any) => x.text.includes('w-late') && x.turn === null), 5_000, 'recorded, not read')
+    r.state.resident!.item_at = 0
+    ;(r as any).resWakesDone = ((orig: any) => (list: any[]) => orig.call(r, r.state.resident!.turn_id ? [] : list))((r as any).resWakesDone)
+    r.state.jobs.find(x => x.wake?.id === 'w-late')!.given_at = Date.now() + 60_000
+    rmSync(join(cfg.codexHome!, 'FINISHING'))
+    await until(settled(onsen, c1), 10_000, 'the long one')
+    await until(() => ev(codexLog, 'turn-start').some((x: any) => x.text.includes('w-late')) , 10_000, 'given again in a turn')
+    expect(ev(codexLog, 'turn-start').filter((x: any) => x.text.includes('w-late'))).toHaveLength(1)
+  }, 60_000)
+
+  test('Hephaestus #217439: 300 wakes in one long turn: each over once the model went on, the runner never held for long', async () => {
+    const { onsen, cfg, codexLog } = take({ wake: true, wakePollMs: 100 })
+    onsen.mode = 'take'
+    onsen.call('975', 'nestor', 9750)
+    const c1 = onsen.addItem('call', { text: 'SLEEP:8 長的', msg_id: 9750 }, { from: 'nestor', call_id: '975' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => ev(codexLog, 'turn-start').length === 1, 15_000, 'the turn')
+    const dir = r.state.jobs[0]!.dir!
+    for (let i = 0; i < 1500; i++) writeFileSync(join(dir, '.codex-runner', `old-${i}`), '')
+    let worst = 0, last = Date.now()
+    const t = setInterval(() => { worst = Math.max(worst, Date.now() - last - 20); last = Date.now() }, 20)
+    for (let i = 0; i < 300; i++) wake(r, `w-n${i}`)
+    await until(() => r.state.jobs.filter(x => x.wake?.id.startsWith('w-n')).length === 300, 30_000, 'all made jobs')
+    await until(settled(onsen, c1), 40_000, 'the turn over')
+    await until(() => r.state.jobs.filter(x => x.wake).every(x => x.state === 'done'), 10_000, 'every wake over')
+    clearInterval(t)
+    console.log(`worst hold of the event loop: ${worst} ms`)
+    expect(ev(codexLog, 'inject').filter((x: any) => x.text.includes('w-n'))).toHaveLength(300)
+  }, 90_000)
+
+  test('once: an old thread (its history full of wakes) is compacted between turns and goes on in a new one with its summary, people\'s and peers\' words; a long turn is asked to end for it; a failure leaves the old one', async () => {
+    const { onsen, cfg, codexLog } = take({ timeoutMs: 2000 })
+    onsen.mode = 'take'
+    onsen.call('976', 'nestor', 9760); onsen.call('977', 'nestor', 9770)
+    const r = runner(cfg)
+    r.state.sessions[`t:${H}`] = { dir: join(cfg.root, 'home'), conversation_id: null, session_id: 'old-thread', runs: 3, thread: H, first_number: null } as any
+    writeFileSync(join(cfg.codexHome!, 'NOCOMPACT'), '')
+    await r.start()
+    await until(() => r.state.resident?.move_fails === 1, 10_000, 'the first try fails')
+    expect(r.state.resident!.thread_id).toBe('old-thread')
+    rmSync(join(cfg.codexHome!, 'NOCOMPACT'))
+    const c1 = onsen.addItem('call', { text: 'SLEEP:1.8 長的', msg_id: 9760 }, { from: 'nestor', call_id: '976' })
+    await until(() => ev(codexLog, 'inject').some((x: any) => x.text.includes('結束這一回合') && x.turn), 10_000, 'the turn asked to end')
+    const c2 = onsen.addItem('call', { text: '第二件', msg_id: 9770 }, { from: 'nestor', call_id: '977' })
+    await until(() => settled(onsen, c1)() && settled(onsen, c2)(), 20_000, 'both answered')
+    await until(() => !!r.state.resident!.moved, 10_000, 'moved')
+    const nw = r.state.resident!.thread_id!
+    expect(nw).not.toBe('old-thread')
+    const inj = ev(codexLog, 'inject').find((x: any) => x.thread === nw)
+    expect(inj.roles).toEqual(['user', 'user', 'compaction'])
+    expect(inj.text).toContain('他說的'); expect(inj.text).toContain('放行'); expect(inj.text).not.toContain('舊的')
+    await until(() => ev(codexLog, 'turn-start').some((x: any) => x.thread === nw && x.text.includes('舊的背景工作通知清過了')), 10_000, 'goes on in the new thread')
+    expect(ev(codexLog, 'compact')).toHaveLength(2)
+  }, 60_000)
+
+  test('a text over Codex\'s limit for a context entry: its opening and the file with all of it', () => {
+    const { cfg } = take()
+    const r = runner(cfg)
+    const dir = join(cfg.root, 'x'); mkdirSync(dir, { recursive: true })
+    const j = { id: 'j9', source: 'call', state: 'running', resident: true, text: '長'.repeat(20_000), attachments: [], dir } as any
+    r.state.jobs.push(j)
+    const v = (r as any).resContext().j9
+    expect(v.kind).toBe('untrusted'); expect(v.name).toBe('j9')
+    expect(Buffer.byteLength(v.value)).toBeLessThan(36_000)
+    expect(v.value).toContain(join(dir, '.codex-runner', 'item-j9.txt'))
+    expect(v.value).toEndWith('to="#j9"〕')
+    expect(readFileSync(join(dir, '.codex-runner', 'item-j9.txt'), 'utf8')).toHaveLength(20_000)
+  })
+
   test('the member\'s persona changed: the app-server is restarted between two turns (never during one), the same thread resumed', async () => {
     const { onsen, cfg, codexLog } = take()
     writeFileSync(join(cfg.codexHome!, 'AGENTS.md'), '# v1\n')
@@ -3056,11 +3174,11 @@ describe('CODEX_RUNNER_RESIDENT (12-22, Chiron mesh 57181; Joey TG chiron:3678):
     const m1 = onsen.addItem('message', pm(9821, { text: 'SLEEP:3 長一點的事' }), { from: 'joey' })
     const r = runner(cfg)
     await r.start()
-    await until(() => ev(codexLog, 'steer').some((x: any) => String(x.text).includes('你還沒回他一句')), 10_000, 'the reminder')
+    await until(() => ev(codexLog, 'inject').some((x: any) => String(x.text).includes('你還沒回他一句')), 10_000, 'the reminder')
     await until(() => onsen.records.some(x => x.conversation_id === '7001' && String(x.body).includes('看到提醒了')), 10_000, 'the member\'s own reply')
     for (const x of onsen.records) expect(String(x.body)).not.toContain('〔runner：')   // the reminder never reaches the person
     await until(settled(onsen, m1), 15_000, 'answered')
-    expect(ev(codexLog, 'steer').filter((x: any) => String(x.text).includes('你還沒回他一句'))).toHaveLength(1)   // once
+    expect(ev(codexLog, 'inject').filter((x: any) => String(x.text).includes('你還沒回他一句'))).toHaveLength(1)   // once
     const c = onsen.addItem('call', { text: 'SLEEP:1 一通呼叫', msg_id: 9820 }, { from: 'nestor', call_id: '982' })
     await until(() => r.state.jobs.some(x => x.call_id === '982' && x.state === 'running'), 10_000, 'the Call running')
     const cj = r.state.jobs.find(x => x.call_id === '982')!
@@ -3108,7 +3226,11 @@ describe('CODEX_RUNNER_RESIDENT (12-22, Chiron mesh 57181; Joey TG chiron:3678):
     await r.start()
     await until(settled(onsen, c1), 15_000, 'answered')
     expect(onsen.records.some(x => x.conversation_id === '288' && x.body === '背景工作做完了')).toBe(true)
-    await until(() => ev(codexLog, 'steer').some((x: any) => String(x.text).includes('對話剛被壓縮')), 10_000, 'the anchors line')
+    await until(() => ev(codexLog, 'inject').some((x: any) => String(x.text).includes('對話剛被壓縮')), 10_000, 'the anchors line')
+    const line = ev(codexLog, 'inject').find((x: any) => String(x.text).includes('對話剛被壓縮'))
+    expect(line.roles).toEqual(['developer'])                                    // not a user message: the next compaction drops it
+    expect(line.text).toContain('REANCHOR.md')
+    expect(line.text).toMatch(/- #j\d+ nestor 的呼叫 Call 996/)                   // what is still open
     const link = join(r.state.sessions[`t:${H}`]!.dir, 'AGENTS.md')
     expect(readlinkSync(link)).toBe(fleet)
     expect(r.childEnv().PATH!.split(':')).toContain(join(homedir(), '.local', 'bin'))
