@@ -1109,7 +1109,6 @@ type Fanout = { id: string; brief: string; tasks: string[]; members: string[]; r
 type OutboundCall = { owner: string; thread: string | null; cls?: string; peer?: string; callId?: string; no_reply?: boolean
   awaiting?: boolean; answer?: string }
 type State = {
-  hook_warnings?: string[]
   counters: Record<string, number>
   pending_lane_returns?: Record<string, number>   // waiting Item ID → version routed to the explicitly closed lane
   lanes: Record<string, Lane>
@@ -1477,6 +1476,7 @@ function tapWake(line: Record<string, unknown>): void {
   }
 }
 const daemonVersion = changelogVersion()
+const warnedSessions: string[] = []
 let mainHook: { session_id: string; version: string | null; daemon_version: string; status: string } | undefined
 
 /** /lanes/main-event (and the tests' __mainEvent): the tap sees the event, then M2 handles it */
@@ -1489,11 +1489,10 @@ function mainEventIn(b: any) {
     if (mainHook && mainHook.session_id === g.session_id && mainHook.version === version) return reply
     mainHook = { session_id: g.session_id, version, daemon_version: daemonVersion,
       status: !version ? 'unknown' : version === daemonVersion ? 'ok' : 'mismatch' }
-    if (version !== daemonVersion && !S.hook_warnings?.includes(g.session_id)) {
+    if (version !== daemonVersion && !warnedSessions.includes(g.session_id)) {
       D.log('warn', `lanes: main hook version ${version ?? 'missing'}, daemon ${daemonVersion} session=${g.session_id}`)
-      S.hook_warnings ??= []
-      S.hook_warnings.push(g.session_id)
-      writeStateSnapshot()
+      if (warnedSessions.length === 50) warnedSessions.shift()
+      warnedSessions.push(g.session_id)
     }
   }
   return reply
@@ -8084,12 +8083,14 @@ function keepPromise(p: { ev: Row; o: Ob }, how: 'thread' | 'reply_to', ref: str
 export async function mainSentTo(to: string, thread: string | null, replyTo?: string | number | null, text?: string, ref = '', delivered = true,
   options: { quoteOnly?: boolean; admitted?: Journal } = {}): Promise<string[]> {
   const rt = String(replyTo ?? '').trim()
-  if (!events || (!rt && (options.quoteOnly || !thread))) return []
-  const answer = hasAnswerText(text)
+  if (!events || (!rt && !thread)) return []
+  // sendCall prepends the reason. It cannot turn an acknowledgement into an answer.
+  const answer = hasAnswerText(options.quoteOnly ? text?.replace(/^因為：[^\n]*\n/, '') : text)
+  const quotedId = /^mesh-([1-9]\d*)$/.exec(rt)?.[1] ?? rt
+  if (options.quoteOnly && (!delivered || !answer || !/^[1-9]\d*$/.test(quotedId))) return []
   const targets = new Set<string>()
   const peer = to.toLowerCase()
   const eventId = rt.startsWith('m-') ? journal.get('msg', rt)?.event : rt
-  const quotedId = /^mesh-([1-9]\d*)$/.exec(rt)?.[1] ?? rt
   const turn = mainTurn()
   const inTurn = new Set(turn?.events.map(e => e.id))
   const met: string[] = []
@@ -8097,7 +8098,7 @@ export async function mainSentTo(to: string, thread: string | null, replyTo?: st
     if (!rt && ev.thread !== thread) continue
     for (const o of events.mainObs(ev.id)) {
       if (o.kind !== 'peer' || o.to !== peer) continue
-      if (rt && ev.id !== eventId && o.req !== quotedId && o.mail_id !== quotedId) continue
+      if (options.quoteOnly ? o.req !== quotedId : rt && ev.id !== eventId && o.req !== quotedId && o.mail_id !== quotedId) continue
       if (delivered) targets.add(ev.id)
       if (!answer) continue
       if (turn && inTurn.has(ev.id)) {

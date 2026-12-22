@@ -51,9 +51,16 @@ for (const [name, acquire] of Object.entries({ telegram, discord })) describe(na
     reclaim(JSON.stringify({ pid: process.pid, start: 'Fri Jan  1 00:00:10 2021' }))
   })
 
-  test('an empty start cannot pin a recycled server PID', async () => {
+  test('a live server with an empty legacy start time', async () => {
     const other = Bun.spawn([process.execPath, '--no-env-file', '-e', 'setTimeout(() => {}, 30000)', 'server.ts'])
-    try { reclaim(JSON.stringify({ pid: other.pid, start: '' })) }
+    try {
+      const raw = JSON.stringify({ pid: other.pid, start: '' })
+      if (name === 'discord') return reclaim(raw)
+      const { dir, path } = fixture()
+      writeFileSync(path, raw)
+      expect(() => acquire(dir)).toThrow(`live pid=${other.pid}`)
+      expect(readFileSync(path, 'utf8')).toBe(raw)
+    }
     finally { other.kill(); await other.exited }
   })
 
@@ -73,18 +80,22 @@ for (const [name, acquire] of Object.entries({ telegram, discord })) describe(na
     ['ps returns an empty field', 'exit 0'],
     ['different local start', 'echo "another zone"'],
   ] as const) {
-    test(`${scenario} does not block the scheduled handoff`, () => {
+    test(`legacy handoff when ${scenario}`, () => {
       const { dir, path } = fixture()
       writeFileSync(path, JSON.stringify({ pid: process.pid, start }))
       if (script) writeFileSync(join(dir, 'ps'), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
       const result = execFileSync(process.execPath, ['--no-env-file', '-e', `
         import { acquireBotLock } from './bot-lock.ts'
-        const release = acquireBotLock(process.env.HOME)
-        release()
-        console.log('acquired')
+        try {
+          acquireBotLock(process.env.HOME)()
+          console.log('acquired')
+        } catch (e) {
+          if (!e.message.includes('live pid=${process.pid}')) throw e
+          console.log('refused')
+        }
       `], { cwd: join(import.meta.dir, `../${name}-http`), encoding: 'utf8',
         env: { HOME: dir, TMPDIR: dir, PATH: dir } })
-      expect(result.trim()).toBe('acquired')
+      expect(result.trim()).toBe(name === 'telegram' && scenario !== 'different local start' ? 'refused' : 'acquired')
     })
   }
 
@@ -201,6 +212,16 @@ for (const [name, acquire] of Object.entries({ telegram, discord })) describe(na
     } finally { closeSync(fd); lib.close() }
     acquire(dir)()
   })
+})
+
+test.skipIf(process.platform !== 'linux')('a non-leader thread ID is not a live legacy daemon', () => {
+  const tid = readdirSync('/proc/self/task').map(Number).find(id => id !== process.pid)!
+  expect(tid).toBeGreaterThan(0)
+  process.kill(tid, 0)
+  const { dir, path } = fixture()
+  writeFileSync(path, JSON.stringify({ pid: tid, start }))
+  telegram(dir)()
+  expect(existsSync(path)).toBe(false)
 })
 
 test('a running agent-inbox keeps its STATE_DIR against another daemon even without bot.lock', async () => {

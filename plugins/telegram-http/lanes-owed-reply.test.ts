@@ -450,6 +450,23 @@ test('a quote targets only its request across turns, even with a thread and anot
   await t.end()
 })
 
+test('only a delivered quote-only answer to the request number marks a delivery handled', async () => {
+  const m = letter()
+  E.set(m.event, m.record().id, { req: '332005', mail_id: '217008' })
+  const t = await turn(m)
+  const did = L.__main().items(r => r.event === m.event)[0]!.id
+  const send = (ref: string, text = '週五會交件。', delivered = true) =>
+    L.mainSentTo(m.from, null, ref, text, '80010', delivered, { quoteOnly: true })
+  for (const ref of [m.event, did, '217008', 'mesh-217008']) expect(await send(ref)).toEqual([])
+  for (const text of ['', '收到', '因為：先跟你確認我有收到訊息\n收到']) expect(await send('332005', text)).toEqual([])
+  expect(await send('332005', undefined, false)).toEqual([])
+  expect(m.record().state).toBe('handed')
+  expect(L.__journal().get('msg', did)?.handled_by).toBeUndefined()
+  expect(await send('332005')).toEqual([m.event])
+  expect(L.__journal().get('msg', did)?.handled_by).toBe('send_to_agent')
+  await t.end()
+})
+
 test('58753 stays owed through a failed or held send and closes on delivered quote 58772', async () => {
   const item = { id: '89594', version: 1, kind: 'call', call_id: '45111', from: 'nestor', payload: { msg_id: 58753 } } as InboxItem
   const ev = peerMessage('58753', '週五可以交嗎？', { from: item.from, item_kind: 'peer_call', call_id: item.call_id, onsen_items: [itemRef(item)] })

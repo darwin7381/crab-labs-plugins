@@ -30,9 +30,9 @@ function flock(path: string): number | undefined {
   if (busy) throw Error(`${path} is busy — refusing to start`)
 }
 
-function startTime(pid: number): string {
+function psField(pid: number, field: 'lstart' | 'command'): string {
   try {
-    const r = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], {
+    const r = spawnSync('ps', ['-p', String(pid), '-o', `${field}=`], {
       encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'],
     })
     if (r.status === 0) return r.stdout.trim()
@@ -40,14 +40,17 @@ function startTime(pid: number): string {
   return ''
 }
 
-// A pre-64 writer holds no kernel lock. Deployment must stop its launcher
-// and wait for exit. This catches only a positive match during a bad handoff.
 function legacyOwner(path: string): number | undefined {
   try {
     const { kernelLock, pid, start } = JSON.parse(readFileSync(path, 'utf8'))
-    if (kernelLock || !Number.isSafeInteger(pid) || pid <= 0 || typeof start !== 'string' || !start) return
+    if (kernelLock || !Number.isSafeInteger(pid) || pid <= 0 || typeof start !== 'string') return
     process.kill(pid, 0)
-    if (startTime(pid) === start) return pid
+    if (process.platform === 'linux') try {
+      const tgid = readFileSync(`/proc/${pid}/status`, 'utf8').match(/^Tgid:\s+(\d+)/m)?.[1]
+      if (tgid && Number(tgid) !== pid) return
+    } catch {} // Only a confirmed thread ID can bypass the process check.
+    const current = psField(pid, start ? 'lstart' : 'command')
+    if (!current || (start ? current === start : /server\.ts|telegram-http|discord-http|agent-inbox/.test(current))) return pid
   } catch {} // Missing/incomplete record, ESRCH or EPERM gives no positive match.
 }
 
@@ -107,7 +110,7 @@ export function acquireBotLock(stateDir: string, warn?: (message: string) => voi
     const pid = legacyOwner(path)
     if (pid) throw Error(`${path} matches a pre-64 daemon with live pid=${pid} — refusing to start until it exits`)
 
-    const record = JSON.stringify({ pid: process.pid, start: startTime(process.pid), kernelLock: true })
+    const record = JSON.stringify({ pid: process.pid, start: psField(process.pid, 'lstart'), kernelLock: true })
     try { publish(path, record) }
     catch (e) { throw storageError(path, e) }
     let released = false

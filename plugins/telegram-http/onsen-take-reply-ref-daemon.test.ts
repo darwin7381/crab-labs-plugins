@@ -18,7 +18,6 @@ let oldOnsen = false, takeReady = true
 let ownershipResponse: (() => Response) | undefined
 const mailbox: any[] = [], decisions: any[] = [], replies: any[] = []
 const sends: any[] = [], asked: any[] = [], callLookups: string[] = []
-const reports: any[] = []
 const stored = new Map<string, number>()
 let seq = 0
 const callOf: Record<string, string> = { 'item-known-v1': '9', '12601': '424', 'm-mwxajn16-1': '431' }      // what the router answers for a reply_to (as the main gave it)
@@ -80,7 +79,6 @@ beforeAll(async () => {
     const path = new URL(req.url).pathname
     const b: any = req.method === 'POST' ? await req.json().catch(() => ({})) : {}
     if (path === '/healthz') return Response.json({ agent: 'adam', connector: { take_selected: true, take_ready: takeReady } })
-    if (path === '/lanes/outbound') reports.push(b)
     if (path === '/lanes/route') {
       decisions.push(b)
       return Response.json({ target: 'lane', lane: 'adam.mail.1' })
@@ -166,18 +164,6 @@ test('the main\'s send_to_agent with reply_to: the daemon asks the router which 
   expect(await send({ line: 'call', to: 'eve', reply_to: '12601', text: '回 eve' })).toMatch(/^delivered/)
   expect(lastSend().refs?.call).toBeUndefined()                                             // the router names no Call of eve's
 }, 30000)
-
-test('a quote-only reply keeps the local delivery ID when the wire uses mail number 1001', async () => {
-  ownershipResponse = () => Response.json({ reply_to: '1001' })
-  const did = 'm-mail-1001'
-  try {
-    const args = { line: 'call', to: 'chiron', text: '關於郵件 1001，請照原定時程交貨。', reply_to: did }
-    const result = await client!.callTool({ name: 'send_to_agent', arguments: args })
-    expect((result.content as any[])[0].text).toMatch(/^delivered/)
-    expect(lastSend().payload.reply_to_id).toBe('mesh-1001')
-    expect(reports.at(-1)).toMatchObject({ delivered: true, reply_to: did, quote_only: true })
-  } finally { ownershipResponse = undefined }
-})
 
 // Independent review repro: a mixed-version TG can return the same claim key for all three lookups.
 test.each([false, true])('a held Call keeps both parts and a follow-up (TG reserves one result key: %p)', async reserves => {

@@ -86,7 +86,7 @@ async function allowed(fields: object = {}, list?: string) {
   expect(mainState()).toMatchObject({ state: 'idle', stopped_prompt: prompt })
 }
 
-test('main hook versions are visible and warn once per session, including across resume and restart', async () => {
+test('main hook versions are visible and only the last 50 warned sessions survive a resume', async () => {
   await start()
   const health = async () => (await (await fetch(`http://127.0.0.1:${daemon.port}/healthz`)).json() as any).main_hook
   const register = async (session_id: string, hook_version?: string) => {
@@ -106,10 +106,17 @@ test('main hook versions are visible and warn once per session, including across
   expect(await health()).toMatchObject({ status: 'unknown', version: null })
   await register(session)
   expect(warnings()).toHaveLength(2)
+  for (let i = 0; i < 48; i++) await register(randomUUID())
+  await register(session)
+  expect(warnings()).toHaveLength(50)
+  await register(randomUUID())
+  await register(session)
+  expect(warnings()).toHaveLength(52)
   await daemon.stop()
+  expect(readFileSync(join(daemon.ws, '.lanes', 'state.json'), 'utf8')).not.toContain('hook_warnings')
   await boot('')
   await register(session, '1.59.60')
-  expect(warnings()).toHaveLength(2)
+  expect(warnings()).toHaveLength(53)
   await hook('UserPromptSubmit')
   expect(await health()).toMatchObject({ status: 'ok' })
 }, 30_000)
