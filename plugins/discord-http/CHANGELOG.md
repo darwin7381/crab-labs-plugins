@@ -1,3 +1,7 @@
+## 1.14.7 — 2026-12-22
+
+- The daemon holds a kernel lock on its local `STATE_DIR` until exit, using an exclusive SQLite transaction on `bot.lock.guard` and `bot.lock.flock` where flock is available. Stop the old daemon completely before upgrading or rolling back.
+
 ## 1.14.6 — 2026-11-28 (WO-168 item 8)
 
 - The busy and resume-list checks read the telegram daemon's status record (`/healthz`, `onsen.status`) when `CHANNEL_BOT_STATUS_URL` is set and the record's look is under 5 s old; otherwise as before. Nothing sets that env today.

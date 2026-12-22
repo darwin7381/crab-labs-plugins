@@ -209,7 +209,7 @@ Discord gateway 同樣場景：兩個 discord.js client 用同 token connect
 /plugin install discord-http@crab-labs-plugins   # 若需要 discord
 ```
 
-驗證 cache 已下載。下列範例使用 telegram-http 1.59.64 和 discord-http 1.14.6，請先核對已安裝版本，並讓 launchd 的工作目錄指向同一份快取。
+驗證 cache 已下載。下列範例使用 telegram-http 1.59.64 和 discord-http 1.14.7，請先核對已安裝版本，並讓 launchd 的工作目錄指向同一份快取。
 
 ```bash
 ls -a ~/.claude/plugins/cache/crab-labs-plugins/telegram-http/1.59.64/
@@ -591,7 +591,7 @@ You're not allowed yet. Run in Claude Code:
 
 ```bash
 # Cache（claude 實際讀的）。只改 URL，保留 headersHelper 等既有設定。
-for entry in telegram-http/1.59.64 discord-http/1.14.6; do
+for entry in telegram-http/1.59.64 discord-http/1.14.7; do
   plugin=${entry%/*}
   config="$HOME/.claude/plugins/cache/crab-labs-plugins/$entry/.mcp.json"
   [ -f "$config" ] || continue
