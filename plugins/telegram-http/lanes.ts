@@ -8065,7 +8065,7 @@ function keepPromise(p: { ev: Row; o: Ob }, how: 'thread' | 'reply_to', ref: str
 export async function mainSentTo(to: string, thread: string | null, replyTo?: string | number | null, text?: string, ref = '', delivered = true,
   options: { quoteOnly?: boolean; admitted?: Journal } = {}): Promise<string[]> {
   const rt = String(replyTo ?? '').trim()
-  if (!events || options.quoteOnly || (!rt && !thread)) return []
+  if (!events || (!rt && (options.quoteOnly || !thread))) return []
   const answer = hasAnswerText(text)
   const targets = new Set<string>()
   const peer = to.toLowerCase()

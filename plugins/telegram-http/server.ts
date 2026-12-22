@@ -2507,8 +2507,8 @@ const fleetDeps: FleetDeps = {
   opened: m => peerDeliveries.record('main', m.from, m.peer_message_id),
   ...(onsenReq ? { sentRoutes: (limit, mail) => messageTool.routes!.recent(undefined, limit, mail) } : {}),
   ...(inboxPaired && ONSEN_SEND_ON && { callReply: inboxCallReply }),
-  call: (to, text, replyTo, noReply, op, call, quote, result, guard) =>
-    sendToAgent(to, text, replyTo, noReply, op, 'call', { call, quote, result, if_no_newer_from: guard }),
+  call: (to, text, replyTo, noReply, op, call, quote, result, guard, wireQuote = quote) =>
+    sendToAgent(to, text, replyTo, noReply, op, 'call', { call, quote: wireQuote, result, if_no_newer_from: guard }),
   btcc: btccMail,
   core: coreFeed,
 }
@@ -2559,7 +2559,7 @@ function laneMainDeps(args: Record<string, unknown>): FleetDeps {
     core: laneMainCore,
     callReply: inboxCallReply,
     ...(mailEvents ? { mailEvent: (decided: any) => mailEvents.emit(decisionEvent(decided)) } : {}),
-    call: async (to, text, replyTo, noReply, op, call, quote, resultInfo, guard) => {
+    call: async (to, text, replyTo, noReply, op, call, quote, resultInfo, guard, wireQuote = quote) => {
       // 002: the main's sends carry thread/hop; a quote-reply continues the thread it answers
       let thread = typeof args.thread === 'string' && args.thread.trim() ? args.thread.trim() : undefined
       let hop = args.hop != null && Number(args.hop) > 0 ? Number(args.hop) : undefined
@@ -2577,7 +2577,7 @@ function laneMainDeps(args: Record<string, unknown>): FleetDeps {
       let minted: number | undefined, callId: string | undefined, delivered = false
       const turnId = await Lanes.mainTurnId()                                // WO-172: the main's turn, as the tg daemon has it
       const result = await sendToAgent(to, text, replyTo, noReply, op, 'call',
-        { thread, hop, if_no_newer_from: guard, lane: `${INBOX_SELF}.main`, turn_id: turnId, call, quote, result: resultInfo, minted: (id, ok, cid) => { minted = id; delivered = ok; callId = cid } })
+        { thread, hop, if_no_newer_from: guard, lane: `${INBOX_SELF}.main`, turn_id: turnId, call, quote: wireQuote, result: resultInfo, minted: (id, ok, cid) => { minted = id; delivered = ok; callId = cid } })
       const quoted = quote ?? (isReplyRef(args.reply_to) ? String(args.reply_to) : replyTo)
       await Lanes.noteMainOutbound(minted, thread, hop, to, text, quoted, delivered, { callId, noReply, quoteOnly: !!quote && !call })
       const warning = delivered && counted ? Lanes.hopWarning(hop, minted) : ''

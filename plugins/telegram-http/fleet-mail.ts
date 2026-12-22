@@ -63,7 +63,7 @@ export function mainMailBtcc(btccMail: BtccCall, Lanes: Pick<typeof import('./la
 }
 
 export type CoreCall = (method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number) => Promise<{ status: number; json: any }>
-export type CallFn = (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string, call?: string, quote?: string, result?: MainPeerResult, guard?: PeerGuard) => Promise<string>
+export type CallFn = (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string, call?: string, quote?: string, result?: MainPeerResult, guard?: PeerGuard, wireQuote?: string) => Promise<string>
 export type MainPeerResult = { at: string; idem?: string; reserved?: true }
 export type CallReply = { reply_to: string; call?: string; result?: MainPeerResult }
 export type OpenedMail = MailClock & { peer_message_id?: string; id: number; from: string; title: string; ask?: string; body: string; no_reply?: boolean
@@ -423,7 +423,10 @@ async function sendCall(args: Record<string, unknown>, deps: FleetDeps, legacySe
   const body = args.line === 'call' && has(args.because) ? `因為：${String(args.because).trim()}\n${message}` : message
   const quote = (!match?.call || match.result) && isReplyRef(ref) ? String(ref).trim() : undefined
   const guard = args.if_no_newer_from as PeerGuard | undefined
-  const reference: [string?, MainPeerResult?, PeerGuard?] = guard != null ? [quote, match?.result, guard] : match?.result ? [quote, match.result] : quote ? [quote] : []
+  // For a quote without a held Call, keep the local delivery/event ID. The resolved wire number may also name another request.
+  const local = quote && !match?.call && isReplyRef(args.reply_to) ? String(args.reply_to).trim() : quote
+  const reference: [string?, MainPeerResult?, PeerGuard?, string?] = local !== quote ? [local, match?.result, guard, quote]
+    : guard != null ? [quote, match?.result, guard] : match?.result ? [quote, match.result] : quote ? [quote] : []
   const r = await deps.call(to, body, intId(ref) ?? undefined, answers || (args.line !== 'call' && args.no_reply === true), args.op ? String(args.op) : undefined, match?.call,
     ...reference)
   return text(r + (args.line === 'call' || legacySend ? deps.deliveryWarning?.() ?? '' : ''), !SENT_RE.test(r))
