@@ -570,7 +570,9 @@ export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, S
 export type ResState = { thread_id: string | null; instance: string | null; turn_id: string | null; turn_jobs: string[]; turn_started_at: string | null
   last_text: string; last_event_at: string | null; turns: number; reminder: boolean; interrupt_why: string | null
   /** what the turn is doing now (the member's status line: a tool, or thinking) */
-  doing?: { kind: 'thinking' | 'tool'; tool: string | null; since: string } | null }
+  doing?: { kind: 'thinking' | 'tool'; tool: string | null; since: string } | null
+  /** the tag the member was asked to roll its turn over for (a turn keeps the tools it started with; a long turn would never see new ones) */
+  rollover_tag?: string | null }
 const BUSY: ReadonlySet<JobState> = new Set(['starting', 'running', 'finishing'])
 const OPEN: ReadonlySet<JobState> = new Set(['lookup', 'queued', 'starting', 'running', 'finishing'])
 const KEEP_DONE = 200
@@ -2252,10 +2254,34 @@ export class CodexRunner {
       }
     }
     if (!rs.turn_id) rs.turn_jobs = rs.turn_jobs.filter(id => this.state.jobs.find(x => x.id === id)?.state === 'running')
+    const rolled = !!rs.rollover_tag
+    rs.rollover_tag = null
     this.save()
     this.closeSpanIfIdle('done')
-    if (!reminding && status !== 'failed') this.renewIfStale()    // the moment between two turns: a new app-server now, before the next item goes in
+    if (!reminding && status !== 'failed') {
+      if (rolled) this.resContinue()                                // asked to roll over: the next turn starts at once, in the new app-server
+      else this.renewIfStale()                                      // the moment between two turns: a new app-server now, before the next item goes in
+    }
     this.pump()
+  }
+  /** after a rollover: a turn that says the new tools or persona are in, so the member goes on with what it stopped (its open items get their
+   *  own reminder when the turn ends) */
+  private resContinue(): void {
+    const rs = this.res()
+    const open = rs.turn_jobs.map(id => this.state.jobs.find(x => x.id === id)).filter((x): x is Job => !!x && x.state === 'running' && !x.wake)
+    const text = ['〔runner：新的工具和人格檔已經換上（例如 reply）。接著做你上一回合停下來的事；先讀主檔和定錨檔〕',
+      ...open.map(x => `- #${x.id} ${this.resWho(x)} 還開著`)].join('\n')
+    this.feedChain = this.feedChain.then(async () => {
+      if (!(await this.resConnect())) return
+      if (rs.turn_id) return                                        // an item started a turn meanwhile: it carries on from there
+      if (this.app?.hello && this.app.hello.tag !== this.wantTag() && (await this.renewNow()) && !(await this.resConnect())) return
+      const r = await this.app!.request('turn/start', { threadId: rs.thread_id, input: [{ type: 'text', text, text_elements: [] }] }, 120_000)
+      if (!rs.turn_id || rs.turn_id !== r?.turn?.id) { rs.turn_id = r?.turn?.id ?? null; rs.turn_started_at = this.iso(); rs.last_text = ''; rs.turns++ }
+      rs.turn_jobs = [...new Set([...rs.turn_jobs, ...open.map(x => x.id)])]
+      rs.last_event_at = this.iso()
+      this.log('info', `resident: turn ${rs.turn_id} goes on after the rollover (${open.length} item(s) still open)`)
+      this.save()
+    }).catch(e => this.log('error', `resident: the turn after the rollover did not start: ${e}`))
   }
   /** what the app-server should have been started with: its arguments and the member's persona (Codex reads <CODEX_HOME>/AGENTS.md when the
    *  thread loads; bench 12-22 04:04Z: an edited AGENTS.md was read after the restart, the same thread resumed) */
@@ -2295,6 +2321,7 @@ export class CodexRunner {
       ...left.map(x => `- #${x.id} ${this.resWho(x)}：${cut((x.own_text ?? x.text).split('\n').find(l => l.trim()) ?? '', 120)}`)].join('\n')
     this.feedChain = this.feedChain.then(async () => {
       if (!(await this.resConnect())) return
+      if (!rs.turn_id && this.app?.hello && this.app.hello.tag !== this.wantTag() && (await this.renewNow()) && !(await this.resConnect())) return
       const r = await this.app!.request('turn/start', { threadId: rs.thread_id, input: [{ type: 'text', text, text_elements: [] }] }, 120_000)
       if (!rs.turn_id || rs.turn_id !== r?.turn?.id) { rs.turn_id = r?.turn?.id ?? null; rs.turn_started_at = this.iso(); rs.last_text = ''; rs.turns++ }
       rs.turn_jobs = [...new Set([...rs.turn_jobs, ...left.map(x => x.id)])]
@@ -2323,6 +2350,16 @@ export class CodexRunner {
   private async resStallLoop(): Promise<void> {
     try {
       const rs = this.res()
+      if (rs.turn_id && this.app?.hello && !this.app.closed) {
+        const want = this.wantTag()
+        if (this.app.hello.tag !== want && rs.rollover_tag !== want) {
+          rs.rollover_tag = want
+          const text = '〔runner：你的工具或人格檔更新了（例如新的 reply 工具），這一回合看不到，要下一回合才有。把手上這一步做到能停的地方，還沒做完的寫進主檔，然後結束這一回合；runner 會馬上開下一回合讓你接著做，還開著的件也會列給你〕'
+          try { await this.app.request('turn/steer', { threadId: rs.thread_id, expectedTurnId: rs.turn_id, input: [{ type: 'text', text, text_elements: [] }] }, 30_000); this.log('info', `resident: turn ${rs.turn_id} asked to roll over (new tools or persona)`) }
+          catch (e) { rs.rollover_tag = null; this.log('warn', `resident: rollover not asked: ${e}`) }
+          this.save()
+        }
+      }
       if (rs.turn_id && this.app && !this.app.closed) {
         let at = Date.parse(rs.last_event_at ?? rs.turn_started_at ?? '') || this.now()
         if (this.now() - at >= this.cfg.timeoutMs) at = Math.max(at, lastUsed(this.homeSess().dir))

@@ -21,7 +21,7 @@ log({ ev: 'app-start', args, sock: SOCK })
 
 let thread = `th-${process.pid}`
 let n = 0
-type Turn = { id: string; queue: string[]; interrupted: boolean; done: boolean }
+type Turn = { id: string; queue: string[]; interrupted: boolean; done: boolean; wrapUp?: boolean }
 let active: Turn | null = null
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 
@@ -53,6 +53,7 @@ async function run(t: Turn): Promise<void> {
 async function step(t: Turn, text: string, tags: string[]): Promise<'ok' | 'over'> {
   {
     note('item/completed', { threadId: thread, turnId: t.id, item: { type: 'userMessage', id: `u${++n}`, content: [{ type: 'text', text }] } })
+    if (/^〔runner：你的工具或人格檔更新了/.test(text)) { t.wrapUp = true; log({ ev: 'rollover', turn: t.id }); return 'ok' }   // the member ends this turn soon
     const nudge = /^〔runner：#(j\d+)（[^\n]*還沒回他/.exec(text)
     if (nudge) { await reply(`#${nudge[1]}`, '看到提醒了，馬上處理'); return 'ok' }   // the first-reply reminder: the member writes a reply itself
     if (/^〔runner：/.test(text)) {                               // a reminder: each listed one answered late (NEVER: not even then)
@@ -72,7 +73,7 @@ async function step(t: Turn, text: string, tags: string[]): Promise<'ok' | 'over
     if (s) {
       note('item/started', { threadId: thread, turnId: t.id, item: { type: 'commandExecution', id: `c${++n}`, command: `sleep ${s[1]}`, status: 'inProgress' } })
       const end = Date.now() + Number(s[1]) * 1000
-      while (Date.now() < end && !t.interrupted) {
+      while (Date.now() < end && !t.interrupted && !t.wrapUp) {
         await sleep(50)
         while (t.queue.length && !t.interrupted) if (await step(t, t.queue.shift()!, tags) === 'over') return 'over'
       }

@@ -3079,6 +3079,24 @@ describe('CODEX_RUNNER_RESIDENT (12-22, Chiron mesh 57181; Joey TG chiron:3678):
     expect(JSON.stringify(r.observation())).not.toContain('codex exec')
   }, 30_000)
 
+  test('a long turn when the tools or persona change: the member is asked once to roll over; the next turn starts at once in a new app-server', async () => {
+    const { onsen, cfg, codexLog } = take({ timeoutMs: 4_000 })                 // the stall loop (and the rollover check) every second
+    writeFileSync(join(cfg.codexHome!, 'AGENTS.md'), '# v1\n')
+    onsen.mode = 'take'
+    onsen.call('995', 'nestor', 9950)
+    const c1 = onsen.addItem('call', { text: 'SLEEP:30 很長的一件', msg_id: 9950 }, { from: 'nestor', call_id: '995' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => ev(codexLog, 'turn-start').length === 1, 15_000, 'the long turn')
+    writeFileSync(join(cfg.codexHome!, 'AGENTS.md'), '# v2\n')
+    await until(() => ev(codexLog, 'rollover').length === 1, 10_000, 'asked to roll over')
+    await until(() => ev(codexLog, 'app-start').length === 2, 15_000, 'a new app-server')
+    await until(() => ev(codexLog, 'turn-start').some((x: any) => String(x.text).includes('新的工具和人格檔已經換上')), 15_000, 'the turn after')
+    await until(settled(onsen, c1), 15_000, 'the item answered')
+    expect(ev(codexLog, 'interrupt')).toHaveLength(0)
+    expect(ev(codexLog, 'rollover')).toHaveLength(1)
+  }, 60_000)
+
   test('the usage limit in the resident thread: its job waits (not failed); the app-server says when it lifted, the job goes in again', async () => {
     const { onsen, cfg, codexLog } = take({ wallProbeMs: 300 })
     writeFileSync(join(cfg.codexHome!, 'LIMIT'), '')
