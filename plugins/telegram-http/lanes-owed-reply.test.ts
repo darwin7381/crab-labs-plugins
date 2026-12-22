@@ -480,6 +480,30 @@ test('58753 stays owed through a failed or held send and closes on delivered quo
   } finally { L.__setMeshSend(null); L.useItemReceiver(undefined) }
 })
 
+test('Stop gives the event ID for handoff_done and only the peer answer can be waived', async () => {
+  const m = letter(), id = m.event
+  const receipt = E.add(id, { kind: 'receipt', level: 'run', state: 'handed', run_id: '9301' })!
+  const t = await bindTurn([id])
+  const others = () => E.mainObs(id).filter(o => o.kind !== 'peer')
+  const before = others()
+  expect(before.map(o => o.kind)).toEqual(['joey', 'receipt'])
+  expect((await t.stop()).block).toContain(`handoff_done(id="${id}", reason=`)
+  const done = (reason?: unknown) => L.callMainTool('handoff_done', { id, reason }, 'mcp-main')
+  for (const invalid of [undefined, '  ', 42]) {
+    expect(await done(invalid)).toContain('reason')
+    expect(m.record().state).toBe('handed')
+  }
+  const reason = '對方已在會議確認撤回此問題'
+  expect(await done(reason)).toContain('已勾掉')
+  expect(m.record()).toMatchObject({ state: 'waived', by: 'handoff_done' })
+  expect(L.ledgerQueryTool({ text: reason })).toContain(reason)
+  expect(others()).toEqual(before)
+  expect((await t.stop()).items?.find(r => r.mid === String(m.id))?.no_reply).toBe(true)
+  E.set(id, receipt.id, { state: 'met' })
+  L.mainReplied(null, 23)
+  await t.end()
+})
+
 test('a structured card survives the mailbox backend that accepts only the original card boxes', async () => {
   const m = letter()
   let saved: any

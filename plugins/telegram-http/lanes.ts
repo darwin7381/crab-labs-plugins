@@ -7435,7 +7435,7 @@ function mainOwed(ids: string[], prompt?: string) {
     const owes = os.map(o => {
       if (o.kind === 'joey' && o.handoff === id) return `回 Joey 並用 handoff_done(id="${id}") 勾掉，已經回過的不用再回`
       if (o.level === 'commitment') return `主線已用 commitment 承諾（${id}，完成後用 commitment_done 結清）`
-      if (o.kind === 'peer') return `回 ${o.to}（${replyReason[e.peer_reply as keyof typeof replyReason] ?? replyReason.request}）`
+      if (o.kind === 'peer') return `回 ${o.to}（${replyReason[e.peer_reply as keyof typeof replyReason] ?? replyReason.request}）。若確定不用回，用 handoff_done(id="${id}", reason="原因")`
       return o.kind === 'joey' ? '回 Joey 一句' : `排程 run ${o.run_id} 的回執（btcc-receipt complete ${o.run_id}）`
     })
     return [{ id, messageId: e.peer_message_id ?? answer?.mail_id ?? answer?.req ?? e.tg?.message_id ?? id,
@@ -10278,8 +10278,8 @@ export function mainToolDefs(): any[] {
   const commitmentWaiter = takingItems() ? 'the member named in who' : 'Joey'
   return [
     ...(countdownEnabled(D?.agent) ? [COUNTDOWN_TOOL] : []),
-    { name: 'handoff_done', description: '[lanes · main only] Check off a held message batch from open-handoffs.md after reading message(id) and handling it. Ordinary handoffs close automatically at the end of the main turn.',
-      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
+    { name: 'handoff_done', description: '[lanes · main only] Check off a held message batch from open-handoffs.md after reading message(id) and handling it. To waive an owed peer answer, use the event ID from Stop and explain why no reply is needed. Ordinary handoffs close automatically at the end of the main turn.',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' }, reason: { type: 'string', description: 'Required to waive a peer answer.' } }, required: ['id'] } },
     { name: 'open_worker', description: '[lanes · main only] Open a worker lane: a parallel headless session bound to a new thread of your conversation with Joey (he sees it as a topic). Joey talks to it in that thread; it reports there. Use for long tasks.',
       inputSchema: { type: 'object', properties: { title: { type: 'string' }, brief: { type: 'string', description: 'Everything the worker needs: goal, constraints, what done looks like.' } }, required: ['title', 'brief'] } },
     { name: 'fork', description: '[lanes · main only] Fork this session (full context so far) into a fork lane to work on a side task. Its result lands in the ledger and your next digest; it never merges back silently.',
@@ -10561,6 +10561,15 @@ export const callMainTool = laneOperation(async function callMainTool(name: stri
     case 'receipt': return mainReceipt(a)
     case 'handoff_done': {
       const id = String(a.id ?? '')
+      const peer = events.mainObs(id).find(o => o.kind === 'peer')
+      if (peer) {
+        const reason = typeof a.reason === 'string' ? a.reason.trim() : ''
+        if (!reason) return 'handoff_done 免回同事時必須用 reason 說明原因。'
+        events.set(id, peer.id, { state: 'waived', by: 'handoff_done' }, { tool: 'handoff_done' })
+        ledger({ lane: 'main', event: id, thread: events.get(id)?.thread, kind: 'action',
+          text: `handoff_done 免回 ${peer.to}：${reason}`, refs: { obligation: peer.id, reason } })
+        return `已勾掉 ${id} 給 ${peer.to} 的回覆`
+      }
       const held = events.obsOf(events.get(id)).find(o => o.kind === 'main' && o.level === 'held' && o.state === 'open')
       if (!held) return 'handoff_done 只用於明列要勾掉的訊息批次。一般交接請用 message(id) 查看全文，處理並回報後正常結束回合，系統會自動結案。排程若還欠回執，請用 receipt(run_id=…)。'
       main.finishReview(id)

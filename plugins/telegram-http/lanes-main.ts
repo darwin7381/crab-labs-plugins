@@ -26,6 +26,7 @@ import { checkMainTool, turnAppend, turnMark } from './lanes-turn-transcript.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
 import type { Selection } from './lanes-queries.ts'
 import type { Journal, Row } from './lanes-state.ts'
+import type { Ob } from './lanes-events.ts'
 import { undeliveredItems, undeliveredText, type UndeliveredItem } from './lanes-undelivered.ts'
 import { BOUNDARY_MAIN_RULE, boundaryCardOn, decisionMainRule, decisionsOn, deferDecisionsOn, deferMainRule } from './lanes-boundary.ts'
 import { genuineAssistantAfterFile } from './liveness.ts'
@@ -346,8 +347,13 @@ export function createMain(E: MainEnv) {
       if (currentGen() === g && g.item_restart === reason && g.item_restart_at === now && E.pidAlive(Number(g.pid))) retryRestart(g, err)
     }
   }
+  // The secondary Stop check must also honor a peer answer explicitly waived by the main.
+  function peerExempt(event?: Row): boolean {
+    return event?.peer_reply === 'none' || !!event?.obligations?.some((o: Ob) =>
+      o.kind === 'peer' && o.level === 'answer' && o.state === 'waived' && o.by === 'handoff_done')
+  }
   const aidItem = (r: Row): AidItem => { const m = metaOf(r.notif); return { mid: m.message_id || m.btcc_msg_id || r.id, kind: m.message_id ? 'tg' : m.btcc_msg_id ? 'mesh' : 'sys',
-    user: String(m.user ?? ''), no_reply: m.no_reply === 'true' || J().get('event', r.event)?.peer_reply === 'none',
+    user: String(m.user ?? ''), no_reply: m.no_reply === 'true' || peerExempt(J().get('event', r.event)),
     system: m.user === 'lanes' || r.kind === 'handoff' || r.kind === 'carry', body: contentOf(r).slice(0, BODY_MAX) } }
   // A wake is a successful stream offer led by a handoff. A retry that actually writes is
   // another wake. Riders, hook pulls, failed writes and enqueue decisions never increment it.
