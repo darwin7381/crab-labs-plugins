@@ -71,12 +71,12 @@ The bridge registers as the extension `telegram-bridge-<machine>`, kind `bridge`
 One long poll of `GET /v1/bridge/feed?after=<cursor>&wait=50&limit=100`. The cursor and the seqs of a half-drawn batch are kept in `state.json`, so a restart goes on from there. Each group has one drawing queue shared by its bots. Each DM has a queue per bot. Different chats can draw in parallel.
 
 - **message**
-  - **Text.** The text is split into parts (`access.json` `textChunkLimit` ≤ 4096). Each part is sent as a Rich Message, falling back to plain `sendMessage` only when Telegram explicitly rejects the rich format. `author_label` is the first line.
+  - **Text.** The text is split into parts (`access.json` `textChunkLimit` ≤ 4096). Each part is sent as a Rich Message, falling back to plain `sendMessage` when that fails. `author_label` is the first line.
   - **Files.** Each file follows as its own message (`sendPhoto` for a picture, else `sendDocument`). It is taken from Onsen with the bridge's credential, from Onsen's own address only.
   - **Reply and topic.** `reply_to_client_msg_id` goes on the first part (`replyToMode`); `client_thread` becomes the topic.
   - **Silent** when Onsen says so, when the item is older than 15 min, and for an echo. An echo is the person's own message from another client (`origin_client` not `telegram`), drawn as 「〔你在 Onsen 傳的〕」 plus the text.
   - **Delivery report.** Then `POST /api/onsen/v1/messages/<id>/delivery`.
-  - **Retries.** Explicit transient Bot API refusals and retryable source downloads use the 10 s, 30 s and 2 min schedule. A 429 waits for `retry_after`. Only remaining parts are attempted. A redirect, disconnect, invalid receipt or timeout leaves delivery uncertain. The bridge remembers the attempt, reports `failed` with the confirmed IDs and skips automatic resends. A timeout keeps the `timeout` error prefix for Onsen. Delivery reports to Onsen can still retry every 10 s.
+  - **Retries.** A failed send is tried again 10 s, 30 s and 2 min later (a 429 waits its `retry_after`), sending only the parts not yet out; then the report is `failed`. A part Telegram didn't answer in time isn't sent again, since it may have arrived; it is `failed` at once, with an `error` starting `timeout` (Onsen records `bridge_unknown`). A report Onsen doesn't take is sent again every 10 s.
 - **message_edit.** The parts are edited in place; extra old parts are deleted, and extra new parts are sent silently.
 - **reaction.** The member's reaction goes on the person's message (one emoji, the bot limit). ✍ never lands on top of it.
 - **receipt.**

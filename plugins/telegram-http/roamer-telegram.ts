@@ -14,7 +14,7 @@
 //              download_attachment, a text with buttons, an edit of one, the typing action, a worker topic (create, ✅ icon, mode)
 // A roamer records nothing into Onsen (1.58.32: recording is off for ROAMER_MODE=1), so nothing here writes to Onsen.
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { richFormatRejected, sendError, telegramResponse, unchangedTelegramEdit, warnSend } from './outbound-log.ts'
+import { sendError, unchangedTelegramEdit, warnSend } from './outbound-log.ts'
 import { serviceFetch, type HttpFetch } from './service-http.ts'
 import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from 'grammy'
 import type { ReactionTypeEmoji } from 'grammy/types'
@@ -191,36 +191,25 @@ export class RoamerTelegram {
       const chat = 'chat_id' in payload ? payload.chat_id : undefined
       const run = (s: AbortSignal) => this.requestSignal.run(s, () => prev(method, payload, s))
       return this.boundedSend(method, run, signal).then(answer => {
-        if (method === 'sendMessage' && answer.ok && !Number.isSafeInteger((answer.result as { message_id?: number })?.message_id))
-          throw Error('Missing Telegram message_id')
         if (!answer.ok && unchangedTelegramEdit(method, answer.error_code, answer.description)) return { ok: true, result: true } as Awaited<ReturnType<typeof run>>
         if (!answer.ok) warnSend(this.log, method, chat, `${answer.error_code} ${answer.description}`)
         return answer
-      }).catch(e => { warnSend(this.log, method, chat, e); throw e })
+      }, e => { warnSend(this.log, method, chat, e); throw e })
     })
   }
 
   /** grammY creates a private abort-controller signal for its own timeout and upload
    * errors. That polyfill drops the original reason. Keep the native send or poll
    * deadline alongside it so a timeout counts, while bot.stop() still cancels. */
-  private async grammyFetch(url: string | URL, init?: RequestInit): Promise<Response> {
+  private grammyFetch(url: string | URL, init?: RequestInit): Promise<Response> {
     const bound = this.requestSignal.getStore(), inner = init?.signal
-    let signal = bound ?? inner
-    if (bound && inner) {
-      const ac = new AbortController()
-      const abort = () => ac.abort(bound.reason ?? inner.reason)
-      if (inner.aborted) abort()
-      else inner.addEventListener('abort', abort, { once: true })
-      signal = AbortSignal.any([bound, ac.signal])
-    }
-    // grammY reads JSON without checking HTTP status. A redirect can carry
-    // a plausible success body even though the write has no valid receipt.
-    const response = await this.fetch(url, { ...init, signal, redirect: 'manual' })
-    if (response.status >= 300 && response.status < 400) {
-      await response.body?.cancel()
-      throw Error(`HTTP ${response.status} without a valid Telegram receipt`)
-    }
-    return response
+    if (!bound) return this.fetch(url, init)
+    if (!inner) return this.fetch(url, { ...init, signal: bound })
+    const ac = new AbortController()
+    const abort = () => ac.abort(bound.reason ?? inner.reason)
+    if (inner.aborted) abort()
+    else inner.addEventListener('abort', abort, { once: true })
+    return this.fetch(url, { ...init, signal: AbortSignal.any([bound, ac.signal]) })
   }
 
   private get log(): Log { return this.o.log }
@@ -250,14 +239,14 @@ export class RoamerTelegram {
   async callBotApi(method: string, payload: Record<string, unknown>, richFallback = false): Promise<any> {
     try {
       const data = await this.boundedSend(method, async signal => {
-        const res = await this.fetch(`${this.apiRoot}/bot${this.o.token}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal, redirect: 'manual' })
-        return telegramResponse(method, res)
+        const res = await this.fetch(`${this.apiRoot}/bot${this.o.token}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal })
+        return (await res.json()) as { ok: boolean; result?: any; description?: string; error_code?: number }
       })
       if (data.ok) return data.result
       if (unchangedTelegramEdit(method, data.error_code, data.description)) return true
       throw new GrammyError(method, { ok: false, error_code: data.error_code ?? 0, description: data.description ?? 'unknown error' }, method, payload)
     } catch (e) {
-      if (!(richFallback && e instanceof GrammyError && richFormatRejected(e.error_code, e.description))) warnSend(this.log, method, payload.chat_id, e)
+      if (!(richFallback && e instanceof GrammyError && e.error_code !== 429)) warnSend(this.log, method, payload.chat_id, e)
       throw e
     }
   }
@@ -324,7 +313,7 @@ export class RoamerTelegram {
             o.sentLog?.('sendRichMessage', r.message_id, t0)
             continue
           } catch (re) {
-            if (!(re instanceof GrammyError && richFormatRejected(re.error_code, re.description))) throw re
+            if (re instanceof SendTimeoutError) throw re          // item 7: it may have been delivered: never sent again as plain text
             this.log('info', `sendRichMessage failed, falling back to plain: ${sendError(re)}`)
           }
         }
@@ -379,7 +368,7 @@ export class RoamerTelegram {
         const r = await this.callBotApi('editMessageText', { chat_id: chat, message_id: msg, rich_message: telegramRichMessage(text) }, true)
         return r && typeof r === 'object' ? r.message_id : msg
       } catch (re) {
-        if (!(re instanceof GrammyError && richFormatRejected(re.error_code, re.description))) throw re
+        if (re instanceof SendTimeoutError) throw re              // item 7: no answer: not edited again as plain text
         this.log('info', `editMessageText rich failed, falling back to plain: ${sendError(re)}`)
       }
     }

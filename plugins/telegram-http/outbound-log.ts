@@ -29,25 +29,6 @@ export function unchangedTelegramEdit(method: string, code?: number, description
   return (method === 'editMessageText' || method === 'editMessageReplyMarkup') && code === 400 && /message is not modified/i.test(description ?? '')
 }
 
-// Only a Bot API refusal of the rendering makes a plain write safe.
-export function richFormatRejected(code: number, description: string): boolean {
-  return code === 400 && /rich[ _-]?(?:message|text)|markdown|parse entities|unsupported (?:start |end )?tag/i.test(description)
-}
-
-/** A redirect, a lost receipt or an unstructured HTTP error cannot establish
- * whether a Telegram write succeeded. Only accept an explicit API answer. */
-export async function telegramResponse(method: string, r: Response) {
-  const data = await responseJson(r)
-  if (r.ok && data?.ok === true) {
-    if (['sendRichMessage', 'sendMessage', 'sendPhoto', 'sendDocument'].includes(method)
-      && !Number.isSafeInteger(data.result?.message_id)) throw Error('Missing Telegram message_id')
-    return data
-  }
-  if (data?.ok === false && Number.isInteger(data.error_code) && data.error_code >= 400 && data.error_code < 600
-    && (r.ok || r.status === data.error_code) && typeof data.description === 'string') return data
-  throw Error(`HTTP ${r.status} without a valid Telegram receipt`)
-}
-
 function destination(record: any): unknown {
   return record?.chat ?? record?.chat_id ?? record?.client?.chat ?? record?.to
     ?? (record?.conversation_id != null ? 'conversation:' + record.conversation_id : undefined)
