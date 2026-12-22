@@ -68,7 +68,7 @@ const server = createServer(s => {
   if (client && !client.destroyed) client.destroy()
   client = s
   lastClientAt = Date.now()
-  s.write(JSON.stringify({ method: 'broker/hello', params: { instance, pid: child.pid, started_at: startedAt } }) + '\n')
+  s.write(JSON.stringify({ method: 'broker/hello', params: { instance, pid: child.pid, started_at: startedAt, tag: process.env.CODEX_BROKER_TAG ?? null } }) + '\n')
   while (kept.length && client === s) s.write(kept.shift()! + '\n')
   let buf = ''
   s.on('data', d => {

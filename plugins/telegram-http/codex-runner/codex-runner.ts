@@ -59,7 +59,7 @@
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
 import { agyArgv, readAgyEvents } from './agy.ts'
 import { readRegs, writeReg, type WakeReg } from './codex-wake.ts'
-import { AppClient, startBroker, execLine, type Rpc } from './resident.ts'
+import { AppClient, startBroker, execLine, brokerTag, type Rpc } from './resident.ts'
 import { serviceJson, warnWrite } from '../outbound-log.ts'
 import { serviceFetch, stderrLog, type HttpLog } from '../service-http.ts'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
@@ -1995,7 +1995,18 @@ export class CodexRunner {
       '-c', `mcp_servers.fleet.env={${Object.entries(env).map(([k, v]) => `${k}=${toml(v)}`).join(', ')}}`,
       // the member's own tools: no one to approve them (approval policy never denies a tool that asks); bench 12-21 23:49Z: answer 'failed'
       '-c', 'mcp_servers.fleet.default_tools_approval_mode="approve"',
+      ...(this.boardCfg() ? ['-c', `mcp_servers.board.url=${toml(this.boardCfg()!.url)}`, '-c', 'mcp_servers.board.bearer_token_env_var="CODEX_BOARD_TOKEN"',
+        '-c', `mcp_servers.board.http_headers={"User-Agent"=${toml(`codex-runner-board/${this.cfg.agent}`)}}`, '-c', 'mcp_servers.board.default_tools_approval_mode="approve"'] : []),
       ...(this.cfg.model ? ['-c', `model=${toml(this.cfg.model)}`] : [])]
+  }
+  /** the board (WO-n) as its own MCP server: <root>/.secrets/board-token.env (BOARD_URL, BOARD_TOKEN; board-onboard.sh writes it); the token
+   *  goes to the app-server's environment only, never into an argument or a log */
+  boardCfg(): { url: string; token: string } | null {
+    try {
+      const kv = Object.fromEntries(readFileSync(join(this.cfg.root, '.secrets', 'board-token.env'), 'utf8').split('\n')
+        .map(l => /^\s*(?:export\s+)?([A-Z_]+)=["']?([^"'\n]*)["']?\s*$/.exec(l)).filter((m): m is RegExpExecArray => !!m).map(m => [m[1], m[2]]))
+      return kv.BOARD_URL && kv.BOARD_TOKEN ? { url: `${String(kv.BOARD_URL).replace(/\/+$/, '')}/mcp`, token: String(kv.BOARD_TOKEN) } : null
+    } catch { return null }
   }
   /** connect to the member's app-server (app-broker: started when nothing listens); a new instance gets the thread loaded, and a turn that
    *  was going in the old one is listed again in a new turn */
@@ -2008,6 +2019,8 @@ export class CodexRunner {
       let hello = existsSync(sock) ? await client.open(3_000) : null
       if (!hello) {
         const env = this.childEnv({ id: 'res', key: `t:${this.cfg.homeThread}` } as Job)
+        const board = this.boardCfg()
+        if (board) env.CODEX_BOARD_TOKEN = board.token
         mkdirSync(join(this.tmuxDir({ id: 'res' } as Job), 'tmp'), { recursive: true, mode: 0o700 })
         mkdirSync(this.homeSess().dir, { recursive: true, mode: 0o700 })
         const pid = startBroker({ sock, codexBin: this.cfg.codexBin, args: this.appArgs(), env, cwd: this.homeSess().dir, log: join(this.cfg.stateDir, 'app-broker.log') })
@@ -2029,6 +2042,7 @@ export class CodexRunner {
       this.log('info', `resident: app-server ${hello.instance.slice(0, 8)} (pid ${hello.pid}), thread ${rs.thread_id}${rs.turn_id ? `, turn ${rs.turn_id} going on` : ''}`)
       this.save()
       this.pump()
+      this.renewIfStale()
       return true
     })().finally(() => { this.appConnecting = null })
     return this.appConnecting
@@ -2068,8 +2082,10 @@ export class CodexRunner {
     if (this.now() - this.resSavedAt > 5_000) { this.resSavedAt = this.now(); this.save() }
   }
   /** one job into the thread: steered into the turn going on, else a turn of its own (one at a time, in the order they came) */
+  private feeding = 0
   private resFeed(j: Job): void {
-    this.feedChain = this.feedChain.then(() => this.resInput(j)).catch(e => {
+    this.feeding++
+    this.feedChain = this.feedChain.then(() => this.resInput(j)).finally(() => { this.feeding-- }).catch(e => {
       this.log('error', `${j.id}: not given to the resident thread: ${e instanceof Error ? e.message : e}; waiting again`)
       if (j.state === 'running' || j.state === 'starting') { j.state = 'queued'; this.res().turn_jobs = this.res().turn_jobs.filter(x => x !== j.id); this.changed(j) }
       this.later(5_000, () => this.pump())
@@ -2174,6 +2190,16 @@ export class CodexRunner {
     this.save()
     this.closeSpanIfIdle('done')
     this.pump()
+    this.later(500, () => this.renewIfStale())
+  }
+  /** an app-server an older runner started (other tools, other settings) is restarted once no turn goes on: the next connect starts a new one */
+  private renewIfStale(): void {
+    const h = this.app?.hello, rs = this.res()
+    if (!h || this.stopped || rs.turn_id || this.app?.closed || this.feeding > 0) return
+    const want = brokerTag(this.cfg.codexBin, this.appArgs())
+    if (h.tag === want) return
+    this.log('info', `resident: app-server ${h.instance.slice(0, 8)} was started with other settings (tag ${h.tag ?? 'none'}, now ${want}): restarted while idle`)
+    try { process.kill(h.pid, 'SIGTERM') } catch {}
   }
   /** a new turn that lists what is still not answered */
   private resRemind(why: string, jobs?: Job[]): void {

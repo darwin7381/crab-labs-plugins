@@ -8,7 +8,8 @@ import { connect, type Socket } from 'node:net'
 import { existsSync, mkdirSync, openSync, closeSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
-export type Hello = { instance: string; pid: number; started_at: string }
+/** tag: what the app-server was started with (codex-runner's hash of its arguments); another tag = started by an older runner */
+export type Hello = { instance: string; pid: number; started_at: string; tag?: string | null }
 export type Rpc = { id?: string | number; method?: string; params?: any; result?: any; error?: { code?: number; message?: string; data?: unknown } }
 
 export class AppClient {
@@ -73,7 +74,7 @@ export function startBroker(o: { sock: string; codexBin: string; args: string[];
   const fd = openSync(o.log, 'a', 0o600)
   try {
     const p = spawn(process.execPath, [join(import.meta.dir, 'app-broker.ts'), o.sock, '--', o.codexBin, 'app-server', ...o.args],
-      { cwd: o.cwd, detached: true, stdio: ['ignore', fd, fd], env: o.env })
+      { cwd: o.cwd, detached: true, stdio: ['ignore', fd, fd], env: { ...o.env, CODEX_BROKER_TAG: brokerTag(o.codexBin, o.args) } })
     p.unref()
     return p.pid ?? null
   } finally { closeSync(fd) }
@@ -104,4 +105,9 @@ export function execLine(m: Rpc): string | null {
     }
     default: return null
   }
+}
+
+/** what an app-server was started with, as a short hash (its arguments name the tools; a new runner's tools differ: restarted when idle) */
+export function brokerTag(codexBin: string, args: string[]): string {
+  return new Bun.CryptoHasher('sha256').update(JSON.stringify([codexBin, args, 'v1'])).digest('hex').slice(0, 16)
 }

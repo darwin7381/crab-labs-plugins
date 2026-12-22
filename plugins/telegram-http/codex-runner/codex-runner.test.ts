@@ -2885,6 +2885,20 @@ describe('CODEX_RUNNER_RESIDENT (12-22, Chiron mesh 57181; Joey TG chiron:3678):
     expect(configFromEnv({ HOME: '/x' }).timeoutMs).toBe(1_200_000)
   })
 
+  test('the app-server\'s tools: fleet (answer, Onsen tools) approved; the board when its token file is there, the token never in an argument', () => {
+    const { cfg } = take()
+    const r = runner(cfg)
+    expect(r.appArgs().join(' ')).toContain('mcp_servers.fleet.default_tools_approval_mode="approve"')
+    expect(r.appArgs().join(' ')).not.toContain('mcp_servers.board')
+    mkdirSync(join(cfg.root, '.secrets'), { recursive: true })
+    writeFileSync(join(cfg.root, '.secrets', 'board-token.env'), 'BOARD_URL=https://b.example/api/board\nBOARD_TOKEN=board_secretvalue123\n')
+    const a = r.appArgs().join(' ')
+    expect(a).toContain('mcp_servers.board.url="https://b.example/api/board/mcp"')
+    expect(a).toContain('bearer_token_env_var="CODEX_BOARD_TOKEN"')
+    expect(a).not.toContain('board_secretvalue123')
+    expect(r.boardCfg()?.token).toBe('board_secretvalue123')
+  })
+
   test('a Call that comes while a turn goes on is steered into it at once and answered by the member before that turn ends; the first is answered after', async () => {
     const { onsen, cfg, codexLog } = take()
     onsen.mode = 'take'
