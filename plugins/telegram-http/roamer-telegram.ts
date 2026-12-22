@@ -180,7 +180,9 @@ export class RoamerTelegram {
   constructor(private readonly o: { token: string; apiRoot?: string; fetch?: HttpFetch; log: Log; handover?: { pollOffset: number | null; rememberPollOffset(offset: number | null): void } }) {
     // genesis lab: grammy uses the same API root as the raw POST and the file downloads, so a TELEGRAM_API_ROOT mock receives getUpdates / sendMessage too
     this.apiRoot = o.apiRoot ?? 'https://api.telegram.org'
-    this.fetch = o.fetch ?? serviceFetch(o.log)
+    // Keep 1.59.63 redirects for both grammY and raw Bot API calls.
+    const send = o.fetch ?? serviceFetch(o.log)
+    this.fetch = (url, init) => send(url, { redirect: 'follow', ...init })
     this.bot = new Bot(o.token, { client: { fetch: this.grammyFetch.bind(this) as typeof fetch, apiRoot: this.apiRoot } })
     this.bot.api.config.use((prev, method, payload, signal) => {
       if (method === 'getUpdates') {

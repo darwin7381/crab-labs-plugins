@@ -6,7 +6,7 @@
 - Telegram 和 Onsen 的 HTTP 用戶端先查 A，依序嘗試不同的 IPv4 位址。只有下一個候選也是 IPv4 時，才把本次 TCP 建連限制為一秒。最後一個 IPv4 可用完剩餘期限，即使有 AAAA 記錄也一樣。只有查不到 A，或所有 IPv4 都因拒連、無法到達等可重試的錯誤而失敗，才查 AAAA 並依序嘗試 IPv6。解析結果共用最多 5 秒，位址用盡後下次請求重新解析。
 - DNS、TCP、代理 CONNECT 和 TLS 共用 10 秒建連期限，呼叫端可提前取消。TCP 接通後以原主機名驗證 TLS。依環境設定選擇代理或直連，明文 HTTP 透過轉送代理送完整 URL，HTTPS 使用 CONNECT。
 - 修正冷、暖連線以及 Onsen POST、PUT 的取消處理。取消附件下載時停止讀取，避免 Bun 1.3、1.4 拋出未捕捉的 `ERR_INVALID_STATE`。閒置連線不再保留呼叫端的 signal，閒置 60 秒後移除該來源的連線池。連續失敗重設也計入 `ETIMEOUT`。
-- `service-http` 的 POST、PATCH 等非冪等請求預設把重新導向回應交給呼叫端。只有明確指定 `redirect: 'follow'` 才跟隨。
+- `service-http` 的 POST、PATCH 等非冪等請求預設把重新導向回應交給呼叫端。只有明確指定 `redirect: 'follow'` 才跟隨。Telegram bridge 的 Bot API、Onsen 回報與檔案上傳，以及 roamer 的 Bot API 呼叫明確選用 `follow`，維持 1.59.63 的行為。
 - 更新 [SETUP](SETUP.md) 的外掛快取路徑、停機交接與回滾範例。
 
 ### 本版未包含（not in this release）

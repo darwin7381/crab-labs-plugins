@@ -163,7 +163,10 @@ export class Bridge {
 
   constructor(readonly cfg: Config, readonly deps: BridgeDeps = {}) {
     this.logf = deps.log ?? ((l, m) => console.log(`${new Date().toISOString()} [${l}] ${m}`))
-    this.onsen = new OnsenClient(cfg.base, cfg.credentialFile, cfg.onsenTimeoutMs, deps.fetch ?? serviceFetch(this.logf), undefined, this.logf)
+    // Bridge reports and file uploads followed redirects in 1.59.63.
+    const send = deps.fetch ?? serviceFetch(this.logf)
+    this.onsen = new OnsenClient(cfg.base, cfg.credentialFile, cfg.onsenTimeoutMs,
+      (url, init) => send(url, { redirect: 'follow', ...init }), undefined, this.logf)
     mkdirSync(cfg.stateDir, { recursive: true, mode: 0o700 })
     this.state = new StateStore(cfg.stateDir, (l, m) => this.log(l as any, m))
     this.two = new StageTwo({ onsen: this.onsen, state: this.state, log: (l, m) => this.log(l, m), now: deps.now })

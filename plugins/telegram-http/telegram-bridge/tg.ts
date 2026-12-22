@@ -52,7 +52,8 @@ export class Tg {
     const deadline = AbortSignal.timeout(boundMs)
     const signal = outer ? AbortSignal.any([outer, deadline]) : deadline
     try {
-      const r = await this.fetch(`${this.apiRoot}/bot${this.#token}/${method}`, { ...init, signal })
+      // Keep the bridge's 1.59.63 Bot API redirect behavior.
+      const r = await this.fetch(`${this.apiRoot}/bot${this.#token}/${method}`, { redirect: 'follow', ...init, signal })
       const data = await responseJson(r)
       if (!data?.ok && unchangedTelegramEdit(method, data?.error_code, data?.description)) return true
       if (!data?.ok) throw new TgError(method, Number(data?.error_code ?? r.status), String(data?.description ?? `HTTP ${r.status}`), data?.parameters?.retry_after != null ? Number(data.parameters.retry_after) : undefined)
