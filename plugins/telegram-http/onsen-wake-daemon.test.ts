@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // WO-147 (Onsen step 4a) end to end: two real Telegram daemons (server.ts, lanes on, the fleet router) against their own Bot API stand-ins and one stand-in
 // Onsen (a local HTTP server; nothing reaches core.kbro.ai or Telegram), in temp dirs (their HOME too).
 //   on  (ONSEN_WAKE_LOG = adam): each of the 9 acceptance sources (Joey's Telegram message, a page answer, a peer call, the mailbox ring, a scheduled run,
@@ -66,7 +67,7 @@ function startOnsen(): void {
 const rows = (who: Who) => [...wakeRows.values()].filter(r => r.who === who).map(r => r.item)
 const jl = (d: TgDaemon, f: string): any[] => { try { return readFileSync(join(d.ws, '.lanes', f), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) } catch { return [] } }
 const routing = (d: TgDaemon) => jl(d, 'routing.jsonl')
-const stateLines = (d: TgDaemon): any[] => { try { return readFileSync(join(d.stateDir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) } catch { return [] } }
+const stateLines = (d: TgDaemon): any[] => { try { return [...stateChanges(join(d.stateDir, 'lanes', 'state.db'))]  } catch { return [] } }
 /** the state journal's event-keyed wake lines (no M1 item record has that id): one Onsen row each */
 const eventWakes = (d: TgDaemon): any[] => { const j = stateLines(d), items = new Set(j.filter(l => l.rec === 'msg').map(l => l.id)); return j.filter(l => l.rec === 'wake' && !items.has(l.id)) }
 const isHand = (r: any) => HAND_RULES.includes(r.rule)

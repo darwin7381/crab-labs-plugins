@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // WO-197 defect 3 (lab 17:12Z, 1.58.26; Chiron mesh 12823): an album that comes back from Onsen one person_message at a time is ONE <channel> tag
 // and one router event, however far apart its items are handed over; real daemons (server.ts, lanes on) against the Bot API stand-in and the Onsen
 // stand-in, in temp dirs; the hand-over (POST /onsen/person) is the test's, 3 s apart (the agent-inbox daemon's place).
@@ -37,9 +38,9 @@ const hand = async (d: TgDaemon, it: { kind: string; seq: number; dedupe: string
 const routes = (d: TgDaemon, ids: string[]) => d.log().split('\n').filter(l => ids.some(id => l.includes(`lanes: route tg-${JOEY}-${id} `)))
 /** the <channel> tags the router queued for the main (no main is registered here: each waits in the journal with its notification) */
 const queued = (d: TgDaemon, mgid: string): Array<{ content: string; meta: Record<string, string> }> => {
-  const f = join(d.stateDir, 'lanes', 'state.jsonl')
+  const f = join(d.stateDir, 'lanes', 'state.db')
   if (!existsSync(f)) return []
-  return readFileSync(f, 'utf8').trim().split('\n').map(l => { try { return JSON.parse(l) } catch { return null } })
+  return [...stateChanges(f)]
     .filter(l => l?.rec === 'msg' && l.state === 'queued' && l.notif?.params?.meta?.media_group_id === mgid).map(l => l.notif.params)
 }
 

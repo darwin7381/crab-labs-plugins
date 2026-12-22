@@ -1,0 +1,131 @@
+######## t-lanes-evidence.log
+42:(fail) review3 9 failed first pairing keeps local children and transcript access [3.84ms]
+52:(fail) review3 9 failed first pairing keeps local children and transcript access [3.84ms]
+(pass) 10 historical prompt binding can be split, rebound or cleared across gzip members [9.41ms]
+(pass) 6 commitment creation and settlement project only after commit with the previous obligations [7.29ms]
+(pass) 6 the real projection persists self keys and completion before the Item writer observes either [49.39ms]
+(pass) 6 a rejected run never enters the in-memory queue [28.92ms]
+(pass) 7 fresh watch and ledger readers see the source after an index rollback [8.60ms]
+(pass) 11 a failed probe retains the confirmed path, a different agent invalidates it [4.96ms]
+(pass) 11 local numeric message cache and full text fallback survive missing state [1.15ms]
+(pass) 11 local numeric message cache and full text fallback survive corrupt state [1.41ms]
+(pass) 2 early v1 diagnostics cannot disable a fresh turn, retained=true [15.54ms]
+(pass) 2 early v1 diagnostics cannot disable a fresh turn, retained=false [14.26ms]
+(pass) review3 2 export keeps torn evidence through downgrade and reimport [20.81ms]
+(pass) review3 2 export keeps no-lf evidence through downgrade and reimport [20.19ms]
+(pass) review3 4 a clock rollback cannot detach a torn release from an older claim [19.99ms]
+(pass) review3 7 retry committed Item projection via open [15.90ms]
+(pass) review3 7 retry committed Item projection via note [15.11ms]
+(pass) review3 7 retry committed Item projection via restart [19.54ms]
+(pass) review3 9 local ledger survives first probe [1.24ms]
+(pass) review3 9 local ledger survives corrupt db [0.76ms]
+420 |     id:'abc',session_id:'abc',transcript,kind:'reflex',runs:1,status:'idle',last:new Date().toISOString()}}}))
+421 |   const registry = {o:{workspace:root,alive:()=>true},entries:()=>[{kind:'interactive',pid:123,cwd:root,sessionId:'main'}]}
+422 |   const reader = () => daemonChildren(root,registry as any,{LANES_ON:false,__journal:()=>undefined} as any,()=>null)
+423 |   await discoverInboxState(0,'unpaired',quiet)
+424 |   writeFileSync(join(root,'main.jsonl'),'')
+425 |   expect(reader().transcriptFor('main')).toBe(join(root,'main.jsonl'))
+                                               ^
+error: expect(received).toBe(expected)
+
+Expected: "/tmp/tgh-run-AQ2CkL/evidence-493ab0/main.jsonl"
+Received: "/private/tmp/tgh-run-AQ2CkL/evidence-493ab0/main.jsonl"
+
+      at <anonymous> (/private/var/steropes/ss-verify/new/plugins/telegram-http/lanes-evidence.test.ts:425:42)
+(fail) review3 9 failed first pairing keeps local children and transcript access [3.84ms]
+(pass) review3 10 cache call cannot hide the same number in archived mail [9.44ms]
+(pass) review3 10 pending call cannot hide the same number in archived mail [7.99ms]
+(pass) review3 7 a failed observer still signals changes and retries without a new version [5.77ms]
+(pass) review3 11 v1 tags rebuild and a waiting claim remains findable by Item [30.83ms]
+(pass) review3 12 rebuild historical evidence on upgrade, merge hot deltas and nulls by seq [43.16ms]
+(pass) review3 9 stream open commitments and resume from local ledger after a late index failure [7.23ms]
+(pass) review3 12 historical prompts and generations stream matching IDs without a temporary set [5.44ms]
+
+1 tests failed:
+(fail) review3 9 failed first pairing keeps local children and transcript access [3.84ms]
+
+ 32 pass
+ 1 fail
+ 144 expect() calls
+######## t-lanes-vnode.log
+40:(fail) publication recovery, cleanup, identity check, index retirement, export and projection rebuild preserve all live names [37.62ms]
+bun test v1.3.11 (af24e281)
+
+lanes-vnode.test.ts:
+(pass) catch-up cannot publish over an idle pending reader even when TRUNCATE succeeds [24.85ms]
+(pass) recovery cannot unlink an uncommitted worker database still open in another process [26.82ms]
+(pass) a failed strict close keeps an unfinished snapshot protected until the statement is finalized [5.80ms]
+(pass) a legacy index name cannot retire the directory of a live store [5.25ms]
+(pass) the marker writer must not truncate a linked file [5.71ms]
+(pass) a migration source cannot designate a live SQLite name [1.42ms]
+lanes: SQLITE_IOERR_VNODE: state database changed under an open connection
+32 | }
+33 | 
+34 | function sqliteError(db: Database, error: unknown): never {
+35 |   const e = error as { code?: string; errno?: number }
+36 |   const vnode = e?.code === 'SQLITE_IOERR_VNODE' || e?.errno === 6922
+37 |   const fault = vnode ? Object.assign(Error('SQLITE_IOERR_VNODE: state database changed under an open connection', { cause: error }),
+                                           ^
+SQLITE_IOERR_VNODE: state database changed under an open connection
+ errno: 6922,
+  code: "SQLITE_IOERR_VNODE"
+
+      at sqliteError (/private/var/steropes/ss-verify/new/plugins/telegram-http/lanes-sqlite.ts:37:39)
+      at <anonymous> (/private/var/steropes/ss-verify/new/plugins/telegram-http/lanes-sqlite.ts:78:54)
+      at <anonymous> (/private/var/steropes/ss-verify/new/plugins/telegram-http/lanes-vnode.test.ts:134:60)
+
+73 |       const stmt = Database.prototype.prepare.call(db, ...args)
+74 |       for (const method of ['get', 'all', 'run', 'values', 'raw'] as const) {
+75 |         const step = stmt[method].bind(stmt)
+76 |         stmt[method] = ((...values: any[]) => {
+77 |           guard(args[0])
+78 |           try { return step(...values) } catch (e) { sqliteError(db, e) }
+                            ^
+SQLiteError: disk I/O error
+######## f-onsen-take.test.ts.log
+36:(fail) C4 a later itemless turn lets the delivered resume finish (background) [77.23ms]
+255:(fail) C4 a later itemless turn lets the delivered resume finish (background) [77.23ms]
+bun test v1.3.11 (af24e281)
+
+onsen-take.test.ts:
+(pass) boot cuts unbound and in-session claims once and replays a previously recorded completion [18.56ms]
+(pass) boot preserves the owed claim of a grouped reply until handoff_done [6.60ms]
+(pass) an incoming answer carries the original caller’s Call and remains deliverable after that Call ends [5.09ms]
+(pass) an old pending completion without a receipt becomes owed and keeps renewing across restart [6.01ms]
+(pass) loopback list and detail match the captured 0.40.0 envelopes and add the S2 fields [4.11ms]
+(pass) C4 a bare model error writes one resume; the normal peek takes it when due, with the WO-209 sentence [303.11ms]
+(pass) C4 reuses the C5 pending Item line and durable id across client restart [20.90ms]
+(pass) C4 a process cut records the old background count; an item failure and an asked restart create no resume [93.44ms]
+(pass) C4 switch to take imports an unsent pull cut, and waits for a pull stream write already in flight [81.66ms]
+(pass) C4 a refused new prompt shares the session’s queued create [43.00ms]
+(pass) C4 a refused new prompt shares the session’s waiting row [34.30ms]
+(pass) C4 a refused resume probe belongs to its claimed row even if StopFailure is the first hook [76.24ms]
+(pass) C4 a later itemless turn lets the delivered resume finish (settling) [79.08ms]
+355 |   await r.hook('UserPromptSubmit', { prompt_id: 'received', dids: [r.offers[0].params.meta.did] })
+356 |   await r.hook('Stop', { prompt_id: 'received', phase: 'final' })
+357 |   r.f.advance(background ? REGISTRY_SETTLE_MS + 1 : 100)
+358 |   r.status('idle', background ? 1 : 0); await r.sync()
+359 |   const prior: Outcome[] = background ? ['in_session', 'background'] : ['in_session']
+360 |   expect(r.outcomes(r.row.id)).toEqual(prior)
+                                     ^
+error: expect(received).toEqual(expected)
+
+- [
+-   "in_session",
+-   "background",
+- ]
++ []
+
+- Expected  - 4
++ Received  + 1
+
+      at <anonymous> (/private/var/steropes/ss-verify/new/plugins/telegram-http/onsen-take.test.ts:360:32)
+(fail) C4 a later itemless turn lets the delivered resume finish (background) [77.23ms]
+(pass) C4 a folded bound M1 delivery protects a resume without a local claim [77.65ms]
+(pass) C4 a folded done M1 delivery protects a resume without a local claim [81.68ms]
+(pass) C4 an in-session claim protects a resume before the M1 bound write [82.71ms]
+(pass) C4 a delayed create acknowledgement respects an existing M1 delivery of that Item [24.66ms]
+(pass) C4 an offline unbound resume remembers the continuation and expires as superseded [87.78ms]
+(pass) C4 a same-prompt independent turn supersedes the waiting row at its latest version [141.41ms]
+(pass) C4 a background notification first seen at UserPromptSubmit preserves the waiting resume [88.35ms]
+(pass) C4 a background notification first seen at PreToolUse preserves the waiting resume [84.64ms]

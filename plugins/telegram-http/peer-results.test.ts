@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { OnsenClient } from './onsen-client.ts'
 import { Claims } from './onsen-claims.ts'
 import { itemRef, type InboxItem } from './onsen-items.ts'
@@ -196,9 +196,9 @@ test('a reserved first result keeps its claim key across a lost ACK and restart'
   expect(f.lookups()).toBe(1)
 })
 
-test('historical Call evidence follows file order at equal timestamps and waits for a torn append', async () => {
+test('historical Call evidence follows commit order at equal timestamps and refuses concurrent legacy appends', async () => {
   const { Journal } = await import('./lanes-state.ts')
-  const { appendFileSync, writeFileSync } = await import('node:fs')
+  const { appendFileSync, renameSync } = await import('node:fs')
   const path = join(fixture().dir, 'state.jsonl'), at = '2026-12-01T00:00:00.000Z'
   let time = Date.parse(at)
   const j = new Journal(path, () => time)
@@ -218,11 +218,11 @@ test('historical Call evidence follows file order at equal timestamps and waits 
   expect(past().get('msg', 'm')?.event).toBe('e')
   expect(past().get('event', 'e')).toMatchObject({ from: 'eve', btcc_msg_id: 'after' })
   appendFileSync(path, '{"rec":"event",')
-  expect(past).toThrow(/incomplete peer claim evidence/)
-  appendFileSync(path, '"id":"e","ts":"' + at + '","btcc_msg_id":null}\n')
+  expect(past).toThrow(/not been reconciled/)
+  renameSync(path,path+'.conflict')
+  time--
+  j.write('event','e','open',{ btcc_msg_id:null })
   expect(past().get('event', 'e')?.btcc_msg_id).toBeUndefined()
-  rmSync(join(dirname(path), 'journal-index.v2.sqlite'))
+  j.close()
   expect(past().lastMain?.id).toBe('g')
-  writeFileSync(path, '')
-  expect(past().lastMain).toBeNull()
 })

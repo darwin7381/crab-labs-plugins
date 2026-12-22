@@ -1,8 +1,37 @@
-import { closeSync, fstatSync, openSync } from 'node:fs'
+import { closeSync, constants, fstatSync, openSync } from 'node:fs'
 import { linesBack, transcriptMark, type Mark } from './transcript-lines.ts'
 
 export function turnMark(path?: string): Mark | null {
   try { return path ? transcriptMark(path) : null } catch { return null }
+}
+
+const TOOL_TAIL_BYTES = 1024 * 1024
+type ToolCheck = 'main' | 'missing_id' | 'no_transcript' | 'unreadable' | 'not_found'
+
+/** A child can share the session and prompt. Only a main assistant's own tool_use proves this boundary. */
+export function checkMainTool(path: string | undefined, session: string, prompt: string, id?: string): ToolCheck {
+  if (typeof id !== 'string' || !id.trim()) return 'missing_id'
+  if (!path) return 'no_transcript'
+  try {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK)
+    try {
+      const stat = fstatSync(fd)
+      if (!stat.isFile()) return 'unreadable'
+      // linesBack reads one byte before 'from' to check for a complete first row.
+      const from = stat.size > TOOL_TAIL_BYTES ? stat.size - TOOL_TAIL_BYTES + 1 : 0
+      for (const { text } of linesBack(fd, stat.size, from)) {
+        if (!text.includes(id)) continue
+        let row
+        try { row = JSON.parse(text) } catch { continue }
+        if (row?.type !== 'assistant' || row.isSidechain || row.agentId || row.isApiErrorMessage ||
+            row.sessionId && row.sessionId !== session || row.promptId && row.promptId !== prompt ||
+            row.querySource && row.querySource !== 'repl_main_thread' || row.message?.role && row.message.role !== 'assistant') continue
+        const blocks = row.message?.content
+        if (Array.isArray(blocks) && blocks.some(block => block?.type === 'tool_use' && block.id === id)) return 'main'
+      }
+      return 'not_found'
+    } finally { closeSync(fd) }
+  } catch { return 'unreadable' }
 }
 
 function isInterruption(row: any): boolean {

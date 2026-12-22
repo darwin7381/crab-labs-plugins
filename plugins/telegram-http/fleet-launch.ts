@@ -951,7 +951,7 @@ export function processStartEpoch(pid: number, platform: string = process.platfo
       if (Number.isFinite(ticks) && btime) return Math.floor(btime + ticks / hz)
     } catch {}
   }
-  // ps prints local time in its TZ and parseLstart reads it in this runtime's: give ps this runtime's zone (bun test runs in UTC)
+  // Give ps the same local zone parseLstart uses. Bun's zone can change while process.env.TZ stays undefined.
   let tz: string | undefined
   try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone } catch {}
   const r = run('ps', ['-o', 'lstart=', '-p', String(pid)], { ...process.env, LC_ALL: 'C', LANG: 'C', ...(tz ? { TZ: tz } : {}) })

@@ -1,5 +1,6 @@
-// Write the current journal, then switch binaries on the same directory without
-// a migration. The receiving daemon must find Joey's duty from the delivery alone.
+import { mainHookFields } from './main-tool.ts'
+// Seed the legacy journal, then switch binaries on the same directory with
+// automatic migration. The receiving daemon must find Joey's duty from the delivery alone.
 import assert from 'node:assert/strict'
 import { copyFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -50,36 +51,27 @@ if (phase === 'seed') {
     if (mode === 'take-ack') client.onItemCreateSettled!(key, '42')
   }
 } else {
-  // A peek on the older release sees the completed self create unless a journal
-  // delivery already covers it. In the pending case there is no receipt yet.
-  const peek = () => {
-    const { item } = JSON.parse(readFileSync(file, 'utf8'))
-    L.routeOwnItem({ ...item, id: '42', from: 'adam', version: 1, state: 'waiting' },
-      { kind: 'self', onsen_item_id: '42', onsen_version: 1, from: 'adam' }, item.body.text)
+  // A pending self Item cannot be offered before its acknowledgement.
+  if (mode === 'take-pending') {
+    assert.equal(L.mainQueueCounts()?.pending, 0)
+    const { key } = JSON.parse(readFileSync(file, 'utf8'))
+    client.onItemCreateSettled!(key, '42')
   }
-  if (mode === 'take-ack' && !L.itemIndex().has('42')) peek()
   assert.equal(L.mainQueueCounts()?.pending, take ? 1 : 2)
   const rows = M.items(r => r.state === 'queued' && r.kind !== 'digest')
   for (const row of rows) assert(E.mainObs(row.event).some(o => o.kind === 'joey'), 'missing Joey report on ' + row.event)
   L.__noteMcpPid('fixture', process.pid)
-  const hook = (event: string, args: object = {}) => L.__mainEvent({ event, session_id: sid, pid: process.pid, prompt_id: 'p', ...args })
+  const hook = (event: string, args: object = {}) => L.__mainEvent({ event, session_id: sid, pid: process.pid, prompt_id: 'p',
+    ...mainHookFields(event, join(dir, 'main.jsonl')), ...args })
   assert((await hook('SessionStart', { source: 'startup' })).accepted)
   await M.pump()
   await hook('UserPromptSubmit', { dids: delivered.flatMap(n => n.meta.did.split(',')) })
   const mid = await hook('PostToolUse', { tool_name: 'Read' })
   const body = [...delivered.map(n => n.content), mid.additionalContext].join('\n')
-  if (!take) assert.match(body, /original delivery/)
+  if (!take) assert.match((await hook('Stop')).block ?? '', /original delivery/)
   assert.match(body, /revised delivery/)
   assert.match((await hook('Stop')).block ?? '', /回 Joey 一句/)
   L.mainReplied(null, 900)
   for (const row of rows) assert.equal(E.mainObs(row.event).length, 0)
-  if (mode === 'take-pending') {
-    // 1.59.56 can replay the POST after it has already delivered the journal
-    // correction. The late self Item must not give the main a second assignment.
-    peek()
-    const copy = M.items(r => r.onsen_items?.[0]?.onsen_item_id === '42')[0]!
-    assert.equal(E.mainObs(copy.event).length, 0)
-    assert.match(copy.notif.params.content, /已回報.*勿重複/)
-  }
 }
 process.exit(0)

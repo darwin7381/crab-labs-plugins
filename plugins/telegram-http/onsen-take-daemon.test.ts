@@ -1,9 +1,12 @@
+import { mainToolUse } from './test-fixtures/main-tool.ts'
+import { stateChanges } from './lanes-retention.ts'
 import { connectorId } from './onsen-take.ts'
+import { ItemWrites } from './onsen-item-writes.ts'
 import { OnsenClient } from './onsen-client.ts'
 import { PeerResultHandoff } from './peer-results.ts'
 import { afterEach, expect, test } from 'bun:test'
 import { randomUUID } from 'crypto'
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'fs'
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -62,6 +65,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
   const port = await freePort()
   const settings = await setup?.(root, f)
   const childEnv: Record<string, string | undefined> = {
+    LANES_TEST_PERSIST_WAL: process.env.LANES_TEST_PERSIST_WAL,
     PATH: process.env.PATH, GIT_ALLOW_PROTOCOL: 'file', TMPDIR: root, HOME: join(root, 'home'), TELEGRAM_HTTP_PORT: String(port), TELEGRAM_STATE_DIR: state,
     AGENT_WORKSPACE_DIR: root, GENESIS_LANES: '1', LANES_AGENT: 'adam', ONSEN_HOST: 'Mac-Mini', ONSEN_TAKE: '*',
     ONSEN_OBSERVATION: 'adam', ONSEN_BASE: f.base, ONSEN_REGISTRY_CLI: '0', JEV_SCREEN: '', CRAB_LABS_PLUGINS_ENV: join(root, 'empty-config'),
@@ -69,11 +73,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
     ...env, ...settings,
   }
   if (!childEnv.ONSEN_TAKE) delete childEnv.ONSEN_TAKE
-  const readJournal = () => {
-    const file = join(state, 'lanes', 'state.jsonl')
-    return existsSync(file) ? readFileSync(file, 'utf8') : ''
-  }
-  const journal = (text = readJournal()) => text.trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+  const journal = () => [...stateChanges(join(state, 'lanes/state.db'))]
   const spawn = () => {
     const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '--preload', join(import.meta.dir, 'test-fixtures', 'item-daemon.ts'), join(import.meta.dir, 'server.ts')], {
       cwd: import.meta.dir, stdout: 'ignore', stderr: 'pipe', env: childEnv, detached: true,
@@ -84,10 +84,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
         if (draining) {
           writeFileSync(join(root, 'release-lane'), '')
           await until(() => {
-            // The daemon can still be appending a large steering record.
-            const text = readJournal()
-            if (text && !text.endsWith('\n')) return false
-            const runs = new Map(journal(text).filter(r => r.rec === 'run').map(r => [r.id, r.state]))
+            const runs = new Map(journal().filter(r => r.rec === 'run').map(r => [r.id, r.state]))
             return ![...runs.values()].some(s => s === 'running' || s === 'leased')
           }, 1000)
         }
@@ -127,7 +124,8 @@ async function connectedMain(setup?: (root: string) => Record<string, string>, a
   const headers = { Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json' }
   const hook = async (event: string, more = {}) => {
     const resp = await fetch(d.base + '/lanes/main-event', { method: 'POST', headers,
-      body: JSON.stringify({ event, pid, session_id: sid, prompt_id: turn, transcript_path: transcript, ...more }) })
+      body: JSON.stringify({ event, pid, session_id: sid, prompt_id: turn, transcript_path: transcript,
+        ...(event === 'PostToolUse' && mainToolUse(transcript)), ...more }) })
     expect(resp.status).toBe(200)
     return resp.json()
   }
@@ -379,8 +377,9 @@ test('a daemon restart discards the previous usage probe restart request', async
   await client.close()
   await d.restart(() => {
     const g = d.journal().filter(r => r.rec === 'main').at(-1)
-    appendFileSync(join(d.state, 'lanes/state.jsonl'), JSON.stringify({ ...g, n: g.n + 1, version: g.version + 1,
-      item_restart_retry: 'usage_limit_probe', item_restart_at: Date.now() - 60_000 }) + '\n')
+    const writer = new Journal(join(d.state, 'lanes/state.db'))
+    writer.write('main', g.id, g.state, { item_restart_retry: 'usage_limit_probe', item_restart_at: Date.now() - 60_000 })
+    writer.close()
   })
   await Bun.sleep(5500)
   expect(d.log()).toContain('main MCP notification stream unconfirmed')
@@ -683,6 +682,7 @@ test('a deferred mail hand-back is reattached as a batched unclaimed M1 item', a
     const journal = new Journal(join(root, 'tg', 'lanes', 'state.jsonl'))
     journal.write('event', 'original', 'open', { onsen_items: [itemRef(row)],
       obligations: [{ id: 'ho-mail', kind: 'main', state: 'open', handoff: 'ho-mail', defer: true }] })
+    journal.close()
     return {}
   })
   await waitFor(() => d.journal().some(r => r.rec === 'msg' && r.event === 'original'))
@@ -716,6 +716,7 @@ test('stopped and over-budget threads and a missing lane hand their queued items
         onsen_items: [itemRef(row)], notif: { method: 'notifications/claude/channel', params: {} } } })
     }
     writeFileSync(join(root, '.lanes', 'state.json'), JSON.stringify({ lanes, threads }))
+    journal.close()
     return { LANES_THREAD_BUDGET: '500' }
   })
   for (const id of ids) {
@@ -1129,13 +1130,14 @@ test('settled 59 in the daemon: only the background turn that receives a carrier
   await d.restart()
   await waitFor(() => d.log().includes('onsen take: started') && d.f.calls.filter(c => c.query.get('limit') === '1').length >= 2)
   expect(resume.state).toBe('waiting')
-  await hook('UserPromptSubmit', 'told', { source: 'task-notification', dids: [] })
+  const transcript = join(d.root, 'main.jsonl')
+  await hook('UserPromptSubmit', 'told', { source: 'task-notification', dids: [], transcript_path: transcript })
   const session = new Client({ name: 'resume-main', version: '1' }, { capabilities: {} })
   clean.push(() => session.close())
   await session.connect(new StreamableHTTPClientTransport(new URL(d.base + '/mcp')))
   const carrier = d.f.add('deliver-with-line')
   await waitFor(() => d.journal().some(l => l.rec === 'msg' && l.onsen_items?.[0]?.onsen_item_id === carrier.id))
-  const reply = await hook('PostToolUse', 'told', { tool_name: 'Read' })
+  const reply = await hook('PostToolUse', 'told', { tool_name: 'Read', ...mainToolUse(transcript) })
   expect(reply.additionalContext).toContain(resume.payload.text)
   expect(resume.state).toBe('waiting')
   await hook('Stop', 'told', { phase: 'final' })
@@ -1192,7 +1194,13 @@ test('C5 routes self text only from payload.text', async () => {
 
 test('C5 active connector schedules its own keepwarm with the legacy local switch off, including across restart', async () => {
   const at = Date.now() - 120_000, sid = randomUUID(), ts = (ms: number) => new Date(at + ms).toISOString()
-  const d = await daemon({}, 200, root => {
+  const d = await daemon({}, 200, (root, f) => {
+    // Unrelated result retries can keep pending_bytes positive throughout a successful Item write.
+    const dir = join(root, 'tg', 'onsen')
+    mkdirSync(dir, { recursive: true })
+    const receipt = { event: 'lane', call_id: '91', run_id: '92', idem: 'call:91:result', body: { result: { outcome: 'ok' } } }
+    writeFileSync(join(dir, 'scheduled-results.json'), JSON.stringify({ 'fifo:call:91:result': { receipt } }))
+    f.resultStatuses.set('91', Array(20).fill(503))
     writeFileSync(join(root, '.lanes', 'main-expected'), sid)
     writeFileSync(join(root, sid + '.jsonl'), [
       { type: 'user', timestamp: ts(0), message: { content: '做這件事' } },
@@ -1203,14 +1211,20 @@ test('C5 active connector schedules its own keepwarm with the legacy local switc
     return { KEEPWARM_PROJECTS_DIR: root }
   })
   await waitFor(() => [...d.f.rows.values()].some(r => r.kind === 'keepwarm'))
-  const [row] = d.f.rows.values()
+  const row = [...d.f.rows.values()].find(r => r.kind === 'keepwarm')!
   expect(row).toMatchObject({ kind: 'keepwarm', from: 'adam', session_id: 'main', not_before: ts(1000 + 50 * 60_000), deadline: null })
-  // The server can expose the row before the connector acknowledges the POST. A crash in that gap legitimately replays the same key.
-  await waitFor(async () => (await (await fetch(d.base + '/healthz')).json()).onsen.pending_bytes === 0)
-  await d.restart()
-  await waitFor(() => d.f.calls.filter(c => c.query.get('kind') === 'keepwarm').length >= 2)
-  expect(d.f.calls.filter(c => c.body.kind === 'keepwarm')).toHaveLength(1)
-  expect(row!.state).toBe('waiting')
+  // Visibility on the server precedes the local receipt. Crash only after this exact POST is acknowledged.
+  const creates = () => d.f.calls.filter(c => c.method === 'POST' && c.body.kind === 'keepwarm')
+  const receipts = new ItemWrites(join(d.state, 'onsen/item-ids'), 'adam', async () => { throw Error('read receipts only') })
+  await waitFor(() => receipts.id(creates()[0]!.key!) === row.id)
+  expect((await (await fetch(d.base + '/healthz')).json()).onsen.pending_bytes).toBeGreaterThan(0)
+  // Capture the boundary with the old process dead. run() atomically replaces the state file in its finally.
+  const state = join(d.state, 'keepwarm-local.json')
+  let before = 0, inode = 0
+  await d.restart(() => { before = d.f.calls.length; inode = statSync(state).ino })
+  await waitFor(() => d.f.calls.slice(before).some(c => c.query.get('kind') === 'keepwarm') && statSync(state).ino !== inode)
+  expect(creates()).toHaveLength(1)
+  expect(row.state).toBe('waiting')
 })
 
 test('C5 converts a saved followup and delivers its self Item once to the original worker', async () => {
@@ -1490,6 +1504,78 @@ test('restart cuts both lane claims after Stop merges another alert after the fi
     expect(reports()).toEqual(['in_session', 'cut'])
   }
 }, 16000)
+
+test('cut retake: an unknown cut routes once, a second cut rebinds the running lane until exit', async () => {
+  const d = await daemon({}, 200, scriptedLane)
+  const row = d.f.add('cut-running', 'alert', { from: 'alert-dispatcher', reason: 'cut',
+    payload: { text: '[P2] running alert', line: 'call' } })
+  await waitFor(() => !!row.claim?.session_id)
+  const first = row.claim!
+  expect(first.session_id).toMatch(/^adam\.reflex\./)
+  d.f.advance(46_000)
+  expect(row.reason).toBe('cut')
+  await waitFor(() => !!row.claim?.session_id)
+  expect(row.claim!.id).not.toBe(first.id)
+  expect(row.claim!.session_id).toBe(first.session_id)
+  const second = row.claim!.id
+  writeFileSync(join(d.root, 'release-lane'), '')
+  await waitFor(() => row.state === 'completed')
+  expect(d.f.history.filter(h => h.item_id === row.id).map(h => [h.body.claim_id, h.body.outcome]))
+    .toEqual([[first.id, 'in_session'], [second, 'in_session'], [second, 'completed']])
+  expect(d.journal().filter(r => r.rec === 'run' && r.state === 'running')).toHaveLength(1)
+}, 18000)
+
+for (const receipt of [true, false]) test('cut retake: ended alert after main handoff, local receipt=' + receipt, async () => {
+  const { d, offers, hook } = await connectedMain(scriptedLane)
+  const call = '7123', text = '[P2] explicit handover of alert'
+  d.f.scheduleCalls.set(call, { id: call, run: '', result: null })
+  writeFileSync(join(d.root, 'release-lane'), '')
+  const row = d.f.add('cut-ended', 'alert', { from: 'alert-dispatcher', call_id: call, payload: { text, line: 'call' } })
+  await waitFor(() => offers.some(n => n.content.includes(text)), 10000)
+  const offer = offers.find(n => n.content.includes(text))
+  await hook('UserPromptSubmit', { dids: offer.meta.did.split(',') })
+  await waitFor(() => row.claim?.session_id === 'main')
+  const old = row.claim!.id
+  await hook('Stop', { phase: 'final' })
+  await waitFor(() => row.reason === 'owed', 8000)
+  const run = d.journal().find(r => r.rec === 'run' && r.state === 'exited')
+  // A lane can file locally after handing its Call to main. Its receipt is in the audit ledger only.
+  if (receipt) appendFileSync(join(d.lanes, 'ledger.jsonl'), JSON.stringify({ ts: new Date().toISOString(),
+    event: run.event, lane: run.lane, kind: 'receipt', text: 'run -: done — checked the disk' }) + '\n')
+  d.f.advance(46_000)
+  expect(row.reason).toBe('cut')
+  const next = () => d.f.history.filter(h => h.item_id === row.id && h.body.claim_id !== old && h.body.session_id === 'main')
+  await waitFor(() => next().some(h => h.body.outcome === (receipt ? 'completed' : 'owed')))
+  expect(d.f.scheduleCalls.get(call)!.result).toEqual(receipt ? { outcome: 'ok', body: { format: 'markdown', text: 'checked the disk' } } : null)
+  expect(offers.filter(n => n.content.includes(text))).toHaveLength(1)
+  expect(d.journal().filter(r => r.rec === 'run' && r.state === 'running')).toHaveLength(1)
+}, 30000)
+
+test('cut retake: boot retires an old queued duplicate and uses the exited peer lane’s receipt', async () => {
+  const id = 'cut-peer', call = '7132', lane = 'adam.reflex.42', turn = lane + '.r1'
+  const d = await daemon({}, 200, (root, f) => {
+    f.scheduleCalls.set(call, { id: call, run: '', result: null })
+    const row = f.add(id, 'call', { from: 'eve', call_id: call, session_id: 'main', reason: 'cut', version: 15 })
+    const file = join(root, 'tg', 'onsen')
+    mkdirSync(file, { recursive: true })
+    writeFileSync(join(file, 'claims.json'), JSON.stringify({ claims: { [id]: { claim_id: 'expired', offer_version: 12,
+      call_id: call, session_id: lane, turn, taken_at: row.updated_at, in_session_at: row.updated_at, last_outcome: 'in_session' } } }))
+    const journal = new Journal(join(root, 'tg', 'lanes', 'state.jsonl'))
+    const event = 'item-' + id + '-v11'
+    journal.write('event', event, 'closed', { lane, call_id: call, obligations: [], onsen_items: [{ ...itemRef(row), onsen_version: 11 }] })
+    journal.write('run', event + '#1', 'exited', { event, lane, run: turn, reason: 'cap_turns' })
+    appendFileSync(join(root, '.lanes', 'ledger.jsonl'), JSON.stringify({ ts: row.updated_at, event, lane, kind: 'receipt',
+      text: 'run -: done — answered the caller' }) + '\n')
+    journal.write('msg', 'duplicate', 'queued', { kind: 'peer', onsen_items: [itemRef(row)], notif: { params: {} } })
+    journal.close()
+    return {}
+  })
+  await waitFor(() => d.f.rows.get(id)?.state === 'completed')
+  expect(d.f.history.map(h => h.body.outcome)).toEqual(['completed'])
+  expect(d.f.scheduleCalls.get(call)?.result).toEqual({ outcome: 'ok', body: { format: 'markdown', text: 'answered the caller' } })
+  expect(d.journal().findLast(r => r.id === 'duplicate')?.state).toBe('done')
+  expect(d.journal().some(r => r.state === 'running')).toBe(false)
+}, 12000)
 
 test('a second alert of the running incident is taken and merged at its steer hook', async () => {
   const d = await daemon({}, 200, scriptedLane)
@@ -2358,12 +2444,13 @@ for (const take of [false, true]) test('C2 message, wall and wake reports on ' +
   const hook = (event: string, extra = {}) => daemonPost(d.base, '/lanes/main-event',
     { event, session_id: sid, pid: process.pid, prompt_id: 'c2-turn', ...extra })
   expect((await hook('SessionStart', { source: 'startup' })).accepted).toBe(true)
-  await hook('UserPromptSubmit')
+  const transcript = join(d.root, 'main.jsonl')
+  await hook('UserPromptSubmit', { transcript_path: transcript })
   await waitFor(() => d.f.calls.some(c => c.path.endsWith('/observation') && c.body.presence === 'online'))
   const row = d.f.add('wall-message', 'message')
   if (!take) await daemonPost(d.base, '/onsen/person', { kind: 'person_message', seq: row.number, payload: row.payload })
   await waitFor(() => d.journal().some(r => r.rec === 'msg' && r.kind === 'joey'))
-  await hook('PostToolUse', { tool_name: 'Read' })
+  await hook('PostToolUse', { tool_name: 'Read', ...mainToolUse(transcript) })
   await waitFor(() => d.journal().some(r => r.rec === 'msg' && r.state === 'bound' && r.prompt_id === 'c2-turn'))
   await hook('StopFailure', { error: 'rate_limit' })
 
@@ -3306,6 +3393,7 @@ test('a runtime 409 keeps due notices paused across restart', async () => {
     createEvents(journal, () => {}).open(id, { class: 'critical', owner: 'router', from: 'alert-dispatcher', text: id,
       fields: { onsen_items: [{ onsen_item_id: id, onsen_version: 1, kind: 'alert', from: 'alert-dispatcher' }] },
       obligations: [{ kind: 'joey', level: 'line', ring: true, due_at: Date.now() - 1000 }] })
+    journal.close()
     return {}
   })
   await waitFor(() => d.f.calls.some(c => c.query.has('wait')))

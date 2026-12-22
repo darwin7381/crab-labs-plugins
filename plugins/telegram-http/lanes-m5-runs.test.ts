@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // M5, the run record: each lane run is queued → leased → running → exited(reason), reason ∈ normal | cap_turns | cap_usd | budget | wall:<kind> |
 // died | timeout, read from the run's result JSON and exit code (exitReason), never from error text. Busy is "has a queued, leased or running record".
 // The journal is the queue: at boot a run left running died with the daemon. The failures of class E and the lane half of L (002g run limit, 002j wall,
@@ -27,7 +28,7 @@ afterAll(() => { L.__setClaudeBin(restore); L.__setRetryBackoff(5000); L.__setWa
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 async function until(f: () => boolean, ms = 6000) { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (f()) return true; await sleep(20) } return f() }
 const rows = (n: string): any[] => { try { return readFileSync(join(dir, n), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) } catch { return [] } }
-const runLines = (ev: string) => rows('lanes/state.jsonl').filter(l => l.rec === 'run' && l.event === ev)
+const runLines = (ev: string) => [...stateChanges(join(dir,'lanes/state.db'))].filter(l => l.rec === 'run' && l.event === ev)
 const exits = (ev: string) => runLines(ev).filter(l => l.state === 'exited')
 let n = 0
 const sched = (what: string) => ({ id: `mesh-m5-${++n}`, source: 'mesh', from: 'scheduler', verified: true, text: `[scheduled][${what}][run:${600 + n}][P3][routine] ${what}`, meta: {},
@@ -129,7 +130,7 @@ test('002k G11: at boot a run left running died with the daemon: exited(died, da
   B.__setLaneMaxRun(3000)
   B.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: d2, transcriptDir: d2, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => [] } as any)
   process.env.LANES_DIR = dir
-  const j = () => readFileSync(join(d2, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(l => l.rec === 'run' && l.event === 'ev-g11')
+  const j = () => [...stateChanges(join(d2, 'lanes', 'state.db'))].filter(l => l.rec === 'run' && l.event === 'ev-g11')
   expect(j().find(l => l.state === 'exited')).toMatchObject({ id: 'ev-g11#1', reason: 'died', signal: 'daemon-restart' })
   const exitRow = readFileSync(join(d2, 'lanes.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).find(r => r.kind === 'exit')
   expect(exitRow).toMatchObject({ run: 'adam.worker.1.r1', signal: 'daemon-restart', restored: true, counted: true })
@@ -173,7 +174,7 @@ test('002q T6-R: at boot a run the daemon restart cut is run again only while it
   B.__setClaudeBin(HANG)
   B.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: d2, transcriptDir: d2, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => [] } as any)
   process.env.LANES_DIR = dir
-  const j = () => readFileSync(join(d2, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  const j = () => [...stateChanges(join(d2, 'lanes', 'state.db'))]
   const runs = (ev: string) => j().filter(l => l.rec === 'run' && l.event === ev)
   for (const ev of ['mesh-t6-closed', 'mesh-t6-open']) expect(runs(ev).find(l => l.state === 'exited')).toMatchObject({ reason: 'died', signal: 'daemon-restart' })
   expect(await until(() => runs('mesh-t6-open').some(l => l.state === 'queued' && l.attempt === 3))).toBe(true)   // it still owes its line and its receipt: run again
@@ -250,7 +251,7 @@ test('an interrupted lane before discovery keeps its real exit, backoff and hand
       const ev = sched('interrupt-' + n)
       const d = await B.routeEvent(ev)
       expect(await until(() => !B.laneBusy(d.lane!))).toBe(true)
-      const rows = readFileSync(join(root, 'lanes/state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+      const rows = [...stateChanges(join(root, 'lanes/state.db'))]
         .filter(r => r.rec === 'run' && r.event === ev.id)
       const hand = B.__main().items(r => r.kind === 'handoff' && r.event === ev.id)
       expect(hand).toHaveLength(1)

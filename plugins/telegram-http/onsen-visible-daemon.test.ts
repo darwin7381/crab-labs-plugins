@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // WO-145 end to end: real Telegram daemons (server.ts, lanes off) against their own Bot API stand-ins and one stand-in Onsen (a local HTTP server;
 // nothing reaches core.kbro.ai or Telegram), in temp dirs (their HOME too).
 // 1.59.0: the daemons are connectors. What WO-145 drew on Telegram is the bridge's (it draws it from Onsen): the pinned status, the ✍ when a message
@@ -147,7 +148,7 @@ test('lanes on: a page answer goes to the main through the lanes (rule web-form,
   expect(await until(() => inbox.find(i => i.id === 9101)!.acked === true, 30000)).toBe(true)
   const jl = (f: string) => { try { return readFileSync(join(lanes.ws, '.lanes', f), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) } catch { return [] } }
   expect(jl('routing.jsonl').filter(r => r.event === `tg-${JOEY}-form-9101`)).toEqual([expect.objectContaining({ rule: 'web-form', target: 'main', lane: null })])
-  const journal = (() => { try { return readFileSync(join(lanes.stateDir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) } catch { return [] } })()
+  const journal = (() => { try { return [...stateChanges(join(lanes.stateDir, 'lanes', 'state.db'))]  } catch { return [] } })()
   const item = journal.find(r => r.rec === 'msg' && r.notif?.params?.meta?.message_id === 'form-9101')
   expect(item).toMatchObject({ kind: 'joey', state: 'queued', notif: { params: { content: '週四 10:00', meta: { via: 'web-form', form_title: '排程', form_id: '601' } } } })
   expect(await until(() => facts('lanes', 'form-9101').includes('delivered'), 10000)).toBe(true)

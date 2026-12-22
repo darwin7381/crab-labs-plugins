@@ -595,6 +595,36 @@ describe('compare', () => {
 })
 
 describe('stale', () => {
+  test.each(['set', 'unset'])('the ps fallback parses the same instant across runtime zone changes with TZ %s', state => {
+    const bin = tmp('fl-ps-')
+    writeFileSync(join(bin, 'ps'), `#!/bin/sh
+case "$TZ" in
+  Asia/Taipei) echo 'Thu Dec  3 09:31:47 2026' ;;
+  UTC) echo 'Thu Dec  3 01:31:47 2026' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 })
+    const { PATH, TZ } = process.env
+    const originalZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+    try {
+      process.env.PATH = bin
+      for (const zone of ['UTC', 'Asia/Taipei', 'UTC']) {
+        process.env.TZ = zone
+        if (state === 'unset') {
+          // Bun 1.3.11 keeps the active zone when TZ is set to undefined. Deleting TZ also removes its setter.
+          process.env.TZ = undefined
+          expect(process.env.TZ).toBeUndefined()
+          expect(Intl.DateTimeFormat().resolvedOptions().timeZone).toBe(zone)
+        }
+        expect(processStartEpoch(123, 'darwin')).toBe(Date.parse('2026-12-03T01:31:47Z') / 1000)
+      }
+    } finally {
+      if (PATH === undefined) delete process.env.PATH; else process.env.PATH = PATH
+      process.env.TZ = originalZone
+      process.env.TZ = TZ
+    }
+  })
+
   test('parseLstart: the C-locale ps format, local time', () => {
     expect(parseLstart('Thu Dec  3 01:31:47 2026')).toBe(Math.floor(new Date(2026, 11, 3, 1, 31, 47).getTime() / 1000))
     expect(parseLstart('四 12月  3 01:31:06 2026')).toBeUndefined()

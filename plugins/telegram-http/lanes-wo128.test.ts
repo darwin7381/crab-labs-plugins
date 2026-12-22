@@ -1,3 +1,4 @@
+import { mainHookFields } from './test-fixtures/main-tool.ts'
 // WO-128 (telegram-http 1.39.0): what can wait does not wake the main (Chiron's ticket; Joey TG chiron:2081, 2083, 2095). A lane uses toward its main the
 // same three lines as toward a colleague: nothing to do → record; the main must decide and it can wait → its mailbox, the main is not woken; it cannot wait
 // → wake the main, saying what breaks or who is waiting. decide_later and mailbox_card take `urgent_because`; without it the card can wait: its hand-over
@@ -72,11 +73,15 @@ L.__setMailTool(async b => {
 const meshOut: any[] = []
 L.__setMeshSend(async b => { meshOut.push(b); return { text: `sent to ${b.to}`, msgId: 72000 + meshOut.length, delivered: true } })
 const sent: Array<{ text: string; silent: boolean }> = []
+let refused: string[] | undefined
 const open = new Set<string>()
 const offers: any[] = []
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: ws, transcriptDir: join(tmp, 'tr'), httpPort: 0, log: () => {}, authOk: () => true, registryNames: () => ['eve'],
   notifySession: async (sid: string, notif: any) => { if (!open.has(sid)) return false; offers.push(notif); return true }, streamOpen: (sid: string) => open.has(sid), toolsChanged: () => {},
-  sendBot: async (_c: string, text: string, o: any) => { sent.push({ text, silent: !!o?.silent }); return 9600 + sent.length }, joeyChatId: () => '1' } as any)
+  sendBot: async (_c: string, text: string, o: any) => {
+    if (refused) { refused.push(text); throw Error('refused without spool') }
+    sent.push({ text, silent: !!o?.silent }); return 9600 + sent.length
+  }, joeyChatId: () => '1' } as any)
 const procs: any[] = []
 afterAll(() => { for (const f of Object.keys(L.__lanesState().lanes)) try { writeFileSync(join(tmp, `go-${f}`), 'ok') } catch {}
   for (const p of procs) try { p.kill('SIGKILL') } catch {}
@@ -132,7 +137,7 @@ type Main = { pid: number; sid: string; hook: (event: string, o?: object) => Pro
 async function mainUp(source = 'startup'): Promise<Main> {
   const p = Bun.spawn(['sleep', '600']); procs.push(p)
   const sid = randomUUID(); writeFileSync(join(dir, 'main-expected'), sid); open.add(`mcp-${p.pid}`); L.__noteMcpPid(`mcp-${p.pid}`, p.pid)
-  const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: p.pid, session_id: sid, ...o } as any)
+  const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: p.pid, session_id: sid, ...mainHookFields(event, join(dir, sid + '.jsonl')), ...o } as any)
   await hook('SessionStart', { source })
   return { pid: p.pid, sid, hook, kill: async () => { await hook('SessionEnd'); p.kill('SIGKILL') } }
 }
@@ -293,7 +298,7 @@ test('WO-128 #4: three can-wait cards within an hour: the main is woken once (th
 }, 60000)
 
 // ------------------------------------------------------------------ 5: the context the main gets back
-test('WO-128 #5: after a /clear, a compaction and a restart (and on a resumed main\'s first prompt) the context the main gets back has the mailbox\'s count and titles; unreadable: one line that says so', async () => {
+test('WO-128 #5: after a compaction and a restart (and on a resumed main\'s first prompt) the context the main gets back has the mailbox\'s count and titles; unreadable: one line that says so', async () => {
   const items = [{ id: 501, title: '要不要延後部署', decide: '延後到週五嗎', deadline: hourOut(30), overdue: false }, { id: 502, title: 'Eve 的規格', decide: '答應週五交嗎', deadline: hourOut(600), overdue: false }]
   let answer: any = { ok: true, items }
   L.__setMailWaiting(async () => answer)
@@ -302,7 +307,10 @@ test('WO-128 #5: after a /clear, a compaction and a restart (and on a resumed ma
   const r0 = await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: m0.sid, source: 'startup' })
   expect(r0.additionalContext).toContain('你是 adam 的主線'); has(r0.additionalContext)
   const sid2 = randomUUID()                                                                            // /clear: the same process, a new session
-  has((await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: sid2, source: 'clear' })).additionalContext)
+  const cleared = (await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: sid2, source: 'clear' })).additionalContext
+  expect(cleared).toContain('你是 adam 的主線')
+  expect(cleared).not.toContain('〔信箱有')
+  expect(cleared).not.toContain('• #501')
   await L.__mainEvent({ event: 'PreCompact', pid: m0.pid, session_id: sid2 })                          // a compaction
   has((await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: sid2, source: 'compact' })).additionalContext)
   expect((await L.__mainEvent({ event: 'UserPromptSubmit', pid: m0.pid, session_id: sid2, prompt_id: 'p-128-5a' })).additionalContext).toBeUndefined()   // shown once
@@ -314,16 +322,16 @@ test('WO-128 #5: after a /clear, a compaction and a restart (and on a resumed ma
   await L.__mainEvent({ event: 'Stop', pid: m0.pid, session_id: sid2, prompt_id: 'p-128-5b', phase: 'final' })
   // the mailbox cannot be read: one line, with what the router knows
   answer = { ok: false, why: 'BTCC 503' }
-  const one = (await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: sid2, source: 'clear' })).additionalContext.split('\n').filter((l: string) => l.includes('信箱'))
+  const one = (await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: sid2, source: 'compact' })).additionalContext.split('\n').filter((l: string) => l.includes('信箱'))
   expect(one.length).toBeGreaterThanOrEqual(1)
   expect(one.at(-1)).toMatch(/^〔信箱〕等你決定的件現在讀不到（BTCC 503）.*；用 mailbox_list 看。$/)
   process.env.LANES_MAILBOX_READ_MS = '300'
   L.__setMailWaiting(() => new Promise(() => {}))                                                     // no answer at all
-  const slow = (await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: sid2, source: 'clear' })).additionalContext
+  const slow = (await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: sid2, source: 'compact' })).additionalContext
   expect(slow).toContain('〔信箱〕等你決定的件現在讀不到（0 秒內沒有回應）')
   delete process.env.LANES_MAILBOX_READ_MS
   answer = { ok: true, items: [] }; L.__setMailWaiting(async () => answer)
-  expect((await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: sid2, source: 'clear' })).additionalContext).toContain('〔信箱〕現在沒有等你決定的件。')
+  expect((await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: sid2, source: 'compact' })).additionalContext).toContain('〔信箱〕現在沒有等你決定的件。')
   // the agent-inbox daemon's route
   const I = await import('./lanes.ts?wo128-inbox') as typeof import('./lanes.ts')
   I.lanesInit({ role: 'inbox', agent: 'adam', workspaceDir: ws, transcriptDir: join(tmp, 'tr'), httpPort: 0, log: () => {}, authOk: () => true,
@@ -512,3 +520,45 @@ test('WO-227 #4: the 02:11Z mailbox check of #206648 is visible on the next two 
     }
   } finally { settle(id); await m.kill() }
 })
+
+test('review8 6 a seen but undecided card does not replay both reminders on recovery', async () => {
+  const m = await mainUp(), r = await start(peer('測試區部署時間可以調整嗎？'))
+  try {
+    nextDeadline = hourOut(10)
+    const out = await call(r, 'decide_later', { title: '測試區部署', card: CARD })
+    const id = Number(out.match(/#(\d+)/)![1])
+    expect(await call(r, 'handoff_main', { text: '測試區部署需要主線決定' })).toContain('handed to the main')
+    await call(r, 'receipt', { outcome: 'done', happened: '部署', did: '交給主線', promised: '無', needs_main: '#' + id })
+    await end(r)
+    await takes(m, [r.id], 'seen')
+    await m.hook('Stop', { prompt_id: 'seen', phase: 'final' })
+    expect(ob(r.id, 'main')).toMatchObject({ state: 'met', defer: true, woke: 'urgent' })
+    M().holdOffers(60_000)
+    expect((await L.routeEvent(due(id))).rule).toBe('mail-due-wake')
+    const handoff = ob(r.id, 'main'), answer = ob(r.id, 'peer')
+    expect(handoff).toMatchObject({ state: 'open', woke: 'due' })
+    expect(handoff.defer).toBeUndefined()
+    expect(answer.level).toBe('answer')
+    const first = Math.min(handoff.due_at, answer.due_at)
+    const last = Math.max(handoff.due_at, answer.due_at)
+    const tick = async (now: number) => { L.dueTick(now); await new Promise<void>(done => setImmediate(done)) }
+    const attempts: string[] = []
+    refused = attempts
+    expect(last - first).toBeLessThan(600_000)
+    for (let now = first; now < first + 600_000; now += 1000) await tick(now)
+    refused = undefined
+    const k = sent.length
+    await tick(first + 631_000)
+    // The separate, undelivered Stop report has its own timer.
+    const about = (text: string) => text.includes('這件事放在主線的信箱等決定') && text.includes('#' + id) ||
+      text.includes('還沒有回 eve') && text.includes('測試區部署')
+    expect({ refused: attempts.filter(about).length, recovered: sent.slice(k).filter(s => about(s.text)).length })
+      .toEqual({ refused: 2, recovered: 0 })
+    expect([ob(r.id, 'main').told, ob(r.id, 'peer').told]).toEqual([true, true])
+  } finally {
+    refused = undefined
+    nextDeadline = null
+    settle(r.id)
+    await m.kill()
+  }
+}, 20000)

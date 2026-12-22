@@ -145,6 +145,7 @@ export function startOnsenStandin(creds: Record<string, Who>, port = 0): OnsenSt
     }
     const body = req.method === 'POST' || req.method === 'PUT' ? await req.json().catch(() => null) : undefined
     seen.push({ who, method: req.method, path, body, headers, at: Date.now() })
+    if (req.method === 'PUT' && path.endsWith('/observation')) return Response.json({ data: {} })
     // 1.58.32: a Call's state (fleet-core onsen_calls.py put_state): only its recipient writes it (403 not_authorized), a Call Onsen does not have: 404
     const cs = req.method === 'PUT' ? path.match(/^\/v1\/calls\/(\d+)\/state$/) : null
     if (cs) {

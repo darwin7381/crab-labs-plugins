@@ -3,7 +3,7 @@ import { MEMBER_CHAT } from './onsen-connector.ts'
 import { promiseSentences } from './lanes-followup.ts'
 import { parseLocal } from './lanes-digest.ts'
 import type { Ob } from './lanes-events.ts'
-import { ownItem, type ItemWriter } from './onsen-item-writes.ts'
+import { ownItem, type ItemWrite } from './onsen-item-writes.ts'
 import type { ItemRef } from './onsen-items.ts'
 
 export function memberWaiter(value: unknown): string | undefined {
@@ -81,20 +81,21 @@ export function resumablePromise(o: Ob, now: number): boolean {
     && !o.told && !o.rang && o.due_at != null && o.due_at >= now
 }
 
-/** Called at the M3 journal transition. The writer resolves completion to the original Item id after restart. */
-export function projectPromises(eventId: string, obs: Ob[], writer: ItemWriter, refs: ItemRef[] = [], previous: Ob[] = []): void {
+/** Prepare self metadata on the new M3 obligations. No external writes until commit. */
+export function planPromises(eventId:string, obs:Ob[], refs:ItemRef[] = [], previous:Ob[] = []):ItemWrite[] {
+  const writes:ItemWrite[] = []
   for (const o of obs) {
     if (o.local_reminder) continue
     // Self Items have immutable creation keys. Withdraw the old one through the same
     // durable writer, even when its POST has not yet returned an Item id.
     if (o.self && needsReplacement(o)) {
-      writer({ ...o.self, outcome: 'withdrawn' })
+      writes.push({ ...o.self, outcome: 'withdrawn' })
       delete o.self
     }
     if (o.self) {
       if (o.state === 'met' && !o.self.complete) {
         o.self = { ...o.self, complete: true }
-        writer(o.self)
+        writes.push(o.self)
       }
       continue
     }
@@ -116,6 +117,7 @@ export function projectPromises(eventId: string, obs: Ob[], writer: ItemWriter, 
     o.self = { key: 'promise:' + eventId + ':' + o.id + revision, item: ownItem('self', session,
       `請向 ${waiter} 回報：${o.what ?? ''}（${eventId}）`, due, waiter, hasClosePath ? due : null,
       refs.map(r => ({ kind: 'item', value: r.onsen_item_id }))) }
-    writer(o.self)
+    writes.push(o.self)
   }
+  return writes
 }

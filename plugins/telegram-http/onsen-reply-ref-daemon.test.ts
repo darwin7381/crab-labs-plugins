@@ -1,3 +1,4 @@
+import { mainToolUse } from './test-fixtures/main-tool.ts'
 import { PeerDeliveries } from './onsen-peer-deliveries.ts'
 // WO-175 item 2, the agent-inbox daemon's half end to end: a real agent-inbox daemon (server.ts, lanes on, ONSEN_SEND) against a stand-in Onsen (onsen5.py's
 // /send: refs is a key → value object; an Onsen that does not know a key answers 400 「unknown field … in refs」) and a stand-in Telegram daemon (its
@@ -236,9 +237,9 @@ for (const peek of [false, true]) test('WO-227 #206588: KOT mails the result of 
     if (peek) expect(opened).not.toContain(ordinary)
     expect(nestor.__main().items(r => r.event === 'mail-' + ordinary)).toHaveLength(0)
     nestor.__setMainConnected('nestor-main')
-    const turn = { pid: process.pid, prompt_id: 'nestor-net' }
+    const turn = { pid: process.pid, prompt_id: 'nestor-net', transcript_path: join(root, 'nestor-main.jsonl') }
     await nestor.__mainEvent({ event: 'UserPromptSubmit', ...turn })
-    const delivered = await nestor.__mainEvent({ event: 'PostToolUse', tool_name: 'Read', ...turn })
+    const delivered = await nestor.__mainEvent({ event: 'PostToolUse', tool_name: 'Read', ...turn, ...mainToolUse(turn.transcript_path) })
     expect(delivered.additionalContext).toContain(answer)
     expect(nestor.__main().items(r => r.event === 'mail-' + mailId)[0]).toMatchObject({ state: 'bound', prompt_id: turn.prompt_id })
     if (peek) expect(read).toEqual([{ id: String(mailId), session: 'main' }])

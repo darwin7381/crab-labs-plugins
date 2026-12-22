@@ -48,6 +48,17 @@ describe('fleet MCP server', () => {
       expect(posted.map(x => x.deadline)).toEqual([6, undefined, 0.25, undefined, undefined])
     } finally { if (old === undefined) delete process.env.LANES_TZ; else process.env.LANES_TZ = old }
   })
+  test('send_mail renders the full deadline notice in the current LANES_TZ on each call', async () => {
+    const { d } = deps({ btcc: async () => ({ status: 200, json: { stored: true, id: 7, created_at: '2026-12-31T16:05:59Z' } }) })
+    const old = process.env.LANES_TZ
+    try {
+      for (const [zone, time] of [['Asia/Taipei', '01:05'], ['America/New_York', '12:05'], ['Asia/Taipei', '01:05']]) {
+        process.env.LANES_TZ = zone
+        const response = await handleFleetRpc(tool('send_mail', { to: 'fixture', title: 'test', body: 'within 1h' }), d)
+        expect(out(response)).toBe(`已放進 fixture 的信箱（#7）。它一小時內會知道有信；讀了沒用 mail_sent 查。讀到期限 ${time}（來自「within 1h」）。`)
+      }
+    } finally { if (old === undefined) delete process.env.LANES_TZ; else process.env.LANES_TZ = old }
+  })
   test('instructions are the main text, verbatim, and fit the 2048-char budget', async () => {
     const r = await handleFleetRpc(rpc('initialize', { protocolVersion: '2025-06-18' }), deps().d)
     expect(r.result.instructions).toBe(FLEET_TEXT)

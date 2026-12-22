@@ -146,13 +146,13 @@ const entry = { key: 'key', session: 'sid' }
 const turn = j.write('main', 'old', 'in_turn', { pid: 11, peer_claims: [claim], prompt_id: 'p',
   resume_items: [{ ...entry, create: { body: { text: '原本的續接句' } } }] })!
 const at = turn.ts
-fs.appendFileSync(j.path, (JSON.stringify({ ts: at, rec: 'wake', id: 'padding', note: '字'.repeat(400) }) + '\n').repeat(2000))
+for (let i = 0; i < 2000; i++) j.write('wake', 'padding', 'wake', { note: '字'.repeat(400) })
 new Journal(j.path, () => Date.parse(at) + 1).write('main', 'old', 'gone', { peer_claims: [], resume_items: [{ ...entry, id: 'ack' }] })
 const boot = new Journal(j.path, () => Date.parse(at) + 2)
 boot.load(true, dir)
 const resumes = new ResumeItems(() => boot.lastMain!, entries => { boot.lastMain!.resume_items = entries },
   () => undefined, () => false, () => false, () => {}, () => {}, () => {}, () => undefined)
-await bounded('restoreLines', () => resumes.restoreLines(boot, boot.rows('msg')))
+await bounded('restoreLines', () => resumes.restoreLines(boot))
 assert.equal(boot.lastMain!.resume_items[0].text, '原本的續接句')
 await bounded('savedMainCall', () => assert.deepEqual(L.savedMainCall('eve', 'delivery', at, dir), { call: '46', reply_to: '123' }))
 boot.write('main', 'next', 'idle', { pid: 12, resume_items: null })

@@ -7,10 +7,10 @@
 // k 'w'): written locally first, synced in order, a resent line keeps its idem_key (the server answers duplicate).
 //
 // 1.49.1 (Chiron on WO-147, 09:56Z): the hand-over decisions too (#28 handoff_main, #29 a decision card, #30 the deferred cards' batch, #31 a lane run's end).
-// They write no routing.jsonl line; each writes ONE event-keyed wake / no_wake line in the state journal (lanes/state.jsonl: rec "wake", id = the event).
+// They write no routing.jsonl line; each writes ONE event-keyed wake / no_wake line in the state journal (lanes/state.db: rec "wake", id = the event).
 // One Onsen row per such line (handItem): at = the line's ts, refs.event_id = its id, so each row joins its line exactly. The M1 item-keyed wake lines
 // (id = an M1 item, m-…: an item's offer, its pull, its no_wake at enqueue, an unreachable stream) are the delivery of a decision already recorded (its
-// routing.jsonl row or its event-keyed line) and are never sent. So: Onsen rows = routing.jsonl lines + state.jsonl event-keyed wake lines.
+// routing.jsonl row or its event-keyed line) and are never sent. So: Onsen rows = routing.jsonl lines + state.db event-keyed wake lines.
 //
 // The row (the contract of onsen4.py):
 //   source_kind  what kind of thing reached the daemon (sourceKindOf)

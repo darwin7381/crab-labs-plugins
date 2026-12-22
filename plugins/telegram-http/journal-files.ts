@@ -1,6 +1,6 @@
 // The tg daemon is the sole writer. Rotate before an append so a crash leaves
 // the old segment intact and a reader can discover it even without a live file.
-import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync, renameSync, statSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readSync, readdirSync, renameSync } from 'node:fs'
 import { linesBack } from './transcript-lines.ts'
 import { basename, dirname, join } from 'node:path'
 
@@ -25,9 +25,10 @@ export function journalLimit(): number {
 }
 
 export function rotateJournal(path: string, incoming: number, limit: number, now = new Date()): void {
-  let bytes: number
-  try { bytes = statSync(path).size } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return; throw e }
-  if (!bytes || bytes + incoming <= limit) return
+  const file = lstatSync(path, { throwIfNoEntry: false })
+  if (!file) return
+  if (!file.isFile()) throw Error('cannot rotate a non-file journal')
+  if (!file.size || file.size + incoming <= limit) return
   const base = path.slice(0, -'.jsonl'.length), day = now.toISOString().slice(0, 10).replaceAll('-', '')
   let target = base + '.' + day + '.jsonl', part = 0
   while (existsSync(target)) target = base + '.' + ++part + '.' + day + '.jsonl'
@@ -42,7 +43,7 @@ export function* journalLines(fd: number, from = 0, end = fstatSync(fd).size, in
   let start = from, parts: Buffer[] = []
   for (let pos = from; pos < end;) {
     const n = readSync(fd, buf, 0, Math.min(buf.length, end - pos), pos)
-    if (!n) break
+    if (!n) throw Error('short read of journal')
     let lo = 0, nl = buf.indexOf(10, lo)
     while (nl >= 0 && nl < n) {
       const tail = buf.subarray(lo, nl)

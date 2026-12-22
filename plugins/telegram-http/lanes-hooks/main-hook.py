@@ -12,7 +12,7 @@ every event to the tg daemon's /lanes/main-event (TELEGRAM_HTTP_PORT, the loopba
   PreToolUse    (every tool, WO-148 lab) tool_brief: the one input field that says what the call is about (brief()), for a long turn's 「在處理」;
                 the daemon masks secret-looking values before it shows or sends it. tool_input stays as it was (a btcc-receipt Bash, send_to_agent's line)
   PostToolUse   every tool's input (each string cut to 3000 chars) and result (text, cut to 20000 chars; tool_error) go to the daemon, which
-                keeps this turn's calls; it answers the items that reached the main during this turn (pulled at this tool boundary; additionalContext)
+                keeps this turn's calls. It can pull queued items into additionalContext after matching tool_use_id in the main transcript.
   Stop          items still queued are pulled (decision block); else, once per turn, a turn that still owes what it works on (the daemon's M3
                 check, 002w: a Joey line, a peer's answer, a receipt of an event of this turn, or of the work a turn that took in nothing carries
                 on, handed to the main or open on what it owns) is held (decision block, naming each event); else
@@ -138,16 +138,20 @@ def main():
             if r.get('additionalContext'):
                 out({'hookSpecificOutput': {'hookEventName': ev, 'additionalContext': r['additionalContext']}})
         return
+    body = {'event': ev, 'session_id': p.get('session_id'), 'pid': int(pid) if pid.isdigit() else None}
+    if ev in ('PostToolUse', 'UserPromptSubmit', 'Stop'):
+        body.update(has_agent_id='agent_id' in p, has_agent_type='agent_type' in p)
+    if ev == 'PostToolUse':
+        body['tool_use_id'] = p.get('tool_use_id')
     if p.get('agent_id'):                    # 002r (H05): a subagent's (or teammate's) tool call, not the main's turn: the daemon only notes the process works
-        post({'event': ev, 'session_id': p.get('session_id'), 'pid': int(pid) if pid.isdigit() else None, 'sub': True}, 5)
+        post({**body, 'sub': True}, 5)
         if ev == 'PreToolUse' and str(p.get('tool_name') or '').endswith('__reply'):
             # 002w (G, gap 19): the Telegram reply tool is the main's: a subagent of the main reports to the main, which answers Joey
             out({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
                  'permissionDecisionReason': 'refused: the reply tool belongs to the main session; a subagent returns its result to the main, and the main answers Joey.'}})
         return
-    body = {'event': ev, 'session_id': p.get('session_id'), 'prompt_id': p.get('prompt_id'), 'pid': int(pid) if pid.isdigit() else None,
-            'transcript_path': p.get('transcript_path'), 'source': p.get('source'), 'tool_name': p.get('tool_name'), 'error': p.get('error'),
-            'task_list_id': os.environ.get('CLAUDE_CODE_TASK_LIST_ID', '')}
+    body.update(prompt_id=p.get('prompt_id'), transcript_path=p.get('transcript_path'), source=p.get('source'),
+                tool_name=p.get('tool_name'), error=p.get('error'), task_list_id=os.environ.get('CLAUDE_CODE_TASK_LIST_ID', ''))
     if ev == 'SessionStart' and not p.get('source'):
         # telegram-http 1.59.40 (Chiron #203028): a SessionStart with no source and no transcript_path reaches the daemon mid-turn (sandwich-master
         # 12-02 01:16:43Z, 12-03 07:35:13Z). Say what it carried and who ran this hook, so its sender can be found (the daemon logs it)

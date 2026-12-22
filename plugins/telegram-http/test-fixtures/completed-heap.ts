@@ -36,7 +36,6 @@ function retained() { Bun.gc(true); return heapStats().heapSize }
 function init() {
   L.lanesInit({ role: 'tg', agent: 'desk', workspaceDir: dir, stateDir: dir, transcriptDir: dir, httpPort: 0, log() {} } as any)
 }
-init()
 mkdirSync(join(dir, 'lanes'), { recursive: true })
 seed()
 const before = retained(), rss = process.memoryUsage.rss()

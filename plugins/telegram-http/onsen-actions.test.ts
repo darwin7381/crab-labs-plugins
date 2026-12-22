@@ -217,10 +217,12 @@ describe('OnsenActions', () => {
 
   test('a transport failure, a 5xx or a 429 is tried twice more; a 4xx is not; a call never throws; an Action Onsen never made takes no other call', async () => {
     const s = standIn({ fail: (c, n) => n === 1 ? 'throw' : n === 2 ? 503 : null })
-    const a = new OnsenActions({ req: s.req, log, retryMs: [5, 5] })
+    let retries = 0
+    const a = new OnsenActions({ req: s.req, log, retryMs: [5, 5], onRetry: () => { retries++ } })
     const h = a.open(perm, 'k')!
     await h.tail
     expect(s.calls.map(c => c.headers?.['Idempotency-Key'])).toEqual(['k', 'k', 'k'])   // the same key every try
+    expect(retries).toBe(2)
     expect(h.id).toBe('1')
     const down = standIn({ fail: () => 503 })
     const b = new OnsenActions({ req: down.req, log, retryMs: [5, 5] })

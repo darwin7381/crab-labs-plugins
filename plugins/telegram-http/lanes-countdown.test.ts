@@ -1,3 +1,4 @@
+import { mainHookFields } from './test-fixtures/main-tool.ts'
 import { afterEach, expect, test } from 'bun:test'
 import { copyFileSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -38,7 +39,7 @@ async function setup(agent = 'nestor', openWorkStop?: object) {
   }
   boot()
   let turn = 0
-  const hook = (event: string, data: object = {}) => L.__mainEvent({ event, session_id: sid, pid: process.pid, prompt_id: 'p' + turn, ...data })
+  const hook = (event: string, data: object = {}) => L.__mainEvent({ event, session_id: sid, pid: process.pid, prompt_id: 'p' + turn, ...mainHookFields(event, join(dir, sid + '.jsonl')), ...data })
   expect((await hook('SessionStart', { source: 'startup' })).accepted).toBe(true)
   const start = (offer?: any) => { turn++; return hook('UserPromptSubmit', { dids: offer?.meta.did.split(',') ?? [] }) }
   const stop = async () => {

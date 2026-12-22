@@ -108,6 +108,7 @@ import { parseFleetConfig } from './fleet-config.ts'
 // (GENESIS_LANES=1); with it unset the daemon runs the fleet code paths unchanged. In lanes mode nothing here delivers to
 // the main: the tg daemon's delivery ledger (lanes-main.ts) does, through notifySession below.
 import * as Lanes from './lanes.ts'
+import { discoverInboxState } from './lanes-store.ts'
 import { MAX_AGENT_ROWS } from './onsen-agent-rows.ts'
 import { topicLink } from './lanes-topics.ts'
 import { startStartupPickerWatchdog, handleStartupPickerCallback, capturePane, detectStartupPicker, driveStartupPicker, rearmStartupPicker, useLanesMenuRules, permissionShaped, type DetectedPicker, type PickerTarget } from './startup-picker.ts'   // WO-168: its own-pane looks are pane-look's
@@ -130,6 +131,7 @@ import * as Connector from './onsen-connector.ts'
 import type { RoamerTelegram, RoamerHost } from './roamer-telegram.ts'
 import * as OnsenWake from './onsen-wake.ts'
 import { refsOf as threadRefsOf, runOf, type ThreadRefs } from './lanes-threads.ts'
+import { HeapSpikes } from './heap-spike.ts'
 import { WallAlerts, WallReader, type WallState, lanesEnterNote, wallKeeperAlive, clearedLimitTextOf } from './usage-wall.ts'
 import { richToMarkdown } from './rich-inbound.ts'
 
@@ -227,6 +229,8 @@ const LOG_MAX_BYTES = 20 * 1024 * 1024   // rotate current log past 20MB
 const LOG_KEEP = 2                        // keep this many rotated archives
 const LOG_CHECK_EVERY = 200               // size-check cadence (log calls)
 let logCallsSinceCheck = 0
+const heapSpikes = new HeapSpikes()
+const noteOnsenRetry = () => heapSpikes.event('onsenRetry')
 function rotateLogIfNeeded(): void {
   try {
     if (statSync(LOG_FILE).size < LOG_MAX_BYTES) return
@@ -238,6 +242,7 @@ function rotateLogIfNeeded(): void {
   } catch {}
 }
 function log(level: 'info' | 'warn' | 'error', msg: string): void {
+  if (msg.startsWith('lanes: spawn ')) heapSpikes.spawn()
   const line = `${new Date().toISOString()} [${level}] pid=${process.pid} ${msg}\n`
   if (++logCallsSinceCheck >= LOG_CHECK_EVERY) { logCallsSinceCheck = 0; rotateLogIfNeeded() }
   try { appendFileSync(LOG_FILE, line) } catch {}
@@ -432,6 +437,7 @@ function peerHandoff(member: string): PeerResultHandoff {
 let takeMode: TakeMode | undefined
 const onsen: Onsen.OnsenClient | null = INBOX_ONLY ? null : new Onsen.OnsenClient({ fetch: fleetFetch, fastStatus: process.env.ONSEN_STATUS_FAST !== '0',
   dir: join(STATE_DIR, 'onsen'), base: ONSEN_BASE, agent: ONSEN_AGENT, roamer: ROAMER,
+  onRetry: noteOnsenRetry,
   messageNotice: (key, text) => {
     if (Lanes.LANES_ON) return Lanes.messageNotice(key, text)
     broadcastNotification({ method: 'notifications/claude/channel', params: { content: text, meta: { chat_id: 'onsen', user: 'onsen', no_reply: 'true' } } })
@@ -850,7 +856,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
       const by = sender || (userId ? 'tg:' + userId : null)
       if ((isControlEnabled() || mainModelCommand) && await handleControlSlash(t, String(HTTP_PORT), reply, {
         ...hooks, ...connectorClearHooks(chat, ref, userId ? `tg:${userId}` : name, here, atIso),
-        ...(cmd === '/clear' && by ? { beforeClear: (pid: number, sid: string) => watchStarts.request(pid, sid, by) } : {}),
+        ...(cmd === '/clear' && by ? { beforeClear: (pid: number, sid: string) => watchStarts.request(pid, sid, by, Date.now(), commandId) } : {}),
         ...(item && commandId ? { command: { from: item.from, message_id: commandId } } : {}),
       })) return true
       if (isRoamerEnabled() && await handleRoamerSlash(t, reply, hooks) !== false) return true
@@ -1084,6 +1090,8 @@ function connectorClearHooks(chat: string, clearMsgId: string, by: string, here?
   const at = atIso && Number.isFinite(Date.parse(atIso)) ? new Date(atIso).toISOString() : new Date().toISOString()
   return {
     afterClear: async okText => {
+      watchStarts.confirmed()
+      registry.confirmedClear(streams.modelPeers(streamLive))
       const said = `${okText}。它還查得到之前的對話。`
       const alone = async (why: string): Promise<true> => {                // no Action: the sentence as its own message (the default stands)
         log('warn', `connector: /clear ${clearMsgId} in chat ${chat}: no Action for 「不要讓它看到之前的」 (${why}); the reply sent as a message, the default stands`)
@@ -1513,6 +1521,8 @@ function mainWallNoticeOwned(rule: 'main-wall-up' | 'main-wall-down', kind: stri
   return owned
 }
 function onWallChange(prev: WallState | null, next: WallState | null): void {
+  if (next?.walled) heapSpikes.event('wallEnter')
+  else if (next && (prev?.walled || (next.clearedMs != null && Date.now() - next.clearedMs < 60_000))) heapSpikes.event('wallClear')
   // 1.59.4 (WO-204 part 2): one line per transition (the WO-120 parking that used to log these is gone); what waits and what goes is M1's (lanes-main)
   if (!prev?.walled && next?.walled) log('info', `usage wall: ${next.episode} (${next.kind ?? '?'}, since ${next.since}) — any new item is a probe (WO-200; Joey TG 9090: nothing is held for a quota wall)`)
   // 1.59.8 (Chiron, 1.59.7 lab 20:31:23Z): a clear the keeper writes after its state had gone stale (prev not walled) gets its own line, so a later offer
@@ -1692,7 +1702,7 @@ async function replayPendingFromDisk(server: Server): Promise<number> {
 }
 async function pushReady(server: Server, notif: { method: string; params: unknown }, beforeWrite?: () => void): Promise<boolean> {
   const sid = serverSessionId.get(server)
-  if (!sid || !sseReady(sid)) return false
+  if (!sid || !sseReady(sid) || watchStarts.quiet) return false
   beforeWrite?.()
   await server.notification(notif as Parameters<Server['notification']>[0])
   return true
@@ -1865,7 +1875,7 @@ type PermPrompt = { request_id: string; tool_name: string; preview: string; copi
 const permPrompts = new Map<string, PermPrompt>()
 // WO-197 (Chiron mesh 12852, 「不靠第二張名單對齊」): a connector (1.59.0: every Telegram daemon but a roamer) has its Actions on, whatever ONSEN_ACTIONS
 // says: a connector asks people only through Actions. A roamer, as before: ONSEN_ACTIONS
-const onsenActions: Onsen.OnsenActions | null = onsen ? new Onsen.OnsenActions({ req: (m, p, b, t, h) => onsen.request(m, p, b, t, h), log, takeMode,
+const onsenActions: Onsen.OnsenActions | null = onsen ? new Onsen.OnsenActions({ req: (m, p, b, t, h) => onsen.request(m, p, b, t, h), log, takeMode, onRetry: noteOnsenRetry,
   on: () => CONNECTOR || Onsen.actionsOn(process.env, ONSEN_AGENT) }) : null
 // A prompt lives only in this process (Claude Code's channel answer goes to the session that asked): after a restart the channel cannot answer it any
 // more. The open ones' Action ids are kept in a file. The next start keeps them for ONSEN_PERM_RESTART_GRACE_MS (180 s): a duty officer that asks
@@ -2372,6 +2382,11 @@ function maybeAutoAckScheduled(runId: string | undefined): void {
 // recorded (onsen-inbox.json), so that turning ONSEN_PULL on later never hands on again what /inject already delivered.
 const inboxTakeSelected = INBOX_ONLY && switchOn(process.env.ONSEN_TAKE, INBOX_SELF)
 const inboxPaired = INBOX_ONLY && Number(process.env.LANES_TG_PORT) > 0
+if (inboxPaired || INBOX_ONLY && process.env.LANES_TG_STATE_DIR) {
+  const refresh = () => discoverInboxState(Number(process.env.LANES_TG_PORT),INBOX_SELF,m => log('error',m))
+  await refresh()
+  setInterval(refresh,30_000).unref()
+}
 let inboxUsesTake = inboxTakeSelected ? true : inboxPaired ? undefined : false
 async function inboxDeliveryMode(probeEmptyPull = false): Promise<{ selected: boolean; ready: boolean }> {
   if (!inboxPaired || inboxUsesTake === false) return { selected: inboxUsesTake === true, ready: false }
@@ -3355,7 +3370,9 @@ function shutdown(reason: string): void {
   if (lockFd !== null) { try { closeSync(lockFd) } catch {} }
   // a roamer: its long poll is told to end (the request in flight may take up to its long-poll timeout to return). Force-exit after 2s.
   setTimeout(() => process.exit(0), 2000)
-  void (tg ? tg.stop() : Promise.resolve()).finally(() => process.exit(0))
+  // Drain lane continuations before normal exit. The existing hard exit
+  // above still bounds shutdown if a transport never settles.
+  void Promise.allSettled([Lanes.stopLanes(), tg?.stop()]).then(() => process.exit(0))
 }
 process.on('SIGTERM', () => shutdown('SIGTERM'))
 process.on('SIGINT', () => shutdown('SIGINT'))
@@ -3365,8 +3382,9 @@ process.on('SIGHUP', () => shutdown('SIGHUP'))
 // Now also reports active MCP session count so we can see when claude TUI
 // instances connect/disconnect.
 setInterval(() => {
-  const mb = (process.memoryUsage().rss / 1024 / 1024).toFixed(0)
-  log('info', `heartbeat uptime=${process.uptime().toFixed(0)}s mem=${mb}MB lastUpdate=${tg?.lastUpdateId ?? 0} sessions=${activeServers.size}`)
+  const { rss, external } = process.memoryUsage()
+  const mb = (rss / 1024 / 1024).toFixed(0)
+  log('info', `heartbeat uptime=${process.uptime().toFixed(0)}s mem=${mb}MB lastUpdate=${tg?.lastUpdateId ?? 0} sessions=${activeServers.size}${heapSpikes.heartbeat(external)}`)
 }, 30000).unref()
 
 // System-alert forwarder (opt-in: SYSTEM_ALERT_FORWARD=1) — tails the newest
@@ -4271,6 +4289,7 @@ function stampDid(notif: { method: string; params: unknown }): void {
   } catch {}
 }
 function broadcastNotification(notif: { method: string; params: unknown }): void {
+  if (watchStarts.quiet) { persistInbound(notif); return }
   if (Lanes.LANES_ON) stampDid(notif)      // lanes-golive: lanes only; lanes off, the <channel> tag carries exactly the fleet's meta
   if (activeServers.size === 0) {
     log('warn', `no active session — persisting to inbox/pending: ${notif.method}`)
@@ -4690,6 +4709,7 @@ const lanesAgent = process.env.LANES_AGENT ?? INBOX_SELF
 const watchHistory = new WatchHistory(), watchSince = new Since()
 const watchStarts = new WatchStarts(STATE_DIR)
 function sessionRegistered(pid: number, sid: string, source: string | null, at: string, before?: string) {
+  if (source === 'compact') heapSpikes.event('compact')
   const previous = watchStarts.register(pid, sid, source, at, before)
   if (!Lanes.LANES_ON && keptWatches && !previous) {
     for (const s of activeServers) if (watchMainPid(serverSessionId.get(s)) === pid) void s.sendToolListChanged().catch(() => {})
@@ -4708,7 +4728,10 @@ let localWatchRecord: WatchRecord | null = null
 let refreshStandalone: (() => void) | undefined
 function watchHook(b: any): void {
   const g = Lanes.mainGenRow()
-  if (g && !b.sub && Number(b.pid) === Number(g.pid) && b.session_id === g.session_id) watchHistory.hook(g.session_id, b, Date.now())
+  if (g && !b.sub && Number(b.pid) === Number(g.pid) && b.session_id === g.session_id) {
+    if (b.event === 'SessionEnd' && b.reason === 'clear') watchStarts.confirmed()
+    watchHistory.hook(g.session_id, b, Date.now())
+  }
 }
 function updateWatchVerdict(r: WatchRecord, f: RecordFacts): void {
   watchWork.publish(r.observation, liveSetting('ONSEN_WORK'), ONSEN_AGENT, watchAccepts.has('work'))
@@ -4828,11 +4851,22 @@ const laneMailTool: NonNullable<Lanes.LanesDeps['mailTool']> = async (name, args
   return { text: String(res?.content?.[0]?.text ?? ''), isError: !!res?.isError, ...(to ? { to } : {}), ...(conversation_id ? { conversation_id } : {}), ...(res?.mail ? { mail: res.mail } : {}) }
 }
 
+// These hooks select their delivery mode once. Keep HTTP and MCP available
+// while an older database catches up, then select the final mode.
+function afterLaneBoot(start: () => void) {
+  if (!Lanes.lanesReady) return start()
+  void Lanes.lanesReady.then(start).catch(e => log('error','post-rebuild startup failed: '+String(e)))
+}
+
 // 002 lanes wiring (inert unless GENESIS_LANES=1)
 if (Lanes.LANES_ON) {
   const agent = lanesAgent
   const crawlHints = new CrawlHints(STATE_DIR, agent)
   Lanes.lanesInit({
+    stateAlert: (message, kind) => {
+      if (kind === 'disabled') useLanesMenuRules(false)
+      sendOpsAlert(message, 'lanes-state')
+    },
     // WO-157 (Chiron 13:46Z): the one state source: the status record computed now (what goes to Onsen; WO-169: currentStatus()); null = no status here
     mainStatus: () => onsenStatusCompute ? onsenStatusCompute() : null,
     registry,
@@ -4842,7 +4876,7 @@ if (Lanes.LANES_ON) {
     openWorkStop,
     watchLine: () => watchTool.sessionLine(),
     modelRefused: sid => !!watchWork.mainRefusal(sid),
-    restartNote, sessionRegistered,
+    restartNote, sessionRegistered, clearQuiet: () => watchStarts.quiet,
     crawlHint: command => crawlHints.afterBash(command, () => Object.keys(loadInboxRegistry())),
     ...(onsen && MAIL_ONSEN ? {
       peekMail: (id: number) => peekOwnMail(id, agent, path => onsen.request('GET', path)),
@@ -5013,7 +5047,8 @@ if (Lanes.LANES_ON) {
   })
   // WO-164 (Chiron; Epeius WO-163 15:32Z / 15:50Z): the threads of an agent in LANES_WAKE_DECIDE go to Onsen (POST /threads/events, through the spool), and
   // at start the daemon compares with Onsen's (GET /threads?agent=<self>&state=all&updated_after=<the last handshake>). Recording off: none of it.
-  if (!INBOX_ONLY && onsen?.cfg.record && Lanes.threadKeysOn()) {
+  afterLaneBoot(() => {
+    if (!Lanes.LANES_ON || INBOX_ONLY || !onsen?.cfg.record || !Lanes.threadKeysOn()) return
     const self = ONSEN_AGENT
     onsen.cfg.onThread = (ev, res) => { if (res?.conflict === true) Lanes.threadConflict(ev, res); else if (res?.error != null) Lanes.threadRefused(ev) }
     void Lanes.setThreadSink({
@@ -5025,7 +5060,7 @@ if (Lanes.LANES_ON) {
       pending: () => onsen.pendingBytes(),
     })
     log('info', `lanes: threads of ${self} go to Onsen (${onsen.cfg.base}/threads/events, through the spool); the start handshake runs once the spool is sent`)
-  }
+  })
 }
 
 // The model journal follows only the identified main. Reading its transcript is
@@ -5054,7 +5089,15 @@ if (CONNECTOR && !ROAMER) {
     return openChildModels(dir === TRANSCRIPT_DIR ? background : otherDirAgents, dir, main.sessionId, launchedAt(main.pid),
       file => lastAnswerModel(file, false, 8 * 1024 * 1024)?.id ?? null)
   }
-  const control = connectorModels = configureMainModel(registeredModelMain, new MainPaneBinding(ownPaneTmux), join(AGENT_WORKSPACE_DIR, '.cc-agent.json'), report, undefined, { children })
+  // Only verify an already submitted /clear here. The ordinary lookup requires the
+  // lanes hook and the registry file to agree before it will let us send any keys.
+  const clearApplied = (typed: { pid: number; sessionId: string }) => {
+    const gen = Lanes.mainGenRow()
+    if (gen?.pid === typed.pid && gen.source === 'clear' && gen.session_id !== typed.sessionId) return true
+    const entry = registry.modelMain(null, streams.modelPeers(streamLive))
+    return entry?.pid === typed.pid && entry.sessionId !== typed.sessionId
+  }
+  const control = connectorModels = configureMainModel(registeredModelMain, new MainPaneBinding(ownPaneTmux), join(AGENT_WORKSPACE_DIR, '.cc-agent.json'), report, undefined, { children, clearApplied })
   if (ownPaneTmux || existsSync(join(AGENT_WORKSPACE_DIR, '.cc-agent.json'))) {
     let reading = false
     const poll = () => {
@@ -5105,41 +5148,43 @@ function liveSetting(k: LiveKey): string | undefined {
   }
   return liveFile.v[k]
 }
-// Main and lane journals have retired their old offers. Include claims with no journal row.
-if (onsen?.cfg.record) itemClaims?.cutUnfinished(Lanes.reviewClaims())
-connectorReady = true
-if (ROAMER) { if (takeMode?.canReceive) itemPeek!.reset() }
-else void takeMode?.probe()
 const jevScreenValue = (): string | undefined => liveSetting('JEV_SCREEN')
-if (!INBOX_ONLY && !ROAMER && (Lanes.LANES_ON || onsen?.cfg.record)) registry.start()
-// With reporting disabled, the local health and MCP views still use the registry and the same verdict rules.
-if (onsen && !onsen.cfg.record && !INBOX_ONLY && !ROAMER) {
-  if (Lanes.LANES_ON) Lanes.observeLanes({ mainEvent: watchHook })
-  refreshStandalone = () => {
-    const now = Date.now(), w = wallReader.state(), gen = Lanes.mainGenRow()
-    const inputs = registry.inputs({ queuedJoey: Lanes.LANES_ON ? Lanes.mainQueuedJoey() : 0, lanes: Lanes.LANES_ON ? Lanes.runningLanes() : [],
-      wall: w?.walled ? { walled: true, until: w.resets_at, kind: w.kind } : null })
-    const sid = registry.mainSessionId() ?? gen?.session_id ?? null
-    if (gen?.session_id === sid && gen?.state === 'in_turn') {
-      const tool = gen.tool_open
-      inputs.turn = { turn_started_at: gen.ts, subagents: 0, tool: tool ? { name: tool, started_at: gen.ts } : null }
+afterLaneBoot(() => {
+  // Main and lane journals have retired their old offers. Include claims with no journal row.
+  if (onsen?.cfg.record && !Lanes.lanesStartup) itemClaims?.cutUnfinished(Lanes.reviewClaims())
+  connectorReady = true
+  if (ROAMER) { if (takeMode?.canReceive) itemPeek!.reset() }
+  else if (Lanes.LANES_ON) void takeMode?.probe()
+  if (!INBOX_ONLY && !ROAMER && (Lanes.LANES_ON || onsen?.cfg.record)) registry.start()
+  // With reporting disabled, the local health and MCP views still use the registry and the same verdict rules.
+  if (onsen && !onsen.cfg.record && !INBOX_ONLY && !ROAMER) {
+    if (Lanes.LANES_ON) Lanes.observeLanes({ mainEvent: watchHook })
+    refreshStandalone = () => {
+      const now = Date.now(), w = wallReader.state(), gen = Lanes.mainGenRow()
+      const inputs = registry.inputs({ queuedJoey: Lanes.LANES_ON ? Lanes.mainQueuedJoey() : 0, lanes: Lanes.LANES_ON ? Lanes.runningLanes() : [],
+        wall: w?.walled ? { walled: true, until: w.resets_at, kind: w.kind } : null })
+      const sid = registry.mainSessionId() ?? gen?.session_id ?? null
+      if (gen?.session_id === sid && gen?.state === 'in_turn') {
+        const tool = gen.tool_open
+        inputs.turn = { turn_started_at: gen.ts, subagents: 0, tool: tool ? { name: tool, started_at: gen.ts } : null }
+      }
+      const f: RecordFacts = { now, session_id: sid, backgroundAgents: () => backgroundAgents(sid), backgroundReason: () => background.unavailable,
+        since: (key, value) => watchSince.at(key, value, now), queue: Lanes.LANES_ON ? Lanes.mainQueueCounts(true, queuePriority()) : null }
+      localWatchRecord = programRecord(OnsenStatus.statusOf(inputs), f)
+      updateWatchVerdict(localWatchRecord, f)
     }
-    const f: RecordFacts = { now, session_id: sid, backgroundAgents: () => backgroundAgents(sid), backgroundReason: () => background.unavailable,
-      since: (key, value) => watchSince.at(key, value, now), queue: Lanes.LANES_ON ? Lanes.mainQueueCounts(true, queuePriority()) : null }
-    localWatchRecord = programRecord(OnsenStatus.statusOf(inputs), f)
-    updateWatchVerdict(localWatchRecord, f)
+    setInterval(refreshStandalone, 15_000).unref()
   }
-  setInterval(refreshStandalone, 15_000).unref()
-}
-// The inbox daemon and a non-reporting Telegram daemon have no status watch.
-// Read only while verified peer notifications await intake, including on send.
-if (!Lanes.LANES_ON && (INBOX_ONLY || !onsen?.cfg.record)) {
-  peerWatch = new OnsenStatus.TurnWatch({ dir: () => TRANSCRIPT_DIR, session: () => registry.mainSessionId(),
-    facts: new OnsenStatus.DeliveryFacts({ agent: ONSEN_AGENT, sink: () => {} }), joey: () => null,
-    changed: () => {}, peerTaken: peerDeliveries.taken })
-  setInterval(() => { if (peerDeliveries.awaitingIntake()) peerWatch?.tick() }, 250).unref()
-}
-if (onsen?.cfg.record) startOnsenStatus(onsen)
+  // The inbox daemon and a non-reporting Telegram daemon have no status watch.
+  // Read only while verified peer notifications await intake, including on send.
+  if (!Lanes.LANES_ON && (INBOX_ONLY || !onsen?.cfg.record)) {
+    peerWatch = new OnsenStatus.TurnWatch({ dir: () => TRANSCRIPT_DIR, session: () => registry.mainSessionId(),
+      facts: new OnsenStatus.DeliveryFacts({ agent: ONSEN_AGENT, sink: () => {} }), joey: () => null,
+      changed: () => {}, peerTaken: peerDeliveries.taken })
+    setInterval(() => { if (peerDeliveries.awaitingIntake()) peerWatch?.tick() }, 250).unref()
+  }
+  if (onsen?.cfg.record) startOnsenStatus(onsen)
+})
 function startOnsenStatus(onsen: Onsen.OnsenClient): void {
   if (ROAMER) registry.start()
   // WO-175 (ONSEN_CALL_STATE, on unless 0; lanes on): the Calls this agent received (the call id its pulled item carries, Onsen 0.24.1), their moments
@@ -5527,6 +5572,7 @@ async function personArrived(it: { peer_message_id?: string | null; sender?: str
   if (personBusy.has(own) || (!edit && personBusy.has(key))) return { code: 409, json: { busy: true } }
   const busy = edit ? [own] : [own, key]
   for (const b of busy) personBusy.add(b)
+  let released = false
   try {
     const sender = it.item?.from ?? it.sender ?? p.from
     const senderKind = it.item?.kind === 'message' ? it.item.from_kind : p.from_kind ?? (sender ? await dmNames.kindOf(sender) : null)
@@ -5549,6 +5595,11 @@ async function personArrived(it: { peer_message_id?: string | null; sender?: str
       return { code: 200, json: { delivered: true } }
     }
     log('info', `onsen inbound: person_message ${p.message_id} (${shown}) received from the inbox`)
+    // A taken message returned after a cut can revisit intake. Only a new message
+    // from the person who cleared can release the queue, never the replay.
+    if (watchStarts.quiet && !author && !inboundStore.isDone(key) && (!it.item || personMessage(it.item)) && telegramCommand(String(p.text ?? ''))?.name !== '/clear') {
+      released = watchStarts.personArrived(sender || (c.user_id ? 'tg:' + c.user_id : ''), String(p.message_id))
+    }
     // WO-197 segment 2 (CONTRACT §7d 「指令」; sonn's ruling 7): a connector runs a person's slash command itself (the bridge's kind command, or a page
     // message whose text is one), with today's handler; one it does not know goes on as a message
     const thread = CONNECTOR ? await connectorThreadOf(p, c, chat) : undefined
@@ -5600,7 +5651,14 @@ async function personArrived(it: { peer_message_id?: string | null; sender?: str
     if (!await finishInbound(f, 'onsen', undefined, [key, own])) inboundStore.finish([key, own])
     log('info', `onsen inbound: ${shown} handed to the ${Lanes.LANES_ON ? 'router' : 'session(s)'}`)
     return { code: 200, json: { delivered: true } }
-  } finally { for (const b of busy) personBusy.delete(b) }
+  } finally {
+    for (const b of busy) personBusy.delete(b)
+    // A command or a message routed to a lane may not itself enqueue a main item.
+    if (released) {
+      if (Lanes.LANES_ON) Lanes.resumeAfterClear()
+      else void drainPendingIfLive()
+    }
+  }
 }
 /** WO-194: a Telegram message's facts from its person_message alone (the arrival's were not kept): the restoration table of the ticket. What Onsen does
  *  not carry is missing (reply_to_user_id, forward_origin and forward_from_id, attachment_origin, a voice note's caption) and the sender's name is
@@ -5824,6 +5882,26 @@ async function routeInboxItem(row: InboxItem, change?: 'edited' | 'version'): Pr
   const suppliedKind = row.payload.from_kind ?? row.from_kind
   const kind = row.kind === 'message' && suppliedKind == null ? await dmNames.kindOf(row.from) : suppliedKind
   const item = itemRef(row, kind)
+  if (!ROAMER && row.reason === 'cut' && row.state === 'waiting') {
+    const prior = itemClaims!.cutBinding(row.id)
+    // An active main person delivery already settles its original claim at Stop.
+    if (prior && !(prior.session === 'main' && personMessage(item))) {
+      if (row.version <= prior.version) return
+      const ended = prior.ended || (prior.session !== 'main' && Lanes.cutLaneEnded(row.id, prior.turn))
+      const call = ended && prior.call && prior.call === row.call_id ? prior.call : undefined
+      const result = call ? Lanes.cutReceipt(row.id, call) : undefined
+      const remote = call ? await onsen!.receiptCallState(call) : undefined
+      if (call && !remote) throw new Error('could not check cut Call ' + call)
+      const { given, gone } = await itemReceiver!.receive([item], false, 'retake')
+      if (!given.has(row.id)) {
+        if (!gone.has(row.id)) throw new Error('could not retake cut Item ' + row.id)
+        return
+      }
+      if (ended || prior.ended) itemClaims!.finishRetake(row.id, result, remote?.hasResult || remote?.final)
+      else itemClaims!.report(row.id, 'in_session')
+      return
+    }
+  }
   if (change) {
     Lanes.updateWaitingItem(item, change === 'edited' ? { content: String(row.payload.text ?? ''), at: row.updated_at } : undefined)
     return
@@ -6012,7 +6090,7 @@ async function controlPulled(it: PullItem): Promise<HandResult> {
   }
   log('warn', `onsen inbox: item ${it.seq} (action_control) action ${c.action_id} ${c.option_id}: not handed over (${why}); acked, nothing pressed, the Action is cancelled`)
   if (onsenReq) {
-    inboxActions ??= new Onsen.OnsenActions({ req: onsenReq, log })
+    inboxActions ??= new Onsen.OnsenActions({ req: onsenReq, log, onRetry: noteOnsenRetry })
     inboxActions.cancel(inboxActions.adopt(c.action_id, c.version), 'daemon could not apply')
   }
   return 'undelivered'
@@ -6023,6 +6101,13 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
   try {
     if (!req.url) { res.writeHead(404).end('not found'); return }
     const u = new URL(req.url, `http://${HTTP_HOST}:${HTTP_PORT}`)
+
+    // stopLanes turns LANES_ON off immediately. Refuse new work before the
+    // lanes-off fallbacks, including reports the inbox can safely retry.
+    if (shuttingDown || (!Lanes.LANES_ON && Lanes.lanesStartup === 'failed' && u.pathname === '/lanes/outbound')) {
+      Lanes.refuseLanesRequest(res)
+      return
+    }
 
     if (!INBOX_ONLY && (u.pathname === '/watch' || u.pathname === '/watch/wait')) {
       await watchHttp(req, res, u, watchTool, mcpToken)
@@ -6056,6 +6141,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
       const body = {
         ok: true,
         plugin: 'telegram-http',
+        ...(!INBOX_ONLY ? {state_dir:STATE_DIR} : {}),
         version: versionInfo()?.version ?? null,
         commit: versionInfo()?.commit ?? null,
         behind_origin: versionInfo()?.behind ?? null,
@@ -6096,7 +6182,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
         usage_wall: (() => { const w = wallReader.state(); return w ? { walled: w.walled, episode: w.episode, key: w.key, cleared_by: w.cleared_by } : null })(),
         pid: process.pid,
         // 002: health = "the registered main is connected", not "≥1 session" (evidence #8)
-        ...(Lanes.LANES_ON ? Lanes.lanesHealth() : {}),
+        ...(Lanes.LANES_ON ? Lanes.lanesHealth() : Lanes.lanesStartup ? { lanes_on:false, lanes_state:Lanes.lanesStartup } : {}),
       }
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify(body))
@@ -6500,6 +6586,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
             log('info', `flushing ${queued.length} mem-queued notif(s) for session ${sessionId}`)
             for (const notif of queued) {
               try {
+                if (watchStarts.quiet) { persistInbound(notif); continue }
                 await boundServer.notification(notif as Parameters<Server['notification']>[0])
                 recordDelivery(notif)
               } catch (err) {

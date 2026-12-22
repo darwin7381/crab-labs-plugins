@@ -1,3 +1,4 @@
+import { mainToolUse } from './test-fixtures/main-tool.ts'
 import { appendRow, interruptRow } from './test-fixtures/turn-interrupt.ts'
 import { afterEach, expect, setSystemTime, test } from 'bun:test'
 import { mkdtempSync } from 'node:fs'
@@ -274,8 +275,9 @@ test('WO-200 offline and restored Calls are checked before a hook can pull them'
     const m = cause === 'restart' ? createMain(d.env) : d.main
     if (cause === 'restart') m.initMain()
     else expect((await m.mainEvent({ event: 'SessionStart', session_id: sid, pid: 123 })).accepted).toBe(true)
-    await m.mainEvent({ event: 'UserPromptSubmit', prompt_id: 'work', session_id: sid, pid: 123 })
-    const boundary = () => m.mainEvent({ event: 'PostToolUse', prompt_id: 'work', session_id: sid, pid: 123 })
+    const transcript = d.journal.path + '.jsonl'
+    await m.mainEvent({ event: 'UserPromptSubmit', prompt_id: 'work', session_id: sid, pid: 123, transcript_path: transcript })
+    const boundary = () => m.mainEvent({ event: 'PostToolUse', prompt_id: 'work', session_id: sid, pid: 123, ...mainToolUse(transcript) })
     expect((await boundary()).additionalContext).toBeUndefined() // lookup has no state
     expect(d.journal.get('msg', item)?.state).toBe('queued')
     d.calls.set('8', cause === 'restart' ? 'expired' : 'cancelled')
@@ -562,12 +564,13 @@ test('WO-209 one close notice groups items from the same crash by whether they h
   const d = liveMain(), told: string[] = []
   d.env.tellJoey = (text, rule) => { if (rule === 'main-cut') told.push(text) }
   d.env.genuineAfter = () => 0
-  await d.hook('SessionStart', '', { transcript_path: 'test-transcript' })
+  const transcript = d.journal.path + '.jsonl'
+  await d.hook('SessionStart', '', { transcript_path: transcript })
   const first = d.add('joey', '先到')
   await d.flush()
   await d.hook('UserPromptSubmit', 'retry', { dids: [first] })
   const late = d.add('joey', '後到')
-  await d.hook('PostToolUse', 'retry', { tool_name: 'Read' })  // evidence for first, then pulls late
+  await d.hook('PostToolUse', 'retry', { tool_name: 'Read', ...mainToolUse(transcript) })  // evidence for first, then pulls late
   for (const id of [first, late]) {
     expect(d.journal.get('msg', id)?.state).toBe('bound')
     d.journal.write('msg', id, 'bound', { cuts: 1 })
@@ -681,9 +684,9 @@ test('WO-209 (6) a bare model error waits for the item backoff and for program d
 
 test.each(['Esc', 'asked', 'clear', 'resume', 'new prompt'])('WO-209 (7) %s does not request continuation', async end => {
   const d = liveMain()
-  await d.hook('UserPromptSubmit', 'old')
+  const path = d.journal.path + '.jsonl'
+  await d.hook('UserPromptSubmit', 'old', { transcript_path: path })
   if (end === 'Esc') {
-    const path = join(mkdtempSync(join(tmpdir(), 'esc-')), 'main.jsonl')
     await d.hook('PreToolUse', 'old', { transcript_path: path })
     appendRow(path, interruptRow(sid, 'old'))
     expect(d.main.checkTranscript()).toBe(true)

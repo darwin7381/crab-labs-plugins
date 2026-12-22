@@ -2,7 +2,8 @@ import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
-import { laneViewFields, viewStateRows } from './lanes-state-file.ts'
+import { laneViewFields, stateView, viewStateRows } from './lanes-state-file.ts'
+import { optionalReaderStatePath } from './lanes-store.ts'
 import { recentArchivedLanes } from './lanes-archive.ts'
 import { CHILDREN_RECENT_MS, ChildrenReader, type ChildLane } from './children-view.ts'
 import type { MainShellNotice } from './main-shell-notice.ts'
@@ -106,9 +107,19 @@ export function daemonChildren(dir: string, registry: Registry, lanes: LaneSourc
       const previous = processSince == null ? undefined : lanes.__journal()?.mainTranscripts(pid, processSince)
       return { pid, processKey: sameProcess, processSince, previous, dir: typeof path === 'string' && isAbsolute(path) && path.endsWith('.jsonl') ? dirname(path) : dir, session_id: sid, alive, since }
     },
-    lanes: () => {
+    liveLane: id => {
       const table = lanes.LANES_ON && lanes.__lanesState()?.lanes
-      const cold = recentArchivedLanes(lanesDir, new Date(Date.now() - CHILDREN_RECENT_MS).toISOString())
+      if (!table || !Object.hasOwn(table, id)) return
+      const live = lanes.runningLanes().find(r => r.id === id)
+      if (!live) return
+      const lane = stateView(table, id, laneViewFields)!
+      const runs = lanes.__journal()?.pending('run', r => r.state === 'running' && r.lane === id)
+      return childLaneOwners([lane], [live], runs ?? [], sessions)[0]
+    },
+    lanes: since => {
+      const table = lanes.LANES_ON && lanes.__lanesState()?.lanes
+      const index = lanes.__journal()?.path ?? optionalReaderStatePath(undefined,registry.o.workspace)
+      const cold = index ? recentArchivedLanes(lanesDir, new Date(Date.now() - CHILDREN_RECENT_MS).toISOString(),index) : []
       if (!table) {
         const state = stored.read(join(lanesDir, 'state.json'))
         const live = state.filter(l => l.status === 'running' && sessions.some(s => s.sessionId === l.session_id && isAlive(s.pid)))
@@ -116,7 +127,7 @@ export function daemonChildren(dir: string, registry: Registry, lanes: LaneSourc
         return childLaneOwners([...state, ...Array.from(cold).filter(l => !ids.has(l.id))], live.map(l => ({ id: l.id, since: l.last })), [], sessions)
       }
       const visible = [...viewStateRows(table, laneViewFields), ...Array.from(cold).filter(l => !Object.hasOwn(table, l.id))]
-      return childLaneOwners(visible, lanes.runningLanes(), lanes.__journal()?.childRuns(visible) ?? [], sessions)
+      return childLaneOwners(visible, lanes.runningLanes(), lanes.__journal()?.childRuns(visible, since) ?? [], sessions)
     },
     routingFile: join(lanesDir, 'routing.jsonl'),
   }, notice)

@@ -8,6 +8,7 @@
 // exist; USAGE_WALL_READ=0 turns reading off. Otherwise wallState() is null and every caller behaves exactly as before
 // WO-120. USAGE_WALL_DIR overrides the directory (tests).
 
+import { dateTimeFormat } from './intl-cache.ts'
 import { takeModeActive } from './onsen-take.ts'
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
@@ -166,8 +167,9 @@ export const CLEARED_HOW: Record<string, string> = {
 export const ALERTS_FILE = 'usage-wall-alerts.json'
 const ALERT_KEEP_MS = 14 * 24 * 3600 * 1000
 
+const taipeiClock = dateTimeFormat('en-GB', { timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hour12: false })
 export function hhmmTaipei(ms: number): string {
-  return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(ms))
+  return taipeiClock.format(new Date(ms))
 }
 
 /** Today's system-alert format (system-alert.ts sendAlert), the state's error line as the message. */

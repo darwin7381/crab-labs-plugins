@@ -3,9 +3,9 @@ import { join } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
 import { fileId } from './background-agent-history.ts'
 
-type Pending = { session_id_before: string; by: string; at: string }
+type Pending = { session_id_before: string; by: string; at: string; personMessage?: string }
 type Registration = { session_id: string; source: string | null; session_started_at: string; session_start_by: string | null }
-type State = { pid: number; pending: Pending | null; registration: Registration | null }
+type State = { pid: number; pending: Pending | null; registration: Registration | null; quiet?: { by: string; message: string } }
 
 /** Both halves of a clear live in the daemon state dir. Only the next registration of the bound main can claim it. */
 export class WatchStarts {
@@ -21,11 +21,30 @@ export class WatchStarts {
     try { writeJsonAtomic(this.file, state) } catch { /* reporting must not hold a control command */ }
   }
 
-  request(pid: number, before: string, by: string, now = Date.now()) {
+  request(pid: number, before: string, by: string, now = Date.now(), personMessage?: string) {
     if (!fileId(before) || !by || !(pid > 0)) return
-    const pending = { session_id_before: before, by, at: new Date(now).toISOString() }
-    this.save({ pid, pending, registration: this.state?.registration ?? null })
+    const pending = { session_id_before: before, by, at: new Date(now).toISOString(), personMessage }
+    this.save({ ...this.state, pid, pending, registration: this.state?.registration ?? null })
     return () => { if (this.state?.pending === pending) this.save({ ...this.state, pending: null }) }
+  }
+
+  get quiet(): boolean { return !!this.state?.quiet }
+
+  // The registry and the hook can confirm in either order. Consume the request
+  // once, so a late confirmation cannot re-arm it after the person's next message.
+  confirmed(): void {
+    const pending = this.state?.pending
+    if (!this.state || !pending?.personMessage) return
+    const quiet = { by: pending.by, message: pending.personMessage }
+    delete pending.personMessage
+    this.save({ ...this.state, quiet })
+  }
+
+  personArrived(by: string, message: string): boolean {
+    const quiet = this.state?.quiet
+    if (!this.state || !quiet || by !== quiet.by || message === quiet.message) return false
+    this.save({ ...this.state, quiet: undefined })
+    return true
   }
 
   leaving(pid: number, sid: string) {
@@ -41,7 +60,8 @@ export class WatchStarts {
     const duplicate = !pending && source === 'clear' && previous?.session_id === sid && previous.source === 'clear'
     const by = source === 'clear' && pending && pending.session_id_before !== sid && (!before || before === pending.session_id_before)
       && elapsed >= 0 && elapsed <= 120_000 ? pending.by : duplicate ? previous.session_start_by : null
-    this.save({ pid, pending: null, registration: { session_id: sid, source, session_started_at: at, session_start_by: by } })
+    if (by && pending) this.confirmed()
+    this.save({ ...this.state, pid, pending: null, registration: { session_id: sid, source, session_started_at: at, session_start_by: by } })
     return before ?? (by ? pending?.session_id_before : undefined) ?? previous?.session_id
   }
 

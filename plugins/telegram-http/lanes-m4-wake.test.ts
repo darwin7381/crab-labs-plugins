@@ -1,3 +1,5 @@
+import { mainHookFields } from './test-fixtures/main-tool.ts'
+import { stateChanges } from './lanes-retention.ts'
 // M4, the one wake rule: the main is woken iff M2 says it is idle AND M3 has something owed to the main that M1 has not done; waking IS M1 offering
 // that item. Everything else is information and rides the next offer or pull (the digest). The failures of class C (002b, 002d, 002m aid c, 002n E02,
 // inv C(4)) are played here with a stand-in main process (its hook events) and a lane script. No model, no network.
@@ -40,14 +42,14 @@ const procs: any[] = []
 afterAll(() => { schedSrv.close(); try { writeFileSync(GO, 'ok') } catch {}; for (const p of procs) { try { p.kill('SIGKILL') } catch {} } L.__setClaudeBin(restore); L.__setWallProbe(300_000); delete process.env.LANES_FLOOD_CONTROL; delete process.env.LANES_RECEIPT_STEPS })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 async function until(f: () => boolean, ms = 8000) { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (f()) return true; await sleep(20) } return f() }
-const journal = (): any[] => readFileSync(join(dir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+const journal = (): any[] => [...stateChanges(join(dir, 'lanes', 'state.db'))]
 const M = () => L.__main()
 const sid = randomUUID(), proc = Bun.spawn(['sleep', '600']); procs.push(proc)
 const g = { pid: proc.pid, mcp: `mcp-${proc.pid}` }
 writeFileSync(join(dir, 'main-expected'), sid)
 open.add(g.mcp); L.__noteMcpPid(g.mcp, g.pid)
 await L.__mainEvent({ event: 'SessionStart', pid: g.pid, session_id: sid })
-const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: g.pid, session_id: sid, ...o })
+const hook = (event: string, o: object = {}) => L.__mainEvent({ event, pid: g.pid, session_id: sid, ...mainHookFields(event, join(dir, sid + '.jsonl')), ...o })
 let np = 0, n = 0
 const P = () => `p4-${++np}`
 const mk = (from: string, text: string) => ({ id: `mesh-m4-${++n}`, source: 'mesh', from, verified: true, text, meta: {}, notif: { method: 'notifications/claude/channel', params: { content: text, meta: {} } } } as any)

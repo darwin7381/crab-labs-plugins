@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { LaneArchive, recentArchivedLanes, type SavedThread } from './lanes-archive.ts'
 import type { Lane } from './lanes.ts'
 
-test('archive offsets survive a torn tail, a second archival and deletion of the disposable index', () => {
+test('archive offsets survive a torn tail, a second archival and a restart', () => {
   const dir = mkdtempSync(join(tmpdir(), 'lane-archive-'))
   let archive = new LaneArchive(dir)
   const row: Lane = {
@@ -25,7 +25,6 @@ test('archive offsets survive a torn tail, a second archival and deletion of the
     archive = new LaneArchive(dir)
     archive.append([{ ...row, runs: 3 }])
     archive.close()
-    rmSync(join(dir, 'lanes-archive-index.sqlite'))
     archive = new LaneArchive(dir)
     expect(archive.read(row.id)).toEqual({ ...row, runs: 3 })
     expect([...archive.summaries()]).toHaveLength(1)
@@ -48,3 +47,51 @@ test('a returning thread restores its archived worker; listing and recurring his
     for (const n of Object.values(reads)) expect(n).toBeLessThanOrEqual(64 * 1024)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 }, 20000)
+
+for (const table of ['lane','thread'] as const) test('review4 2 paused '+table+' status export releases its read snapshot', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'archive-status-'))
+  const archive = new LaneArchive(dir), other = new LaneArchive(dir)
+  const db = archive['db']
+  try {
+    const ids = Array.from({length:257}, (_,n)=>String(n))
+    db.transaction(()=>{
+      for (const id of ids) db.query(`INSERT INTO ${table}(id) VALUES(?)`).run(id)
+    }).immediate()
+    const iterator: Generator<{id:string}> = table === 'lane' ? archive.summaries() : archive.threads()
+    expect(iterator.next().value?.id).toBe('0')
+    await Promise.resolve()
+    other['db'].exec('UPDATE meta SET invalid=invalid+1')
+    db.exec('UPDATE meta SET invalid=invalid+1')
+    expect(Array.from(iterator, row=>row.id)).toEqual(ids.sort().slice(1))
+    expect(db.query('SELECT invalid FROM meta').get()).toEqual({invalid:2})
+  } finally { other.close(); archive.close(); rmSync(dir,{recursive:true,force:true}) }
+})
+
+for (const table of ['lane','thread'] as const) test('review5 12 compact during '+table+' status pagination preserves all IDs exactly once', () => {
+  const dir = mkdtempSync(join(tmpdir(),'archive-compact-')), archive = new LaneArchive(dir)
+  try {
+    const rows = Array.from({length:257},(_,n)=>({id:'w'+n,thread:'t'+n,n,kind:'worker',last:'now'} as Lane))
+    const threads = new Map(rows.map(l=>[l.id,{value:{id:l.thread,lane:l.id,peer:'desk'}} as SavedThread]))
+    archive.append(rows,threads)
+    const iterator = table==='lane' ? archive.summaries() : archive.threads('desk')
+    const first = iterator.next().value!.id
+    archive.append([rows[0]!],threads)
+    expect(archive.compact()).toBe(true)
+    const ids = [first,...Array.from(iterator as Generator<{id:string}>, r=>r.id)]
+    expect(ids.sort()).toEqual(rows.map(r=>table==='lane'?r.id:r.thread).sort())
+  } finally { archive.close(); rmSync(dir,{recursive:true,force:true}) }
+})
+
+test('review6 10 upgrade the old peer index for bounded id pages without sorting', () => {
+  const dir = mkdtempSync(join(tmpdir(),'thread-index-'))
+  let archive = new LaneArchive(dir)
+  try {
+    archive['db'].exec('DROP INDEX IF EXISTS thread_peer_id; CREATE INDEX IF NOT EXISTS thread_peer ON thread(peer)')
+    archive.close()
+    archive = new LaneArchive(dir)
+    const plan = archive['db'].query(`EXPLAIN QUERY PLAN SELECT id,lane,peer,state,stopped,stopped_at,last,key_kind,alias_of
+      FROM thread WHERE id>? AND id<=? AND peer=? ORDER BY id LIMIT 128`).all('','z','desk')
+    expect(JSON.stringify(plan)).toContain('peer=? AND id>? AND id<?')
+    expect(JSON.stringify(plan)).not.toContain('TEMP B-TREE')
+  } finally { archive.close(); rmSync(dir,{recursive:true,force:true}) }
+})

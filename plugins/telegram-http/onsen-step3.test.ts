@@ -1,3 +1,4 @@
+import { mainHookFields } from './test-fixtures/main-tool.ts'
 // Onsen step 3 (WO-143): delivery facts (delivered / seen / turn_end of Joey's messages) and the main's status, recorded through the spool. Facts only:
 // nothing here sends to Telegram or changes a delivery. A stand-in Onsen (a fake fetch), a real lanes instance in a temp dir (no model, no network), a
 // transcript written by the test (lanes off).
@@ -662,7 +663,7 @@ describe('lanes on: M1, M2 and the lane runs, read through the tap', async () =>
     expect((await L.__mainEvent({ event: 'SessionStart', pid: g.pid, session_id: sid, source: 'startup' })).accepted).toBe(true)
     return g
   }
-  const hook = (g: { pid: number; sid: string }, event: string, o: object = {}) => L.__mainEvent({ event, pid: g.pid, session_id: g.sid, ...o })
+  const hook = (g: { pid: number; sid: string }, event: string, o: object = {}) => L.__mainEvent({ event, pid: g.pid, session_id: g.sid, ...mainHookFields(event, join(dir, g.sid + '.jsonl')), ...o })
   async function joey(id: number, user = JOEY) {
     const meta = { chat_id: JOEY, message_id: String(id), user: 'joey_lab', user_id: user }
     await L.routeEvent({ id: `tg-${JOEY}-${id}`, source: 'telegram', from: 'joey', text: `訊息 ${id}`, meta, verified: true,

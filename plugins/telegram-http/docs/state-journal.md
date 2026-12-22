@@ -1,3 +1,5 @@
+> **已被取代。** 現行儲存格式、開機、搬家和歷史查詢請見 [state-store.md](state-store.md)。以下保留舊版設計與業務規則供查考。
+
 # The lanes state journal, and the hooks a slot must carry
 
 Lanes mode (`GENESIS_LANES=1`) runs on five mechanisms with explicit state. One writer keeps all of it: the tg daemon (telegram-http, not
@@ -131,8 +133,9 @@ How items move:
   the idle gen that got it twice: it is never written to that gen a third time.
 - **Bind.** At the first hook event with a new `prompt_id`, the daemon binds to that turn every item offered to this gen, plus any queued item the
   prompt names (`did="..."`).
-- **Pull.** A busy gen is never offered anything. At its next PostToolUse, or at its Stop, every queued item is bound to the running prompt and
-  handed over in the hook's output.
+- **Pull.** A busy gen takes eligible queued items at its next verified PostToolUse or at Stop. The daemon matches the full tool ID against
+  an assistant `tool_use` in the registered main transcript before binding queued items to the running prompt. An unverified call leaves them
+  queued. See [the check, log fields and Nestor's incident timeline](main-tool-pull.md).
 
 Fields:
 - `kind`: `joey`, `peer`, `alert`, `digest`, `handoff` or `carry`.
@@ -143,7 +146,8 @@ Fields:
 - `event`: the inbound event id, when there is one.
 - `notif`: the channel notification (`method`, `params.content`, `params.meta`). `meta.did` is the item id. An offer that carries the digest has
   `meta.did = "<item id>,<digest id>"`.
-- `gen` and `prompt_id`, while `offered` or `bound`. `via_pull: true` means the item was pulled at a tool boundary or at `Stop`.
+- `gen` and `prompt_id`, while `offered` or `bound`. `via_pull: true` records a pull at a verified tool boundary, at `Stop`, or when interrupted
+  work rides a new delivery at `UserPromptSubmit`.
 - `bound_at` (WO-201): when it was bound (what "output after it" is measured from). `received` (`stop`), `output_by`, `cuts`, `cut_by`, `fails`, `fail_retry_at`, `fail_released`: above.
 - `reason`, when the item returns to `queued`: `stop_failure:<error>`, `stop_failure_cap`, `stop_failure_released`, `gen_end`, `interrupted` (Esc, a new prompt with no Stop, or WO-201's case 4: `cut_by` says which), `interrupted_untaken` (an interrupted turn's item offered alone after `MAIN_STUCK_MS`), `session_start`
   (the same process started a new session, not a compaction, mid-turn), `stuck_unbound` (002q: offered, never bound, and the gen's stuck episode began), `offer_untaken` (002x: offered to an idle gen and not bound
@@ -623,7 +627,9 @@ The answer for a connection is kept on its socket (a keep-alive connection carri
 Another platform: every fact unknown. The macOS half is verified against recorded lsof / ps output (lanes-y-x5.test.ts), not yet on a Mac end to end.
 
 What the hook sends to `POST /lanes/main-event`:
-- always: `{event, session_id, prompt_id, pid, transcript_path, source, tool_name, error}`;
+- Main events include `{event, session_id, prompt_id, pid, transcript_path, source, tool_name, error}`.
+- PostToolUse, UserPromptSubmit and Stop include `has_agent_id` and `has_agent_type`. PostToolUse also includes `tool_use_id`.
+  These fields also accompany `{event, session_id, pid, sub: true}` on the short subagent path.
 - UserPromptSubmit: `dids`, the `did="..."` values in the prompt;
 - PostToolUse of every tool: `tool_input` (each string cut to 3000 characters; `to`, `reply_to`, `text` for reply / send_to_agent), `tool_response`
   (as text, cut to 20000) and `tool_error`. The daemon keeps the running turn's calls (the last 40) for the summary gate;

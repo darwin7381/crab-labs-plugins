@@ -1,3 +1,4 @@
+import { mainHookFields } from './test-fixtures/main-tool.ts'
 // Exercise the inbox tools, their authenticated TG routes, M3 and the real main Stop hook.
 // Only the mailbox backend and the HTTP transport are in memory.
 import { afterAll, expect, test } from 'bun:test'
@@ -32,7 +33,7 @@ L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, 
   }, joeyChatId: () => '1' } as any)
 writeFileSync(join(dir, 'main-expected'), sid)
 L.__noteMcpPid('mcp-main', pid)
-const hook = (event: string, args: object = {}) => L.__mainEvent({ event, pid, session_id: sid, ...args } as any)
+const hook = (event: string, args: object = {}) => L.__mainEvent({ event, pid, session_id: sid, ...mainHookFields(event, join(dir, sid + '.jsonl')), ...args } as any)
 await hook('SessionStart', { source: 'startup' })
 // These turns bind the named deliveries through their hook. Keep asynchronous offers out of that hand-off.
 L.__main().holdOffers(60_000)

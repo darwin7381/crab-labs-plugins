@@ -1,3 +1,5 @@
+import { mainHookFields } from './test-fixtures/main-tool.ts'
+import { stateChanges } from './lanes-retention.ts'
 // WO-181 (the plugin half) in M1 (lanes-main.ts) with the real MentionCards (onsen-mentions.ts) against a stand-in Onsen answer: the unread mentions ride
 // the main's deliveries with the digest, in the same place and the same go.
 //   1 an idle main is offered Joey's message: the block (Chiron's title, the PostCard line verbatim) rides in the digest before the message; then each post
@@ -54,7 +56,7 @@ async function startMain(): Promise<Gen> {
   await M().pump()
   return g
 }
-const hook = (g: Gen, event: string, o: object = {}) => L.__mainEvent({ event, pid: g.pid, session_id: g.sid, ...o })
+const hook = (g: Gen, event: string, o: object = {}) => L.__mainEvent({ event, pid: g.pid, session_id: g.sid, ...mainHookFields(event, join(dir, g.sid + '.jsonl')), ...o })
 let nj = 0
 async function joey(text: string): Promise<string> {
   const id = ++nj + 700, meta = { chat_id: '1', message_id: String(id), user: 'joey_lab' }
@@ -65,7 +67,7 @@ async function joey(text: string): Promise<string> {
 const state = (id: string) => M().items(r => r.id === id)[0]?.state
 const TITLE = (n: number) => `〔點名你的動態｜${n} 則。別人在你的單或你名下的串上說了什麼；只讓你知道，要看全文用 feed_open〕`
 const gets = () => calls.filter(c => c.m === 'GET').length
-const wakeLines = () => { try { return readFileSync(join(dir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(l => l.rec === 'wake').length } catch { return -1 } }
+const wakeLines = () => { try { return [...stateChanges(join(dir, 'lanes', 'state.db'))].filter(l => l.rec === 'wake').length } catch { return -1 } }
 const puts = () => calls.filter(c => c.m === 'PUT').map(c => c.path)
 let np = 0
 const P = () => `p181-${++np}`

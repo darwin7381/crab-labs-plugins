@@ -3,7 +3,7 @@
 // writes its results to --out (nothing else is touched, no daemon is asked, no network).
 //
 // The questions (the "题目") are the Onsen /wake rows (WO-147). Onsen has one row per routing.jsonl line and one per event-keyed wake line of the state journal
-// (onsen-wake.ts: "Onsen rows = routing.jsonl lines + state.jsonl event-keyed wake lines"), but the wake log only started at 09:40Z 2026-11-25 and only for the
+// (onsen-wake.ts: "Onsen rows = routing.jsonl lines + state.db event-keyed wake lines"), but the wake log only started at 09:40Z 2026-11-25 and only for the
 // agents with ONSEN_WAKE_LOG: those rows are read as written from each daemon's Onsen spool (<STATE_DIR>/onsen/spool.jsonl, k 'w': the spool IS what is posted).
 // For every earlier decision the same row is rebuilt from its routing.jsonl line / wake line with onsen-wake.ts's own functions (sourceKindOf, urgencyOf,
 // targetOf, memberStateOf) and the moment's state from the journal (M2 `main` lines, M1 `msg` offers) and the Onsen status lines (k 's'). Where both exist the
@@ -12,6 +12,7 @@
 // Each row then becomes a phase-2 item (the fields a sender writes: kind, urgency as the sender would fill it, no_reply, sender, refs) and a state (member,
 // main_offered, owner, gate, worker_topics), and decideWake answers. Usage:
 //   bun tools/wake-replay.ts --since 2026-11-24T00:00:00Z --out <dir>
+import { stateChanges } from '../lanes-retention.ts'
 import { fileLines, journalFiles } from '../journal-files.ts'
 import { readFileSync, readdirSync, existsSync, writeFileSync, mkdirSync, statSync } from 'fs'
 import { homedir } from 'os'
@@ -107,10 +108,10 @@ for (const a of agents()) {
       try { const r = JSON.parse(text); if (ms(r.ts) >= ms(SINCE)) route.push(r) } catch {}
     }
   }
-  const journal = jsonl(join(a.stateDir, 'lanes', 'state.jsonl'))
+  const journal = () => stateChanges(join(a.stateDir, 'lanes', 'state.db'))
   const spool = [...jsonl(join(a.stateDir, 'onsen', 'spool.1.jsonl')), ...jsonl(join(a.stateDir, 'onsen', 'spool.jsonl'))]
   const lanes = (() => { try { return JSON.parse(readFileSync(join(a.ws, '.lanes', 'state.json'), 'utf8')).lanes ?? {} } catch { return {} } })()
-  const noJournal = !existsSync(join(a.stateDir, 'lanes', 'state.jsonl'))     // no Telegram daemon here (social-writer): M2 and M1 cannot be rebuilt
+  const noJournal = !existsSync(join(a.stateDir, 'lanes', 'state.db'))     // no Telegram daemon here (social-writer): M2 and M1 cannot be rebuilt
   const routerPath = join(a.ws, '.lanes', 'router.json')
   const agentRouter = existsSync(routerPath) ? (() => { try { return JSON.parse(readFileSync(routerPath, 'utf8')) } catch { return null } })() : null
   const agentRules = agentRouter ? legacyAgentRules(agentRouter, FLEET_ROUTER) : []
@@ -120,7 +121,7 @@ for (const a of agents()) {
   const offers: { t: number; id: string; state: string }[] = []
   const evInfo = new Map<string, J>()             // event id → what the journal knows (its record, a run's ev, an M1 item's meta)
   const msgIds = new Set<string>()
-  for (const l of journal) {
+  for (const l of journal()) {
     const t = ms(l.ts)
     if (l.rec === 'main' && l.state) m2.push({ t, state: String(l.state) })
     else if (l.rec === 'msg') {
@@ -205,7 +206,7 @@ for (const a of agents()) {
   }
 
   // ---------------------------------------------------------------- event-keyed wake lines of the state journal (the hand-over decisions)
-  for (const l of journal) {
+  for (const l of journal()) {
     if (l.rec !== 'wake' || ms(l.ts) < ms(SINCE)) continue
     const id = String(l.id ?? '')
     if (!id || msgIds.has(id) || id.startsWith('m-')) continue                          // an M1 item's own line: the delivery of a decision recorded already

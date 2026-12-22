@@ -1,31 +1,12 @@
 import { expect, test } from 'bun:test'
-import { dirname, join } from 'node:path'
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { CompletedRows } from './lanes-completed.ts'
 import { Journal } from './lanes-state.ts'
 import { createEvents } from './lanes-events.ts'
 import { createMain, type MainEnv } from './lanes-main.ts'
 
 const file = () => join(mkdtempSync(join(tmpdir(), 'journal-fold-')), 'state.jsonl')
-
-test('scratch database stays linked as writes exceed the 1 MiB page cache', () => {
-  const rows = new CompletedRows()
-  const path = rows['db'].filename
-  try {
-    const ts = new Date().toISOString(), text = 'x'.repeat(500)
-    rows.replay(() => {
-      for (let n = 1; n <= 20_000; n++) {
-        rows.stage({ rec: 'event', id: String(n), n, state: 'open', ts, created: ts, version: 1, text })
-      }
-      return 20_000
-    })
-    expect(statSync(dirname(path)).mode & 0o777).toBe(0o700)
-    expect(statSync(path).size).toBeGreaterThan(1024 * 1024)
-    expect(rows.take('event', '1')?.text).toBe(text)
-  } finally { rows.close() }
-  expect(existsSync(dirname(path))).toBe(false)
-})
 
 test('main delivery startup and live completions bound both RSS and the JS heap', () => {
   const root = mkdtempSync(join(tmpdir(), 'journal-heap-'))
@@ -176,4 +157,118 @@ test('event lookups reach old rows after replay while general inspections bound 
     expect(byRef('btcc:99')).toEqual(['first'])
     expect(byRef('wait:43')).toEqual(['live'])
   } finally { journal.close() }
+})
+
+test('child observations read bodies only for recent exits and refresh only changed lane headers', () => {
+  let now = 1000
+  const j = new Journal(file(), () => now)
+  try {
+    const lanes = Array.from({ length: 2000 }, (_, i) => ({ id: String(i) }))
+    for (const { id } of lanes) j.write('run', id, 'exited', { lane: id, run: id, ev: { text: 'old' } })
+    now = 3000
+    j.write('run', 'new', 'exited', { lane: '0', run: 'new', ev: { text: 'fresh' } })
+    const c = j['store']!, header = c.lastRunHead.bind(c), body = c.lastRun.bind(c)
+    let heads = 0, bodies = 0
+    c.lastRunHead = id => { heads++; return header(id) }
+    c.lastRun = id => { bodies++; return body(id) }
+    const read = () => [...j.childRuns(lanes, 2000)]
+    expect(read()).toHaveLength(2000)
+    expect(bodies).toBe(1)
+    heads = bodies = 0
+    expect(read()[0]).toMatchObject({ run: 'new', ev: { text: 'fresh' } })
+    expect([heads, bodies]).toEqual([0, 1])
+    j.write('run', 'new', 'exited', { lane: '1' })
+    expect(read().slice(0, 2).map(r => r.run)).toEqual(['0', 'new'])
+    expect([heads, bodies]).toEqual([2, 2])
+    j.write('run', 'new', 'queued', { run: null })
+    expect(read()[1]?.run).toBe('1')
+    expect([heads, bodies]).toEqual([3, 2])
+    expect([...j.childRuns(lanes.slice(0, 1), Infinity)]).toHaveLength(1)
+    expect(j['runHeads'].size).toBe(1)
+  } finally { j.close() }
+})
+
+test('notifications, receipts and peer quotes seek their own evidence, including after reopen', () => {
+  const j = new Journal(file())
+  try {
+    const line = { kind: 'joey', state: 'met', subject: 'key', met_at: '2026-01-01' }
+    for (let i = 0; i < 2000; i++) j.write('event', String(i), 'closed', { thread: 't', obligations: [
+      line, { kind: 'receipt', run_id: String(i), state: 'met' },
+      { kind: 'peer', owner: 'main', state: 'met', to: 'peer', req: String(i) },
+    ] })
+    j.write('event', 'older', 'closed', { obligations: [{ ...line, met_at: '2025-01-01' }] })
+    j.write('event', 'ignored', 'closed', { class: 'joey', obligations: [line] })
+    const latest = () => j.rows('event', undefined, { matter: 'key' }).map(r => r.id)
+    expect(latest()).toEqual(['1999'])
+    const c = j['store']!, scan = c.scan.bind(c)
+    let decoded = 0
+    c.scan = function* (...args) { for (const r of scan(...args)) { decoded++; yield r } }
+    expect(createEvents(j).receiptMet('42')?.id).toBe('42')
+    expect(j.rows('event', undefined, { reference: 'peer-quote:["peer","42"]' }).map(r => r.id)).toEqual(['42'])
+    expect(j.rows('event', undefined, { reference: 'open-peer:peer' })).toHaveLength(0)
+    expect(decoded).toBe(2)
+    j.write('event', '1999', 'open', { obligations: [] })
+    expect(latest()).toEqual(['1998'])
+    j.write('event', '42', 'closed', { obligations: null })
+    expect(createEvents(j).receiptMet('42')).toBeUndefined()
+    expect(j.rows('event', undefined, { reference: 'peer-quote:["peer","42"]' })).toHaveLength(0)
+  } finally { j.close() }
+})
+
+test('digest and time range skip old, hidden and already delivered events without losing creation order', () => {
+  let now = 1000
+  const j = new Journal(file(), () => now)
+  try {
+    const versions: Record<string, number> = {}
+    for (let i = 0; i < 1500; i++) {
+      j.write('event', 'old' + i, 'closed')
+      versions['old' + i] = 1
+      j.write('event', 'hidden' + i, 'closed', { owner: 'main' })
+    }
+    j.write('msg', 'digest', 'done', { kind: 'digest', events: versions })
+    now = 3000
+    j.write('event', 'active', 'open')
+    j.write('event', 'new', 'closed')
+    now = 4000
+    j.write('event', 'old1', 'closed')
+    const c = j['store']!, db = c['db'], prepare = db.prepare.bind(db)
+    const plans: string[] = []
+    db.prepare = ((sql: string) => {
+      if (sql.startsWith('SELECT id,rec')) {
+        const plan = prepare('EXPLAIN QUERY PLAN ' + sql)
+        try { plans.push(...plan.all().map((r: any) => r.detail)) } finally { plan.finalize() }
+      }
+      return prepare(sql)
+    }) as typeof db.prepare
+    const visible = () => [...j.unseenEvents('digest')].map(r => r.id)
+    expect(visible()).toEqual(['old1', 'active', 'new'])
+    expect(j.rows('event', undefined, { since: 3000 }).map(r => r.id)).toEqual(['old1', 'active', 'new'])
+    expect(plans.join(' ')).toContain('digest_news')
+    expect(plans.join(' ')).toContain('by_time')
+    expect(plans.join(' ')).not.toContain('SCAN finished')
+    j.write('msg', 'digest', 'done', { events: { ...versions, old1: 2, new: 1 } })
+    expect(visible()).toEqual(['active'])
+    j.write('event', 'hidden0', 'closed', { owner: 'lane' })
+    expect(visible()).toEqual(['hidden0', 'active'])
+    j.write('msg', 'digest', 'queued')
+    expect(visible()).toHaveLength(1503)
+  } finally { j.close() }
+})
+
+test('long threads, reused lanes and decided proposals only load the tail used in live views', () => {
+  const j = new Journal(file())
+  try {
+    for (let i = 0; i < 1200; i++) {
+      j.write('event', String(i), 'closed', { thread: 't', lane: 'l', from: i > 300 ? 'main' : 'peer',
+        owner: i > 600 ? 'main' : 'lane', proposals: [{ id: 'p' + i, decision: 'accept' }] })
+    }
+    j.write('event', 'old-open', 'open', { thread: 't', from: 'peer', proposals: [{ id: 'open' }] })
+    const summary = j.rows('event', undefined, { reference: 'summary:t', tail: 12 })
+    expect(summary).toHaveLength(13)
+    expect(summary.slice(-12).map(r => r.id)).toEqual([...Array.from({ length: 11 }, (_, i) => String(590 + i)), 'old-open'])
+    expect(j.rows('event', undefined, { lane: 'l', tail: 3 }).map(r => r.id)).toEqual(['1197', '1198', '1199'])
+    expect(j.rows('event', undefined, { reference: 'sender:t', tail: 1 }).map(r => r.id)).toEqual(['300', 'old-open'])
+    expect(j.rows('event', undefined, 'openProposals').map(r => r.id)).toEqual(['old-open'])
+    expect(j.rows('event', undefined, { reference: 'proposal:p14' }).map(r => r.id)).toEqual(['14'])
+  } finally { j.close() }
 })

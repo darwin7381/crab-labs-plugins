@@ -155,7 +155,7 @@ plugins/telegram-http/onsen-status.ts::if (this.last?.id === this.turn.prompt) t
 plugins/telegram-http/onsen-status.ts::...(by ? { by } : {}), ...(detail && Object.keys(detail).length ? { detail } : {}), ...turnFields(turn) })
 plugins/telegram-http/server.ts::turn_id: String(extra.turn_id).slice(0, 120)
 plugins/telegram-http/lanes.ts::if (p === '/lanes/turn' && req.method === 'GET')
-plugins/telegram-http/lanes-main.ts::const mayOffer = () => (g.state === 'idle' || g.state === 'walled') && (probe || (wall.active ? (wall.person || own()) : canTake(g)))
+plugins/telegram-http/lanes-main.ts::const mayOffer = () => !E.clearQuiet?.() && (g.state === 'idle' || g.state === 'walled') && (probe || (wall.active ? (wall.person || own()) : canTake(g)))
 plugins/telegram-http/lanes.ts::memberState: memberNow,
 plugins/telegram-http/screen-judge-jev.ts::export function contradiction(
 plugins/telegram-http/onsen-wake.ts::row.decided_by === 'new' && isUrgency(row.wake_urgency)
@@ -204,13 +204,13 @@ plugins/telegram-http/onsen-first.ts::export const NOT_TAKEN = 'Onsen 沒收下�
 plugins/telegram-http/onsen-first.ts::const r = await this.o.request('GET', '/v1/meta', undefined, 5_000)
 plugins/telegram-http/onsen-client.ts::recordDeliveryReport(messageId: number, body: DeliveryReportLine['body']): boolean {
 plugins/telegram-http/onsen-client.ts::const r = await this.post(`/messages/${encodeURIComponent(String(mid))}/delivery`, body, cred)
-plugins/telegram-http/lanes.ts::if ((e as any)?.heldInOnsen === true) { if (held) held.said = String((e as Error).message)
+plugins/telegram-http/lanes.ts::if ((e as any)?.heldInOnsen === true) {
 plugins/telegram-http/onsen-inbound.ts::export const heldText = (agent: string): string => `Onsen 現在連不上，這一則還沒交給 ${agent}；連上會自動補交，不用重傳。`
 plugins/telegram-http/onsen-inbound.ts::export function inboundOn(value: string | undefined, agent: string): boolean {
 plugins/telegram-http/onsen-inbound.ts::const r = await this.o.request('POST', isEvent(job) ? '/events' : '/messages', isEvent(job) ? job.event : job.item, this.o.tryMs ?? TRY_MS)
 plugins/telegram-http/server.ts::ONSEN_INBOUND: fleetConfigApplied.includes('ONSEN_INBOUND') ? undefined : process.env.ONSEN_INBOUND
 plugins/telegram-http/roamer-telegram.ts::await h.finishInbound(this.inboundFacts(ctx, text, image, attachment, attachmentFromReply, voiceTranscript, inTopic), { imagePath, imageError })
-plugins/telegram-http/server.ts::if (it.kind === 'person_message' || it.kind === 'person_edit') return personPulled(it, again)
+plugins/telegram-http/server.ts::if (it.kind === 'person_message' || it.kind === 'person_edit' || it.kind === 'member_control') return personPulled(it, again)
 plugins/telegram-http/server.ts::const r = await fetch(`http://127.0.0.1:${port}/onsen/person`
 plugins/telegram-http/server.ts::if (!INBOX_ONLY && u.pathname === '/onsen/person' && req.method === 'POST') {
 plugins/telegram-http/server.ts::await deliverFormAnswer(fi, it.item?.main || !await onsenInboundNow() ? 'main' : 'rules', [String(p.message_id)]
@@ -432,7 +432,7 @@ plugins/telegram-http/run-log-dir.ts::export function runLogDir
 plugins/telegram-http/lanes-hooks/main-answered-gate.py::def log_dir_for
 # 1.59.37 (Epeius #202460): a wall-cut turn's digest does not count its cards as told
 plugins/telegram-http/lanes.ts::function cardsUntold
-plugins/telegram-http/lanes-main.ts::E.wallCut?.(back)
+plugins/telegram-http/lanes-main.ts::E.wallCut?.(back
 # 1.59.38 (Chiron #202633): a same-process same-session SessionStart startup inside a turn is not a cut
 # 1.59.39 (Joey TG 8829): one launcher builds every agent's claude launch from its manifest
 plugins/telegram-http/fleet-launch.ts::export function
@@ -445,7 +445,7 @@ plugins/telegram-http/lanes-main.ts::if (ev === 'SessionStart' && !b.sub) return
 # 1.59.46-p1 (Joey TG 9392, 12-12): a usage wall never holds or paces what a person types to an agent
 plugins/telegram-http/lanes-main.ts::function personNow(r: Row, g = currentGen()): boolean {
 plugins/telegram-http/lanes-main.ts::if (personNow(r, g)) return true
-plugins/telegram-http/lanes-main.ts::void pump(kind === 'joey' ? 'own' : 'person')
+plugins/telegram-http/lanes-main.ts::void pump(kind === 'joey' || countdown() ? 'own' : 'person')
 plugins/telegram-http/lanes-main.ts::wall_gen: g.id
 plugins/telegram-http/lanes.ts::personTarget(ev, g.state, true, offered)
 plugins/telegram-http/usage-wall.ts::你打給它的訊息照樣直接送進去，不會被扣

@@ -11,12 +11,13 @@ import { ImmutableReceiptError, receiptMismatch, type ClaimStore, type HeldCall,
 const intermediate = new Set<Outcome>(['in_session', 'owed', 'background', 'stuck', 'deferred'])
 const week = 7 * 86400_000
 type Claim = {
-  claim_id: string; taken_at: string; offer_version?: number; session_id?: string; in_session_at?: string; last_outcome?: Outcome
+  claim_id: string; taken_at: string; offer_version?: number; taken_version?: number; session_id?: string; in_session_at?: string; last_outcome?: Outcome
   mail_id?: string; mailText?: string
   turn?: string; registry_session?: string; conversation?: string; message_id?: string; replies?: string[]
   context?: string; read_mail?: string
   peerResultKeyFree?: true; alertCall?: true
   awaitingReceipt?: true // The turn ended. A later receipt can now complete this same claim.
+  cutPending?: true // An earlier daemon queued the new cut version while still holding this expired binding.
   pendingSwitch?: 'control' | 'command'; scheduled?: boolean; run_id?: string; call_id?: string; handback?: true; forMain?: true; intakeAt?: string; target?: ReceivingTarget
   stop?: { turn: string; at: number }
 }
@@ -26,7 +27,7 @@ function sameState(before: ReceivingState, now: ReceivingState): boolean {
 }
 // Hooks and transcripts identify a Claude process locally. Lane events identify their lane directly.
 const localSession = (row: Claim) => row.registry_session ?? row.session_id
-type Done = { item_id: string; claim_id: string; at: number; version?: number }
+type Done = { item_id: string; claim_id: string; at: number; version?: number; replies?: string[] }
 // The Item lease can end at a handoff or Stop while its Call still belongs to this main.
 type MainCall = HeldCall & { call: string; claim?: string; turn?: string; retiredAt?: number; final?: string }
 const needsReceipt = (row: Claim): boolean => !!(row.scheduled || row.alertCall)
@@ -88,11 +89,11 @@ export class Claims implements ClaimStore {
         if (ids[i] && missing.delete(ref.onsen_item_id)) this.rows[ref.onsen_item_id]!.message_id = ids[i]
       })
     }
-    for (const msg of journal.scan('msg', 'items')) {
+    for (const id of missing) for (const msg of journal.deliveries(id)) {
       restore({ onsen_items: msg.onsen_items, person_message_ids: msg.person_message_ids })
       if (!missing.size) break
     }
-    if (missing.size) for (const run of journal.scan('run')) {
+    for (const id of missing) for (const run of journal.scan('run', { reference: 'run-item:' + id })) {
       for (const event of [run.ev, ...(run.extra ?? []), ...(run.steered ?? [])]) restore(event)
       if (!missing.size) break
     }
@@ -185,13 +186,36 @@ export class Claims implements ClaimStore {
   }
   owns(id: string, offerVersion?: number): boolean {
     const row = this.rows[id]
-    return !!row && (offerVersion === undefined || offerVersion >= (row.offer_version ?? 0)) && (!row.last_outcome || intermediate.has(row.last_outcome))
+    return !!row && !row.cutPending && (offerVersion === undefined || offerVersion >= (row.offer_version ?? 0)) && (!row.last_outcome || intermediate.has(row.last_outcome))
   }
   handbackInTurn(session: string): boolean {
     return Object.values(this.rows).some(row => row.handback && !row.awaitingReceipt && localSession(row) === session
       && (row.last_outcome === 'in_session' || row.last_outcome === 'owed'))
   }
   inSession(id: string): boolean { return !!this.rows[id]?.in_session_at }
+  cutBinding(id: string) {
+    const row = this.rows[id]
+    if (!row?.in_session_at || !row.session_id || !row.turn || !(row.cutPending || this.owns(id))) return
+    return { session: row.session_id, turn: row.turn, version: row.taken_version ?? row.offer_version ?? 0, call: row.call_id,
+      // A Stop can settle this binding while /take is in flight, even before the old report is acknowledged.
+      get ended() { return !!row.awaitingReceipt || row.last_outcome === 'completed' } }
+  }
+  recoverQueuedCut(ref: ItemRef): boolean {
+    const prior = this.cutBinding(ref.onsen_item_id)
+    if (!prior || ref.onsen_version <= prior.version || (prior.session === 'main' && !prior.ended)) return false
+    this.rows[ref.onsen_item_id]!.cutPending = true
+    this.save()
+    return true
+  }
+  finishRetake(id: string, result?: ItemResultLine['body']['result'], alreadyFiled = false): void {
+    const row = this.rows[id]
+    if (!row || !this.owns(id)) return
+    if (result && !alreadyFiled && !this.spool.hasCallResult(id, row.call_id)) {
+      const line = this.resultLine(id, row, result)
+      if (!line || !this.recordResult(line, row)) throw new Error('could not restore receipt for ' + id)
+    }
+    this.report(id, 'completed', {}, !alreadyFiled)
+  }
   blocked(): boolean { return this.spool.hasItemReports() }
   completed(id: string, offered?: InboxItem): boolean {
     if (offered?.kind === 'schedule' && this.spool.hasCallResult(id, offered.call_id ?? undefined)) return true
@@ -289,9 +313,18 @@ export class Claims implements ClaimStore {
   }
   stop(): void { for (const timer of this.timers.values()) clearTimeout(timer); this.timers.clear() }
 
-  taken(row: InboxItem, ref: ItemRef, forMain = false): void {
+  taken(row: InboxItem, ref: ItemRef, forMain = false, retake = false): void {
     const claim = row.claim!
-    if (this.rows[row.id]?.claim_id === claim.id) return
+    const prior = this.rows[row.id]
+    if (prior?.claim_id === claim.id) return
+    if (retake && prior?.in_session_at) {
+      // The original run still reports with its original offer version. Only the lease changed.
+      this.rows[row.id] = { ...prior, claim_id: claim.id, taken_at: claim.taken_at, taken_version: row.version,
+        last_outcome: undefined, awaitingReceipt: undefined, cutPending: undefined }
+      this.rememberMainCall(row.id, this.rows[row.id]!)
+      this.save(); this.clock(row.id); this.changed()
+      return
+    }
     const message = row.message_id ?? row.payload?.message_id
     const context = messageContext(row)
     const run = row.kind === 'schedule' || row.kind === 'alert' ? runOf(Object.fromEntries(row.refs.map(r => [r.kind, r.value])), row.payload.run_id) : null
@@ -301,6 +334,7 @@ export class Claims implements ClaimStore {
       ...(row.kind === 'alert' && call && { alertCall: true }),
       ...(row.kind === 'mail' && row.mail_id && row.payload.ring !== true && row.payload.wake !== 'mail' && { mail_id: row.mail_id }),
       ...(message != null ? { message_id: String(message) } : {}), ...(context ? { context } : {}) }
+    if (ref.reason === 'cut') this.rows[row.id]!.replies = this.done.findLast(d => d.item_id === row.id)?.replies
     this.rememberMainCall(row.id, this.rows[row.id]!)
     this.save(); this.clock(row.id); this.changed()
   }
@@ -316,7 +350,9 @@ export class Claims implements ClaimStore {
   // freshly taken claims have a free slot. Commit its consumption before giving the key to an inbox.
   reservePeerResultKey(id: string, claim: string): string | undefined {
     const row = this.rows[id]
-    if (!row?.peerResultKeyFree || row.claim_id !== claim) return
+    // A terminal report stays on disk until acknowledged. Its unused key
+    // stops being available as soon as this process releases ownership.
+    if (!row?.peerResultKeyFree || row.claim_id !== claim || !this.owns(id)) return
     delete row.peerResultKeyFree
     this.save(this.connector, this.pollOffset, true)
     return peerResultKey(id, claim)
@@ -348,10 +384,14 @@ export class Claims implements ClaimStore {
   bind(id: string, session: string, turn: string, registrySession?: string, text?: string, routeNote?: string): void {
     if (!this.owns(id)) return
     const row = this.rows[id]!
-    if (row.mail_id && text !== undefined) row.mailText = text
-    Object.assign(row, { session_id: session, registry_session: registrySession, turn })
-    if (!row.in_session_at) this.report(id, 'in_session', routeNote ? { note: routeNote } : undefined)
-    else if (session === 'main' && row.call_id) { this.rememberMainCall(id, row); this.save() }
+    const binding = { session_id: session, registry_session: registrySession, turn,
+      ...(row.mail_id && text !== undefined ? { mailText: text } : {}) }
+    if (!row.in_session_at) {
+      this.report(id, 'in_session', routeNote ? { note: routeNote } : {}, true, binding)
+      return
+    }
+    Object.assign(row, binding)
+    if (session === 'main' && row.call_id) { this.rememberMainCall(id, row); this.save() }
   }
   private resultLine(id: string, row: Partial<Pick<Claim, 'claim_id' | 'call_id' | 'run_id'>>, result: ItemResultLine['body']['result']): ItemResultLine | undefined {
     const claim = row.claim_id ? { item_id: id, claim_id: row.claim_id } : undefined
@@ -507,9 +547,13 @@ export class Claims implements ClaimStore {
     this.spool.cfg.log?.('info', note + '，Item ' + id + ' 未交進對話')
     return { ...check, note }
   }
-  report(id: string, outcome: Outcome, fields: ReportFields = {}, expectReceipt = true): boolean {
-    const row = this.rows[id]
+  report(id: string, outcome: Outcome, fields: ReportFields = {}, expectReceipt = true,
+      binding?: Pick<Claim,'session_id'|'registry_session'|'turn'|'mailText'>): boolean {
     if (!this.owns(id)) return false
+    // Build the report from a candidate. The timer and final Stop must
+    // see the original claim until the spool accepts the receipt.
+    const current = this.rows[id]!
+    const row = binding ? { ...current, ...binding } : current
     // A filed receipt decides this schedule's outcome even on a cap, kill, handback or boot cut.
     // Only 'completed' waits behind the Call result in the spool. Keep the binding until turn end.
     if (!intermediate.has(outcome) && outcome !== 'completed' && this.hasScheduleReceipt(id)) {
@@ -530,6 +574,7 @@ export class Claims implements ClaimStore {
     if (awaitingReceipt || outcome === 'completed' && (row.call_id || row.run_id)) line.resultFor = { call_id: row.call_id, run_id: row.run_id }
     if (outcome === 'in_session' && row.turn) line.binding = { turn: row.turn, registry_session: row.registry_session }
     if (row.last_outcome !== outcome && !this.spool.recordItemReport(line)) throw new Error('could not spool item report for ' + id)
+    if (binding) Object.assign(current,binding)
     this.replay(line)
     this.clock(id)
     return true
@@ -573,7 +618,7 @@ export class Claims implements ClaimStore {
     if (accepted && ['completed', 'stopped', 'not_applied'].includes(body.outcome)) this.receivers.delete(id)
     if (accepted && body.outcome === 'completed' && item?.state === 'completed') {
       if (!this.done.some(d => d.claim_id === body.claim_id && d.item_id === id))
-        this.done.push({ item_id: id, claim_id: body.claim_id, at: this.now(), version: item.version })
+        this.done.push({ item_id: id, claim_id: body.claim_id, at: this.now(), version: item.version, replies: body.response_message_ids })
       for (const [sid, wait] of this.waits) {
         wait.ids = wait.ids.filter(waiting => waiting !== id)
         if (!wait.ids.length) this.waits.delete(sid)
@@ -612,7 +657,7 @@ export class Claims implements ClaimStore {
   finalStop(session: string, turn: string): void {
     let updated = false
     for (const row of Object.values(this.rows)) {
-      if (localSession(row) !== session || row.awaitingReceipt) continue
+      if (!row.in_session_at || localSession(row) !== session || row.awaitingReceipt) continue
       if (row.stop?.turn !== turn && (row.turn === turn || row.last_outcome === 'background')) { row.stop = { turn, at: this.now() }; updated = true }
     }
     if (updated) this.save()
@@ -632,7 +677,7 @@ export class Claims implements ClaimStore {
   /** A member-wide record can also establish that a stopped main departed. A transcript watcher speaks only for its own UUID. */
   statusRecord(session: string | null, member: string, background: (session: string) => number | null, settleMs: number, memberRecord = false): void {
     for (const [id, row] of Object.entries(this.rows)) {
-      if (!row.stop || !this.owns(id)) continue
+      if (!row.in_session_at || !row.stop || !this.owns(id)) continue
       if (memberRecord && !row.target && (member === 'offline' || (session && session !== localSession(row)))) {
         this.complete(id, row)
         continue

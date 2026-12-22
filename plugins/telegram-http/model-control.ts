@@ -1,4 +1,5 @@
 import { ControlWait, WaitButtonUnavailable } from './control-wait.ts'
+import { dateTimeFormat } from './intl-cache.ts'
 import { regionParts, screenActivity, screenFacts, menuOptions, type MenuOption } from './screen-status.ts'
 import type { StopCommand } from './lanes-main.ts'
 import { isClaudeCmd } from './duty-officer.ts'
@@ -37,12 +38,14 @@ export type ObservedModel = Selection & { at: number; source: 'reply' | 'command
 export type SeenModel = { pid: number; started: number | null; model: ObservedModel }
 
 const bare = (v: string) => v.trim().toLowerCase().replace(/\[1m\]$/, '')
-const taipei = (ms: number, o: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei', hourCycle: 'h23', ...o }).format(new Date(ms))
+const taipeiDay = dateTimeFormat('en-CA', { timeZone: 'Asia/Taipei', hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit' })
+const taipeiTime = dateTimeFormat('en-CA', { timeZone: 'Asia/Taipei', hourCycle: 'h23', hour: '2-digit', minute: '2-digit' })
 /** HH:MM in Taipei, with the date when it is not today's. */
 export function whenTaipei(at: number, now = Date.now()): string {
-  const day = (ms: number) => taipei(ms, { year: 'numeric', month: '2-digit', day: '2-digit' })
-  const time = taipei(at, { hour: '2-digit', minute: '2-digit' })
-  return day(at) === day(now) ? time : day(at).slice(5) + ' ' + time
+  const date = new Date(at)
+  const day = taipeiDay.format(date)
+  const time = taipeiTime.format(date)
+  return day === taipeiDay.format(new Date(now)) ? time : day.slice(5) + ' ' + time
 }
 
 /** What the picker says under its heading: the model the main is on and how that is known, and the manifest when it
@@ -164,6 +167,7 @@ export type ModelMainLookup = ModelMain | 'unidentified' | null
 
 type IO = {
   main: () => ModelMainLookup
+  clearApplied?: (typed: ModelMain) => boolean
   look: (main: ModelMain) => Promise<Snap | null>
   type: (pane: string, command: string) => Promise<void>
   key: (pane: string, ...keys: string[]) => Promise<void>
@@ -536,6 +540,9 @@ export class MainModelControl {
       for (;;) {
         const next = await capture(deadline, model !== null || command === '/clear')
         if ('reason' in next) {
+          // The file and SessionStart can arrive in either order. Either can confirm the
+          // switch in the bound TUI while the normal lookup still requires both to agree.
+          if (command === '/clear' && this.io.clearApplied?.(submittedMain)) return '✅ 主對話已清除'
           // 12-01 23:10: a /clear that had worked was reported as failed and typed a second time, because the
           // registration was between the two sessions when this looked. Wait that moment out before judging.
           if (next.state !== 'changed') {
@@ -551,7 +558,8 @@ export class MainModelControl {
         observe(next)
         const { main: now, pane: live } = next
         const same = now.sessionId === submittedMain.sessionId && now.transcript === submittedMain.transcript
-        const followingClear = command === '/clear' && now.sessionId !== submittedMain.sessionId
+        // Same proof as clearedSince, without waiting for the empty local-command-stdout.
+        if (command === '/clear' && now.sessionId !== submittedMain.sessionId) return '✅ 主對話已清除'
         description = live.description
         if (model !== null) {
           if (same && live.modelToast && freshToast(bound.pane.text, live.text, live.modelToast, command)) {
@@ -572,9 +580,9 @@ export class MainModelControl {
         } else if (effort && same && live.effortToast && live.effortToast.toLowerCase().startsWith('set effort level to ' + command.slice(8).toLowerCase()) &&
             freshToast(bound.pane.text, live.text, live.effortToast, command)) {
           return '✅ 已執行 ' + command + '：' + live.effortToast
-        } else if (command !== '/clear' || followingClear) {
+        } else if (command !== '/clear') {
           const output = controlOutput(now.transcript, now.sessionId, command, sentAt, deadline)
-          if (output !== null) return command === '/clear' ? '✅ 主對話已清除' : '✅ 已執行 ' + command + (output ? '：' + output : '')
+          if (output !== null) return '✅ 已執行 ' + command + (output ? '：' + output : '')
         }
         if (live.kind === 'synchronized') return SYNC_INPUT
         // If Esc put our queued command back into the input box instead of running it, submit it.

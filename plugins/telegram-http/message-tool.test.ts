@@ -1,3 +1,4 @@
+import { Journal } from './lanes-state.ts'
 import { expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -169,7 +170,10 @@ test('a successful send and an opened letter retain their bodies for later reads
 test('legacy run envelope and short outgoing ledger hit, a capped ledger preview and reply_to do not claim another message', async () => {
   const { root, tool } = fixture()
   mkdirSync(join(root, 'lanes'))
-  writeFileSync(join(root, 'lanes', 'state.jsonl'), JSON.stringify({ ts: at, rec: 'run', ev: { id: 'mesh-37042', btcc_msg_id: 37042, source: 'mesh', from: 'kairos', line: 'call', text: body } }) + '\n')
+  writeFileSync(join(root, 'lanes', 'state.jsonl'), JSON.stringify({ ts: at, rec: 'run', id:'r', state:'running', ev: { id: 'mesh-37042', btcc_msg_id: 37042, source: 'mesh', from: 'kairos', line: 'call', text: body } }) + '\n')
+  const journal = new Journal(join(root,'lanes/state.db'))
+  journal.load()
+  journal.close()
   const sent = (id: number, text: string) => ({ ts: at, kind: 'action', lane: 'main', text: 'send_to_agent(call) → iris：' + text, refs: { line: 'call', btcc_msg_id: id, reply_to: 333 } })
   writeFileSync(join(root, 'ledger.jsonl'), [sent(37043, '已收'), sent(37044, 'A'.repeat(300))].map(r => JSON.stringify(r)).join('\n') + '\n')
   expect(await tool.call({ id: 37042 })).toBe(output)
@@ -207,8 +211,8 @@ test('60,000 Unicode characters per part with exact remainder, and markers for n
   expect(await tool.call({ id: 37042, part: 3 })).toEndWith('\n尾')
   expect(await tool.call({ id: 37042, part: 4 })).toContain('共 3 部分')
   for (const part of [-1, 0, 1.5, '2']) expect(await tool.call({ id: 37042, part })).toContain('整數')
-  expect(peerPreview('abcdef', 3, 37042, 'call')).toBe('abc…（全文：message(37042)）')
-  expect(peerPreview('abcdef', 3, 'mail-8', 'mail')).toBe('abc…（全文：message("mail-8")）')
+  expect(peerPreview('a'.repeat(301), 'main', 37042, 'call')).toBe('a'.repeat(300)+'…（全文：message(37042)）')
+  expect(peerPreview('a'.repeat(201), 'lane', 'mail-8', 'mail')).toBe('a'.repeat(200)+'…（全文：message("mail-8")）')
   const old = '12345〔後面還有 4 字，全文見 ledger_query(handoff="ho-abcd")〕'
   expect(savedHandoffPreview(old, 3, 'ho-abcd')).toBe(handoffPreview('123456789', 3, 'ho-abcd'))
   // a cut ends on a sentence when one ends in the last fifth of the budget, and the count of what is left starts there

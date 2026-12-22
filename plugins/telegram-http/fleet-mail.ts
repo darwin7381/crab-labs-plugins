@@ -12,6 +12,7 @@
 // is whoever the credential says, never a name in the body. The wall never pushes: these tools are the
 // only way anything on it reaches an agent, and only when the agent asks.
 import { FLEET_TEXT, withOnsenFormat } from './fleet-text.ts'
+import { dateTimeFormat } from './intl-cache.ts'
 import { cardNeedsNoReply } from './mail-events.ts'
 import { mailReadTime, mailTiming, type MailClock } from './mail-deadline.ts'
 import { inFlightNote, recipientNote, type PeerGuard } from './onsen-inbox.ts'
@@ -460,7 +461,7 @@ async function runTool(name: string, args: Record<string, unknown>, deps: FleetD
       // WO-164 point 7 (Chiron 15:56Z): the recipient's state when the mail's answer carries it (onsen-inbox.ts recipientNote; nothing for other states)
       const zone = process.env.LANES_TZ || 'Asia/Taipei'
       const parsed = mailTiming({ body, sent_at: j.sent_at ?? j.created_at, sender_tz: zone }, Date.now()).body_deadline
-      const read = parsed ? `讀到期限 ${new Date(parsed.at).toLocaleTimeString('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit' })}（來自「${parsed.phrase}」）。` : ''
+      const read = parsed ? `讀到期限 ${dateTimeFormat('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit' }).format(new Date(parsed.at))}（來自「${parsed.phrase}」）。` : ''
       const opNote = read + (j.warning ? `（${j.warning}）` : '') + (j.title_truncated ? CUT_NOTE : '') + recipientNote(to, j.recipient, deps.sender) + inFlightNote(j)
       const routing = deps.sentRoutes ? `由收件端決定分流，回報後可用 message("mail-${j.id}")、mail_sent 或 watch 查。` : ''
       if (j.stored) return text(`已放進 ${to} 的信箱（#${j.id}）。${routing || '它一小時內會知道有信；讀了沒用 mail_sent 查。'}${opNote}`)
@@ -698,6 +699,12 @@ export const INBOX_TOOLS = [
 
 const has = (v: unknown) => v != null && String(v).trim() !== ''
 
+/** WO-99 (12-13): one stderr line each time an old shape is still taken, so turning A2A_LEGACY off can be judged on who would be refused
+ *  (`grep a2a-legacy` over the daemons' launchd.err.log on the three machines). The text and the recipient's name only, nothing of the message. */
+export function legacyUsed(shape: string, to: unknown): void {
+  try { console.error(`a2a-legacy ${new Date().toISOString()} shape="${shape}" to=${String(to ?? '').trim().slice(0, 40) || '-'}`) } catch { /* never fails a send */ }
+}
+
 /** send_to_agent: one tool, three lines. legacy = sessions started before WO-99 v3 are still around. */
 export async function sendToAgent(args: Record<string, unknown>, deps: FleetDeps, legacy: boolean) {
   const line = String(args.line ?? '').trim()
@@ -707,7 +714,7 @@ export async function sendToAgent(args: Record<string, unknown>, deps: FleetDeps
   if (line === 'feed' && guard != null) return text('if_no_newer_from 只適用於 call 和 mail。', true)
   if (!line) {
     // a session started before this version holds the old send_to_agent (to, text, no_reply): a call, as before
-    if (legacy && has(args.to) && has(args.text)) return sendCall(args, deps, true)
+    if (legacy && has(args.to) && has(args.text)) { legacyUsed('send_to_agent without line', args.to); return sendCall(args, deps, true) }
     return text(LINE_MISSING, true)
   }
   if (line === 'feed') {
@@ -728,7 +735,7 @@ export async function callInboxTool(name: string, args: Record<string, unknown>,
   if (name === 'send_to_agent') return sendToAgent(args, deps, legacy)
   if (RECEIVE_NAMES.includes(name)) return callTool(name, args, deps)
   if (name === DECIDE_TOOL.name || name === 'decide_later' || name === 'mailbox_card') return callTool(name, args, deps)   // WO-126 (the tool checks who calls)
-  if (legacy && (name === 'call' || name === 'send_mail' || name === 'feed_post')) return callTool(name, args, deps)
+  if (legacy && (name === 'call' || name === 'send_mail' || name === 'feed_post')) { legacyUsed(`old tool ${name}`, args.to); return callTool(name, args, deps) }
   return text(`unknown tool: ${name}`, true)
 }
 

@@ -13,7 +13,7 @@ const [port, dir, workspace, session] = process.argv.slice(2)
 const busyFile = join(dir, 'busy'), registry = join(dir, process.pid + '.json')
 let sid = randomUUID(), busy = false, queued = '', draft = '', chord = false, echo = ''
 const path = () => join(dir, sid + '.jsonl')
-const record = row => appendFileSync(path(), JSON.stringify({ ...row, sessionId: sid, timestamp: new Date().toISOString() }) + '\n')
+const record = (row, sessionId = sid) => appendFileSync(join(dir, sessionId + '.jsonl'), JSON.stringify({ ...row, sessionId, timestamp: new Date().toISOString() }) + '\n')
 const register = () => writeFileSync(registry, JSON.stringify({ pid: process.pid, sessionId: sid, cwd: workspace,
   kind: 'interactive', tmux: session, status: busy ? 'busy' : 'idle' }))
 const rule = '─'.repeat(66)
@@ -29,7 +29,13 @@ function apply(command) {
   if (command === '/clear') sid = randomUUID()
   const [name, args = ''] = command.split(' '), uuid = randomUUID()
   record({ type: 'user', uuid, message: { content: '<command-name>' + name + '</command-name>\n<command-message>' + name.slice(1) + '</command-message>\n<command-args>' + args + '</command-args>' } })
-  if (name === '/clear') record({ type: 'system', subtype: 'local_command', level: 'info', parentUuid: uuid, content: '<local-command-stdout></local-command-stdout>' })
+  if (name === '/clear') {
+    const output = { type: 'system', subtype: 'local_command', level: 'info', parentUuid: uuid, content: '<local-command-stdout></local-command-stdout>' }
+    if (existsSync(join(dir, 'late-output'))) {
+      writeFileSync(join(dir, 'applied'), String(Date.now()))
+      setTimeout(record, 3000, output, sid)
+    } else record(output)
+  }
   if (name === '/model') record({ type: 'user', parentUuid: uuid, message: { content: '<local-command-stdout>Set model to `Fable 5.2`</local-command-stdout>' } })
   echo = '❯ ' + command
   register()
@@ -37,6 +43,9 @@ function apply(command) {
 writeFileSync(path(), '')
 register()
 const client = new Client({ name: 'control-main', version: '1' }, { capabilities: {} })
+client.fallbackNotificationHandler = n => {
+  if (n.method === 'notifications/claude/channel') appendFileSync(join(dir, 'channel'), n.params.content + '\n')
+}
 await client.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:' + port + '/mcp')))
 process.stdin.setRawMode(true)
 process.stdin.setEncoding('utf8')

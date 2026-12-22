@@ -20,9 +20,9 @@ try {
       onsen_items: [{ onsen_item_id: id }], handoff_updates: [{ key: id }], btcc_msg_id: id, from: 'peer',
       call: { id }, obligations: [{ kind: 'main', state: 'met' }] }) + '\n'
     chunk += JSON.stringify({ ts, rec: 'msg', id, state: 'done', event: id, notif: { params: { content: text } } }) + '\n'
-    if (chunk.length >= 1_000_000) { appendFileSync(j.path, chunk); chunk = '' }
+    if (chunk.length >= 1_000_000) { appendFileSync(join(dir, 'state.jsonl'), chunk); chunk = '' }
   }
-  appendFileSync(j.path, chunk)
+  appendFileSync(join(dir, 'state.jsonl'), chunk)
   assert.equal(j.load(), 2 * count)
   j.write('event', 'open', 'open', { thread: 'live', obligations: [{ kind: 'main', state: 'open', what: '#123' }] })
   j.write('msg', 'pending', 'queued')
