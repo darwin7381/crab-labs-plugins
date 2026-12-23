@@ -102,7 +102,9 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
     return health?.pid === proc.pid
   })
   await ready()
-  const restart = async (whileStopped?: () => void | Promise<void>) => { proc.kill('SIGKILL'); await proc.exited; await whileStopped?.(); proc = spawn(); await ready() }
+  const restart = async (whileStopped?: (env: typeof childEnv) => void | Promise<void>) => {
+    proc.kill('SIGKILL'); await proc.exited; await whileStopped?.(childEnv); proc = spawn(); await ready()
+  }
   return { f, root, lanes, state, proc, base, journal, log, restart }
 }
 
@@ -2767,6 +2769,39 @@ test('main receipt(run_id) settles an already receipted running schedule without
   expect(d.f.calls.filter(c => c.path === '/v1/calls/19123/state')).toBeEmpty()
 }, 16000)
 
+test.each([false, true])('healthy schedule restored before its lane starts, refs.run_id included = %s', async withRunId => {
+  const thread = 'adam#t-000143', run = '11689', call = '19143'
+  const refs = { schedule: '143', run, ...(withRunId ? { run_id: run } : {}) }
+  const d = await daemon({ LANES_WAKE_DECIDE: 'adam', LANES_MAX: '0' }, 200, root => {
+    const t = { id: thread, key_kind: 'schedule', key: refs.schedule, state: 'open', lane: null, peer: null, hops: 2, tokens: 0 }
+    writeFileSync(join(root, '.lanes/state.json'), JSON.stringify({ threads: { [thread]: t } }))
+    writeFileSync(join(root, 'receipt-input.json'), JSON.stringify({ run_id: run, outcome: 'done',
+      steps: [{ step: 'Check snapshots', done: true }], summary: 'Checked snapshots.' }))
+    writeFileSync(join(root, 'release-lane'), '')
+    return scriptedLane(root)
+  })
+  d.f.scheduleCalls.set(call, { id: call, run, result: null })
+  const item = d.f.add('54143', 'schedule', { from: 'scheduler', call_id: call,
+    refs: Object.entries(refs).map(([kind, value]) => ({ kind, value })),
+    payload: { text: '[scheduled][hourly][run:11689] C2 scheduled receipt', line: 'call', run_id: run, frequency: 'high' } })
+  const runs = () => d.journal().filter(r => r.rec === 'run' && r.event === 'item-54143-v1')
+  await waitFor(() => runs().some(r => r.state === 'queued'))
+  await d.restart()
+  expect(runs().map(r => r.state)).toEqual(['queued'])
+  const ev = runs()[0]!.ev
+  expect(ev).toMatchObject({ verified: true, from: 'scheduler', tkey: { thread, key_kind: 'schedule', via: 'field' } })
+  expect(ev.refs).toEqual(refs)
+  expect(ev.thread).toBeUndefined()
+  const d2 = await daemonPost(d.base, '/lanes/route', ev)
+  expect(d2).toMatchObject({ target: 'lane', rule: 'wake:scheduled', thread })
+  expect(runs().map(r => r.state)).toEqual(['queued', 'queued'])
+  await d.restart(env => { env.LANES_MAX = '1' })
+  await waitFor(() => item.state === 'completed')
+  expect(d.f.history.filter(h => h.item_id === item.id).map(h => h.body.outcome)).toEqual(['in_session', 'completed'])
+  expect(runs().filter(r => r.state === 'running').map(r => r.lane)).toEqual([d2.lane])
+  expect(readFileSync(join(d.root, 'fixture-prompts.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1)
+}, 16000)
+
 test.each([
   ['stopped', 'new run'], ['open', 'new run'], ['closed', 'new run'],
   ['open', 'finished run with a new Call'], ['stopped', 'finished run with a new Call'],
@@ -2831,9 +2866,6 @@ test.each([
   const lanes = [a.lane, b.lane]
   if (state !== 'open') {
     expect(saved().threads[a.thread]).toMatchObject({ state: 'closed', hops: 3 })
-    expect((await route({ ...first, tkey: undefined, onsen_items: undefined })).thread).toBe(a.thread)
-    const second = d.journal().find(r => r.rec === 'run' && r.state === 'queued' && r.lane === b.lane)!.ev
-    expect((await route(second)).thread).toBe(b.thread)
     const peer = { id: 'mesh-99999', source: 'mesh', from: 'eve', verified: true, line: 'call', item_kind: 'peer_call',
       thread: a.thread, text: 'Snapshot result', no_reply: true, refs: { schedule: '88', run: '7003' } }
     expect(await route(peer)).toMatchObject({ target: state === 'stopped' ? 'ledger' : 'main', thread: a.thread })
@@ -2849,20 +2881,11 @@ test.each([
     expect(saved().threads[a.thread].state).toBe('closed')
     await d.restart()
     expect(saved().thread_keys['schedule\u000188']).toBe(b.thread)
-    expect((await route({ ...first, tkey: undefined })).thread).toBe(a.thread)
-    expect((await route({ ...first, onsen_items: undefined, id: 'mesh-bound', tkey: { ...first.tkey, thread: a.thread } })).thread).toBe(a.thread)
     for (let n = 3; n <= 50; n++) {
       const next = await run(n)
       expect(next.thread).toBe(b.thread)
       lanes.push(next.lane)
     }
-    expect((await daemonPost(d.base, '/lanes/outbound-check', { thread: b.thread, hop: 7 })).ok).toBe(false)
-    const last = d.journal().filter(r => r.rec === 'run' && r.state === 'queued').at(-1)!.ev
-    await d.restart()
-    expect((await route(last)).thread).toBe(b.thread)
-    expect((await route({ ...last, tkey: undefined })).thread).toBe(b.thread)
-    expect((await route({ ...last, tkey: undefined, onsen_items: undefined })).thread).toBe(b.thread)
-    expect(saved().threads[b.thread].stopped).toBe('hop 7 > limit 6')
   }
   expect(new Set(lanes).size).toBe(lanes.length)
   expect(Object.keys(saved().threads)).toHaveLength(state === 'open' ? 1 : 2)
@@ -2879,6 +2902,33 @@ test.each([
     expect(d.journal().filter(r => r.rec === 'run' && r.state === 'running').map(r => r.lane)).toEqual(lanes)
     expect(calls).toHaveLength(2 * lanes.length)
   }
+  // Re-routing reaches the usual receiver or thread gate. Count these attempts separately from the runs above.
+  const replay = async (ev: object, thread: string, why = 'Onsen item no longer waiting') => {
+    const decision = await route(ev)
+    expect(decision).toMatchObject({ target: 'lane', rule: 'wake:scheduled' })
+    expect(saved().lanes[decision.lane].thread).toBe(thread)
+    const exit = () => d.journal().find(r => r.rec === 'run' && r.lane === decision.lane && r.state === 'exited')
+    await waitFor(() => !!exit())
+    expect(exit()).toMatchObject({ reason: 'dropped', why })
+  }
+  const queued = journal.filter(r => r.state === 'queued')
+  await replay({ ...first, tkey: undefined }, b.thread)
+  await replay(queued[1]!.ev, b.thread)
+  if (state === 'stopped' && delivery === 'new run') {
+    const stopped = 'thread stopped (hop 7 > limit 6)'
+    await replay({ ...first, onsen_items: undefined, id: 'mesh-bound', tkey: { ...first.tkey, thread: a.thread } }, a.thread, stopped)
+    expect((await daemonPost(d.base, '/lanes/outbound-check', { thread: b.thread, hop: 7 })).ok).toBe(false)
+    const last = queued.at(-1)!.ev
+    await d.restart()
+    await replay(last, b.thread)
+    await replay({ ...last, tkey: undefined }, b.thread)
+    await replay({ ...last, tkey: undefined, onsen_items: undefined }, b.thread, stopped)
+    expect(saved().threads[b.thread].stopped).toBe('hop 7 > limit 6')
+  }
+  expect(saved().thread_keys['schedule\u000188']).toBe(b.thread)
+  expect(Object.keys(saved().threads)).toHaveLength(state === 'open' ? 1 : 2)
+  expect(d.journal().filter(r => r.rec === 'run' && r.state === 'running').map(r => r.lane)).toEqual(lanes)
+  expect(calls).toHaveLength(2 * lanes.length)
 }, 60000)
 
 test('schedule 10008 sends one mail and files its receipt before cap_turns without another dispatch', async () => {

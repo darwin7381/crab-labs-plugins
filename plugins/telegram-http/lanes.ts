@@ -2737,7 +2737,7 @@ async function routeResolvedEvent(ev: InEvent): Promise<Decision> {
     }
   }
   let d: InboundDecision = { rule: 'none', target: 'main' }
-  const bound = ev.tkey?.thread
+  const bound = ev.tkey?.thread  // decideFor can fill in the schedule's current thread on first delivery.
   let decided: ReturnType<typeof decideFor> = null                      // WO-157: the verdict, when decideWake decided this event
   // 002k (Jev design A6): a peer's message is shown to Jev BEFORE routing, with the triage questions (the shadow record reuses the
   // answers). Text that tries to change the agent's rules or identity, to get keys or tokens, or to hide something from the boss
@@ -2779,14 +2779,15 @@ async function routeResolvedEvent(ev: InEvent): Promise<Decision> {
     // WO-157: decideWake decides; the doing code of today's router does what it says (which lane, the thread gates, the repeat / incident merge)
     newLanes = []
     const k = ev.tkey
-    if (k?.key_kind === 'schedule' && k.via === 'field' && ev.source === 'mesh' && ev.from === 'scheduler' && ev.verified
-        && runOf(ev.refs, ev.meta?.run_id) && !ev.reply_to_id && !ev.onsen_items?.[0]?.refused_lane && (decided.v.then ?? decided.v.target) === 'lane:reflex') {
-      const prior = bound ?? ev.thread ?? ev.refs?.thread ?? events.get(ev.id)?.thread
-      if (prior) return { target: 'ledger', rule: wakeRuleTag(decided.v), thread: prior }
-      if (k.lane) k.thread = laneSummary(k.lane)?.thread ?? k.thread
-      else if (k.thread ? threadById(k.thread)?.stopped : viewStateRows(S.threads, threadViewFields)
-          .some(t => t.key_kind === 'schedule' && t.key === k.key && t.state === 'closed' && !t.alias_of)) {
-        if (k.thread) Object.assign(S.threads[k.thread], { state: 'closed', closed_for_schedule: true })
+    if (k?.key_kind === 'schedule' && k.key && k.via === 'field' && ev.source === 'mesh' && ev.from === 'scheduler' && ev.verified
+        && runOf(ev.refs, ev.meta?.run_id) && !ev.reply_to_id && !ev.onsen_items?.[0]?.refused_lane && (decided.v.then ?? decided.v.target) === 'lane:reflex'
+        && !k.lane && !bound && !ev.thread && !ev.refs?.thread) {
+      // A saved tkey with a null thread can predate the schedule's current thread.
+      const current = threadByKey('schedule', k.key)
+      const stoppedOrClosed = current ? current.stopped : viewStateRows(S.threads, threadViewFields)
+        .some(t => t.key_kind === 'schedule' && t.key === k.key && t.state === 'closed' && !t.alias_of)
+      if (stoppedOrClosed && !events.get(ev.id)?.thread) {
+        if (current) { current.state = 'closed'; current.closed_for_schedule = true }
         do k.thread = newThreadId(); while (threadMetadata(k.thread))
         const fresh = ensureThread(k.thread, null, null, 0)
         stampKey(fresh, 'schedule', k.key, threadTitle('schedule', k.key, ev)); fresh.title_v = TITLE_V
