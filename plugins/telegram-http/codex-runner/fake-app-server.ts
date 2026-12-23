@@ -8,7 +8,7 @@
 // A reminder turn (〔runner：…〕) answers each listed #j… with "late answer"; a wake (｜不用回〕) is not answered.
 // As Codex 0.177.3: additionalContext is a set (an entry not in the last set is read after the input's own text), a turn may start from it alone,
 // a steer without input is refused, thread/inject_items goes into the turn going on or the history; COMPACT is one contextCompaction item.
-import { appendFileSync, existsSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const LOG = process.env.FAKE_CODEX_LOG
@@ -16,7 +16,11 @@ const log = (o: Record<string, unknown>): void => { if (LOG) appendFileSync(LOG,
 const args = process.argv.slice(3)
 const envArg = args.find(a => a.startsWith('mcp_servers.fleet.env=')) ?? ''
 const SOCK = /CODEX_RUNNER_ANSWER_SOCK="([^"]+)"/.exec(envArg)?.[1] ?? ''
-const limited = (t: string): boolean => /\bLIMIT\b/.test(t) || existsSync(join(process.env.CODEX_HOME ?? '/nonexistent', 'LIMIT'))
+const home = process.env.CODEX_HOME ?? '/nonexistent'
+// Like the resident CLI, keep the login read at startup even if the link's target is replaced.
+let account: string | undefined
+try { if (!existsSync(join(home, 'NO-ACCOUNT'))) account = JSON.parse(readFileSync(join(home, 'auth.json'), 'utf8')).tokens?.account_id } catch {}
+const limited = (t: string): boolean => account === 'limited' || /\bLIMIT\b/.test(t) || existsSync(join(home, 'LIMIT'))
 const send = (m: unknown): void => { process.stdout.write(JSON.stringify(m) + '\n') }
 const note = (method: string, params: Record<string, unknown>): void => send({ method, params })
 log({ ev: 'app-start', args, sock: SOCK })
@@ -177,9 +181,13 @@ process.stdin.on('data', d => {
         if (active && active.id === p.turnId) active.interrupted = true
         ok({})
         break
+      case 'account/read': log({ ev: 'account', loaded: !!account }); ok({ account: account ? { type: 'chatgpt' } : null }); break
       case 'account/rateLimits/read': {
         const lim = limited('')
-        ok({ ordinaryUsageAllowed: !lim, rateLimits: { primary: { usedPercent: lim ? 100 : 10 } } })
+        log({ ev: 'quota', limited: lim })
+        const answer = () => ok({ ordinaryUsageAllowed: !lim, rateLimits: { primary: { usedPercent: lim ? 100 : 10 } } })
+        const ready = (): void => { if (existsSync(join(home, 'HOLD-QUOTA'))) setTimeout(ready, 10); else answer() }
+        ready()
         break
       }
       default: bad(`fake-app-server: ${m.method} not known`)
