@@ -2767,7 +2767,10 @@ test('main receipt(run_id) settles an already receipted running schedule without
   expect(d.f.calls.filter(c => c.path === '/v1/calls/19123/state')).toBeEmpty()
 }, 16000)
 
-test.each(['stopped', 'open', 'closed'])('hourly schedule after daemon restart, prior thread %s', async state => {
+test.each([
+  ['stopped', 'new run'], ['open', 'new run'], ['closed', 'new run'],
+  ['open', 'finished run with a new Call'], ['stopped', 'finished run with a new Call'],
+])('hourly schedule after daemon restart, prior thread %s, %s', async (state, delivery) => {
   const calls: { lane: string; thread: string; hop: number }[] = []
   const inbox = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
     const path = new URL(req.url).pathname
@@ -2785,14 +2788,17 @@ test.each(['stopped', 'open', 'closed'])('hourly schedule after daemon restart, 
     return { ...scriptedLane(root), AGENT_INBOX_REGISTRY: peers }
   })
   const saved = () => JSON.parse(readFileSync(join(d.lanes, 'state.json'), 'utf8'))
-  const run = async (n: number) => {
-    const runId = String(7000 + n), id = String(19000 + n)
+  const add = (n: number, runNumber = n, callNumber = n) => {
+    const runId = String(7000 + runNumber), id = String(19000 + callNumber)
     writeFileSync(join(d.root, 'receipt-input.json'), JSON.stringify({ run_id: runId, outcome: 'done',
       steps: [{ step: 'Check snapshots', done: true }], summary: 'Checked snapshots.' }))
-    d.f.scheduleCalls.set(id, { id, run: runId, result: null })
-    const row = d.f.add(String(54000 + n), 'schedule', { from: 'scheduler', call_id: id,
+    if (callNumber === n) d.f.scheduleCalls.set(id, { id, run: runId, result: null })
+    return d.f.add(String(54000 + n), 'schedule', { from: 'scheduler', call_id: id,
       refs: [{ kind: 'schedule', value: '88' }, { kind: 'run', value: runId }],
       payload: { text: `[scheduled][gen-race-hourly][run:${runId}] C2 scheduled receipt`, line: 'call', run_id: runId, frequency: 'high' } })
+  }
+  const run = async (n: number, runNumber = n) => {
+    const row = add(n, runNumber)
     const reports = () => d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)
     await waitFor(() => row.state === 'completed' || reports().includes('reassigned'))
     expect(reports()).toEqual(['in_session', 'completed'])
@@ -2818,13 +2824,14 @@ test.each(['stopped', 'open', 'closed'])('hourly schedule after daemon restart, 
     writeFileSync(join(d.lanes, 'state.json'), JSON.stringify(s))
   })
   const route = (ev: object) => daemonPost(d.base, '/lanes/route', ev)
-  const b = await run(2)
+  const b = await run(2, delivery === 'new run' ? 2 : 1)
   expect(b.lane).not.toBe(a.lane)
   expect(b.thread === a.thread).toBe(state === 'open')
+  expect(saved().thread_keys['schedule\u000188']).toBe(b.thread)
   const lanes = [a.lane, b.lane]
   if (state !== 'open') {
     expect(saved().threads[a.thread]).toMatchObject({ state: 'closed', hops: 3 })
-    expect((await route({ ...first, tkey: undefined, onsen_items: undefined, id: 'mesh-late' })).thread).toBe(a.thread)
+    expect((await route({ ...first, tkey: undefined, onsen_items: undefined })).thread).toBe(a.thread)
     const second = d.journal().find(r => r.rec === 'run' && r.state === 'queued' && r.lane === b.lane)!.ev
     expect((await route(second)).thread).toBe(b.thread)
     const peer = { id: 'mesh-99999', source: 'mesh', from: 'eve', verified: true, line: 'call', item_kind: 'peer_call',
@@ -2833,7 +2840,7 @@ test.each(['stopped', 'open', 'closed'])('hourly schedule after daemon restart, 
     expect(saved().threads[a.thread].state).toBe('closed')
     expect(saved().threads[b.thread].hops).toBe(2)
   }
-  if (state === 'stopped') {
+  if (state === 'stopped' && delivery === 'new run') {
     expect(saved().threads[a.thread].stopped).toBe('hop 7 > limit 6')
     const late = d.f.add('late-answer', 'call', { from: 'eve', payload: { text: 'Snapshot sent.', msg_id: 99001,
       thread: a.thread, line: 'call', no_reply: true, logged: true } })
@@ -2841,8 +2848,9 @@ test.each(['stopped', 'open', 'closed'])('hourly schedule after daemon restart, 
     expect(d.f.history.filter(h => h.item_id === late.id).map(h => h.body.outcome)).toEqual(['completed'])
     expect(saved().threads[a.thread].state).toBe('closed')
     await d.restart()
+    expect(saved().thread_keys['schedule\u000188']).toBe(b.thread)
     expect((await route({ ...first, tkey: undefined })).thread).toBe(a.thread)
-    expect((await route({ ...first, tkey: undefined, onsen_items: undefined, id: 'mesh-retry' })).thread).toBe(a.thread)
+    expect((await route({ ...first, onsen_items: undefined, id: 'mesh-bound', tkey: { ...first.tkey, thread: a.thread } })).thread).toBe(a.thread)
     for (let n = 3; n <= 50; n++) {
       const next = await run(n)
       expect(next.thread).toBe(b.thread)
@@ -2853,7 +2861,7 @@ test.each(['stopped', 'open', 'closed'])('hourly schedule after daemon restart, 
     await d.restart()
     expect((await route(last)).thread).toBe(b.thread)
     expect((await route({ ...last, tkey: undefined })).thread).toBe(b.thread)
-    expect((await route({ ...last, tkey: undefined, onsen_items: undefined, id: 'mesh-retry-last' })).thread).toBe(b.thread)
+    expect((await route({ ...last, tkey: undefined, onsen_items: undefined })).thread).toBe(b.thread)
     expect(saved().threads[b.thread].stopped).toBe('hop 7 > limit 6')
   }
   expect(new Set(lanes).size).toBe(lanes.length)
@@ -2862,6 +2870,15 @@ test.each(['stopped', 'open', 'closed'])('hourly schedule after daemon restart, 
   expect(journal.filter(r => r.state === 'queued').map(r => r.lane)).toEqual(lanes)
   expect(journal.filter(r => r.state === 'running').map(r => r.lane)).toEqual(lanes)
   expect(journal.filter(r => r.reason === 'dropped')).toHaveLength(0)
+  if (delivery === 'new run' && state !== 'closed') {
+    // A different Item for a terminal Call must reach the receiver's ordinary completion check.
+    const repeat = add(51, 1, 1)
+    await waitFor(() => repeat.state === 'completed')
+    expect(d.f.history.filter(h => h.item_id === repeat.id).map(h => h.body.outcome)).toEqual(['completed'])
+    expect(repeat.events?.at(-1)?.note).toContain('Call 已不在')
+    expect(d.journal().filter(r => r.rec === 'run' && r.state === 'running').map(r => r.lane)).toEqual(lanes)
+    expect(calls).toHaveLength(2 * lanes.length)
+  }
 }, 60000)
 
 test('schedule 10008 sends one mail and files its receipt before cap_turns without another dispatch', async () => {

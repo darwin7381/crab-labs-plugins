@@ -1093,7 +1093,7 @@ export type Thread = { id: string; lane: string | null; peer: string | null; hop
   /** WO-164: the thread's fresh tokens when its current lane was opened on it (a schedule's next run, a new lane on a ticket or an incident): the budget
    *  counts from there, as it did when each run had a thread of its own */
   fresh_base?: number
-  previous_schedule_thread?: string; closed_for_schedule?: boolean
+  closed_for_schedule?: boolean  // Closed for the key and Onsen. Late peers still hit the original stop.
   /** WO-164: Onsen holds another open thread on this key (a conflict): this one joined it */
   alias_of?: string
   /** WO-164 titles (Chiron 17:18Z): the title was made by threadTitle (from the key); the start retitles the open threads without it, once */
@@ -2656,7 +2656,6 @@ async function routeInbound(ev: InEvent): Promise<InboundDecision> {
   } finally { if (key) routingMailCalls.delete(key) }
 }
 
-const scheduleRuns = new WeakMap<Thread, Map<string, string>>()
 async function routeResolvedEvent(ev: InEvent): Promise<Decision> {
   if (ev.mail_call) {
     const sent = S.outbound[ev.mail_call]
@@ -2779,24 +2778,18 @@ async function routeResolvedEvent(ev: InEvent): Promise<Decision> {
   } else if ((decided = decideFor(ev, cfg))) {
     // WO-157: decideWake decides; the doing code of today's router does what it says (which lane, the thread gates, the repeat / incident merge)
     newLanes = []
-    const k = ev.tkey, run = k?.key_kind === 'schedule' && k.via === 'field' && runOf(ev.refs, ev.meta?.run_id)
-    if (run && ev.source === 'mesh' && ev.from === 'scheduler' && ev.verified && !ev.onsen_items?.[0]?.refused_lane) {
-      let t = k.thread ? threadById(k.thread) : threadById([...viewStateRows(S.threads, threadViewFields)]
-        .findLast(v => v.key_kind === 'schedule' && v.key === k.key && v.state === 'closed' && !v.alias_of)?.id ?? '')
-      if (t && (t.stopped || t.state === 'closed' || t.previous_schedule_thread)) {
-        const runs = scheduleRuns.get(t) ?? new Map<string, string>()
-        if (!scheduleRuns.has(t)) for (let p: Thread | undefined = t; p; p = p.previous_schedule_thread ? threadById(p.previous_schedule_thread) : undefined)
-          for (const e of journal.scan('event', { thread: p.id })) if (e.from === 'scheduler')
-            for (const { ev: old } of journal.scan('run', { reference: 'run:' + e.id, usePointCache: true })) if (old) runs.set(runOf(old.refs, old.meta?.run_id) ?? '', p.id)
-        const prior = bound ?? ev.thread ?? ev.refs?.thread ?? events.get(ev.id)?.thread ?? runs.get(run) ?? (k.lane && laneSummary(k.lane)?.thread)
-        if (prior) { scheduleRuns.set(t, runs); return { target: 'ledger', rule: 'schedule-retry', thread: prior } }
-        if ((t.stopped || t.state === 'closed') && !k.lane && !ev.reply_to_id && (decided.v.then ?? decided.v.target) === 'lane:reflex') {
-          if (t.state !== 'closed') { t.state = 'closed'; t.closed_for_schedule = true }
-          let id = newThreadId(); while (threadMetadata(id)) id = newThreadId()
-          t = Object.assign(ensureThread(id, null, null, 0), { previous_schedule_thread: t.id, title_v: TITLE_V })
-          if (stampKey(t, 'schedule', k.key, threadTitle('schedule', k.key, ev))) k.thread = t.id
-        }
-        scheduleRuns.set(t, runs.set(run, t.id))
+    const k = ev.tkey
+    if (k?.key_kind === 'schedule' && k.via === 'field' && ev.source === 'mesh' && ev.from === 'scheduler' && ev.verified
+        && runOf(ev.refs, ev.meta?.run_id) && !ev.reply_to_id && !ev.onsen_items?.[0]?.refused_lane && (decided.v.then ?? decided.v.target) === 'lane:reflex') {
+      const prior = bound ?? ev.thread ?? ev.refs?.thread ?? events.get(ev.id)?.thread
+      if (prior) return { target: 'ledger', rule: wakeRuleTag(decided.v), thread: prior }
+      if (k.lane) k.thread = laneSummary(k.lane)?.thread ?? k.thread
+      else if (k.thread ? threadById(k.thread)?.stopped : viewStateRows(S.threads, threadViewFields)
+          .some(t => t.key_kind === 'schedule' && t.key === k.key && t.state === 'closed' && !t.alias_of)) {
+        if (k.thread) Object.assign(S.threads[k.thread], { state: 'closed', closed_for_schedule: true })
+        do k.thread = newThreadId(); while (threadMetadata(k.thread))
+        const fresh = ensureThread(k.thread, null, null, 0)
+        stampKey(fresh, 'schedule', k.key, threadTitle('schedule', k.key, ev)); fresh.title_v = TITLE_V
       }
     }
     d = await applyRule(ruleForVerdict(decided.v, ev, decided.item, decided.st, cfg), ev)

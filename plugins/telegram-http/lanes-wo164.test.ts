@@ -186,6 +186,29 @@ test('Chiron 16:50Z (7): an item of the same refs.run while that run\'s lane sti
     await until(() => !L.runningLanes().length, 15000)
   } finally { laneSleep(0) }
 })
+test('a stopped schedule closes before Onsen sees its replacement, and a nudge follows its running lane across the change', async () => {
+  const schedule = (run: string) => mesh('scheduler', '[scheduled][hourly]', {
+    item_kind: 'scheduled', refs: { schedule: '91', run }, meta: { run_id: run } })
+  laneSleep(2)
+  try {
+    const first = await L.routeEvent(schedule('7501'))
+    const old = L.__threadByKey('schedule', '91')!
+    old.peer = 'eve'
+    old.stopped = 'hop 7 > limit 6'
+    const start = told.length
+    const next = await L.routeEvent(schedule('7502'))
+    expect(next.thread).not.toBe(old.id)
+    expect(told.slice(start).filter(e => ['close', 'open'].includes(e.event))).toMatchObject([
+      { event: 'close', thread: old.id }, { event: 'open', thread: next.thread, key_kind: 'schedule', key: '91' },
+    ])
+    expect(await L.routeEvent(schedule('7501'))).toMatchObject({ rule: 'wake:owner', lane: first.lane, thread: old.id })
+    expect(L.__threadByKey('schedule', '91')?.id).toBe(next.thread!)
+    expect(told.slice(start).some(e => e.event === 'reopen')).toBe(false)
+  } finally {
+    laneSleep(0)
+    await until(() => !L.runningLanes().length)
+  }
+})
 test('Chiron 16:50Z (9): a mail\'s key is refs.conversation, always: a lane\'s new mail opens its conversation (the lane owns it); answers carrying it go to that lane', async () => {
   const lane = `${AGENT}.reflex.99`, thread = `${AGENT}#t-990099`
   st.lanes[lane] = { id: lane, kind: 'reflex', n: 99, session_id: 's99', thread, status: 'idle', created: '', last: new Date().toISOString(), transcript: join(dir, 'l99.jsonl'), runs: 1, tokens_in: 0, tokens_out: 0 } as any
