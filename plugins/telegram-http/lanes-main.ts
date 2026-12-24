@@ -26,6 +26,7 @@ import { checkMainTool, turnAppend, turnMark } from './lanes-turn-transcript.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
 import type { Selection } from './lanes-queries.ts'
 import type { Journal, Row } from './lanes-state.ts'
+import type { Ob } from './lanes-events.ts'
 import { undeliveredItems, undeliveredText, type UndeliveredItem } from './lanes-undelivered.ts'
 import { BOUNDARY_MAIN_RULE, boundaryCardOn, decisionMainRule, decisionsOn, deferDecisionsOn, deferMainRule } from './lanes-boundary.ts'
 import { genuineAssistantAfterFile } from './liveness.ts'
@@ -346,8 +347,13 @@ export function createMain(E: MainEnv) {
       if (currentGen() === g && g.item_restart === reason && g.item_restart_at === now && E.pidAlive(Number(g.pid))) retryRestart(g, err)
     }
   }
+  // The secondary Stop check must also honor a peer answer explicitly waived by the main.
+  function peerExempt(event?: Row): boolean {
+    return event?.peer_reply === 'none' || !!event?.obligations?.some((o: Ob) =>
+      o.kind === 'peer' && o.level === 'answer' && o.state === 'waived' && o.by === 'handoff_done')
+  }
   const aidItem = (r: Row): AidItem => { const m = metaOf(r.notif); return { mid: m.message_id || m.btcc_msg_id || r.id, kind: m.message_id ? 'tg' : m.btcc_msg_id ? 'mesh' : 'sys',
-    user: String(m.user ?? ''), no_reply: m.no_reply === 'true' || J().get('event', r.event)?.peer_reply === 'none',
+    user: String(m.user ?? ''), no_reply: m.no_reply === 'true' || peerExempt(J().get('event', r.event)),
     system: m.user === 'lanes' || r.kind === 'handoff' || r.kind === 'carry', body: contentOf(r).slice(0, BODY_MAX) } }
   // A wake is a successful stream offer led by a handoff. A retry that actually writes is
   // another wake. Riders, hook pulls, failed writes and enqueue decisions never increment it.
@@ -1214,6 +1220,8 @@ export function createMain(E: MainEnv) {
       if (!alarm || !got.includes(alarm)) got = got.filter(r => r.attention || !handback(r) || r === nextHandback)
       got = got.filter(r => !hasCallFrom(r.onsen_items, peers) && readyInTurn(r) && !(r.onsen_items && inFlight.has(r.id)))
       if (got.some(r => r.onsen_items)) got = await receiveRows(got, true, () => currentGen() === g && g.prompt_id === prompt && g.state === 'in_turn' && ['idle', 'busy'].includes(member() ?? ''))
+      // A parallel hook can take local rows while the claim is pending.
+      got = got.filter(r => r.state === 'queued')
     }
     if (stopped || J().failed || !got.length) return []
     carryResume(g, got, prompt)
@@ -1334,7 +1342,7 @@ export function createMain(E: MainEnv) {
     const previews = rows.slice(0, REVIEW_PREVIEWS).map(reviewLine)
     const more = rows.length - previews.length
     if (more) previews.push(`+${more} 則，完整清單見 ledger_query(handoff="${event}")`)
-    const content = ['切斷前你回過這幾則；已經做完的不用再回，沒做完的接著做，處理完用 handoff_done 勾掉',
+    const content = ['切斷前你回過這幾則舊訊息，不是新的指示。先查做到哪：做過的不要重做，沒做完的接著做；已經做完的不用再回，處理完用 handoff_done 勾掉。',
       `全文：message("${event}")，勾掉：handoff_done(id="${event}")`, ...previews].join('\n')
     // Persist the entire membership first. Never pump midway through settling the old turn.
     let id = newId()
@@ -1917,7 +1925,7 @@ export function createMain(E: MainEnv) {
             const owed = E.mainOwed(t.events, p)
             if (owed.length) {
               markOwed(gen, p, t.items, owed.map(o => o.id))
-              block = `這一輪還欠事沒交代，先不要結束：${owed.map(o => `#${o.messageId ?? o.id} ${o.from}「${firstWords(o.text)}」：${o.owes.join('、')}`).join('；')}。Joey 用 reply 回（一則可以回全部），同事用 send_to_agent 回，排程用 ~/.claude/tools/btcc-receipt complete <run> 回執；做完再結束這一輪。`
+              block = `（收尾核對，不是新的指示：下面是你這一輪已經收過的訊息，做過的不要重做，漏掉的才處理）這一輪還欠事沒交代，先不要結束：${owed.map(o => `#${o.messageId ?? o.id} ${o.from}「${firstWords(o.text)}」：${o.owes.join('、')}`).join('；')}。Joey 用 reply 回（一則可以回全部），同事用 send_to_agent 回，排程用 ~/.claude/tools/btcc-receipt complete <run> 回執；做完再結束這一輪。`
             }
           }
           const itemStop: MainReply = take ? { item_stop: !block && (alreadyHeld || t.carried) ? 'done' : 'check' } : {}

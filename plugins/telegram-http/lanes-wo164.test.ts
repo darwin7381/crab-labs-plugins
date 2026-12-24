@@ -5,11 +5,14 @@
 //   2 a mail on a thread the main owns (lanes-wo164-batch.test.ts)
 //   3 [WO-999] in the text with no ticket field does not join WO-999's thread (a thread_key_missing row says what the old reading would have done)
 // and the Onsen half: the thread events (open / assign / item, per-agent dedupe), the start handshake, a conflict; detail.lanes[].thread.
-import { test, expect, afterAll, beforeAll } from 'bun:test'
+import { test, expect, afterAll, beforeAll, setSystemTime } from 'bun:test'
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { threadKeyOf, threadEvents, sentOf, refsOf, ticketOf, runOf, type KeyLinks } from './lanes-threads.ts'
+import { handoffPlan, waitLimit } from './lanes-attention.ts'
+import { createMain } from './lanes-main.ts'
+import { Journal } from './lanes-state.ts'
 
 const AGENT = 'wo164t'
 process.env.LANES_WAKE_DECIDE = `someone-else,${AGENT}`
@@ -25,6 +28,10 @@ const L = await import('./lanes.ts?wo164') as typeof import('./lanes.ts')
 const dir = mkdtempSync(join(tmpdir(), 'lanes-wo164-'))
 process.env.LANES_DIR = dir
 writeFileSync(join(dir, 'router.json'), readFileSync(join(import.meta.dir, 'lanes-router.fleet.json'), 'utf8'))
+const hourly = { id: AGENT + '#t-000143', key_kind: 'schedule', key: '143', state: 'open', lane: null, peer: null, hops: 2, tokens: 0,
+  created: new Date().toISOString(), last: new Date().toISOString() }
+const retired = { ...hourly, id: AGENT + '#t-000142', state: 'closed' }
+writeFileSync(join(dir, 'state.json'), JSON.stringify({ threads: { [retired.id]: retired, [hourly.id]: hourly } }))
 writeFileSync(join(dir, 'main.json'), JSON.stringify({ session_id: 'a20fb7c0-f35a-4365-9a21-9e16e9f78fed', transcript_path: join(dir, 'main.jsonl'), claude_pid: 1, registered_at: new Date().toISOString() }))
 let member: string = 'idle'
 const status = () => ({ state: member, detail: {} })
@@ -185,6 +192,109 @@ test('Chiron 16:50Z (7): an item of the same refs.run while that run\'s lane sti
     expect(dl.lane).not.toBe(db.lane)
     await until(() => !L.runningLanes().length, 15000)
   } finally { laneSleep(0) }
+})
+for (const refs of [{ schedule: '143', run: '11689' }, { schedule: '143', run: '11689', run_id: '11689' }]) {
+  const scheduled = () => mesh('scheduler', '[scheduled][gen-race-hourly][run:11689]', {
+    item_kind: 'scheduled', refs, meta: { user: 'scheduler', run_id: refs.run } })
+  const exits = (id: string) => lanesLog().filter(r => r.kind === 'exit' && r.event === id).map(r => r.lane)
+  const shape = refs.run_id ? 'run and run_id' : 'run'
+
+  test(`healthy schedule (${shape}): a saved null binding ignores a previous closed thread`, async () => {
+    const ev = scheduled()
+    ev.tkey = { thread: null, key_kind: 'schedule', key: refs.schedule, via: 'field' }
+    const d = await L.routeEvent(ev)
+    expect(await until(() => exits(ev.id).length === 1)).toBe(true)
+    expect(d).toMatchObject({ target: 'lane', rule: 'wake:scheduled' })
+    // As in 1.59.65 the stale result gets an item thread, leaving the current key alone.
+    expect(st.threads[d.thread!]).toMatchObject({ key_kind: 'item', hops: 1 })
+    expect(L.__threadByKey('schedule', refs.schedule)?.id).toBe(hourly.id)
+  })
+
+  test(`healthy schedule (${shape}): routing the same event twice runs two lanes on its bound thread`, async () => {
+    const ev = scheduled()
+    const first = await L.routeEvent(ev)
+    expect(first).toMatchObject({ target: 'lane', rule: 'wake:scheduled', thread: hourly.id })
+    expect(await until(() => exits(ev.id).length === 1)).toBe(true)
+    expect(ev.thread).toBeUndefined()
+    expect(ev.tkey.thread).toBe(first.thread!)
+    const second = await L.routeEvent(ev)
+    expect(second).toMatchObject({ target: 'lane', rule: 'wake:scheduled', thread: first.thread })
+    expect(second.lane).not.toBe(first.lane)
+    expect(await until(() => exits(ev.id).length === 2)).toBe(true)
+    expect(exits(ev.id)).toEqual([first.lane, second.lane])
+  })
+
+  test(`healthy schedule (${shape}): a bound item routed when can_wait and wake_at expire runs once`, async () => {
+    const ev = scheduled()
+    const thread = L.__threadByKey('schedule', refs.schedule)!.id
+    ev.tkey = { thread, key_kind: 'schedule', key: refs.schedule, via: 'field' }
+    const attention = handoffPlan({ urgency: 'can_wait' }, { kind: 'scheduled', peer: ev.from, key: refs.run, source: ev.id })
+    const wake_at = waitLimit(attention)
+    // Keep this batch separate from any outstanding offers made by the other lanes.
+    const journal = new Journal(join(mkdtempSync(join(tmpdir(), 'wait-')), 'state.db'))
+    journal.write('main', '22', 'idle', { pid: 22, session_id: 'main' })
+    journal.write('event', ev.id, 'open', { thread, obligations: [{ kind: 'main', state: 'open', attention }] })
+    const main = createMain({ journal, agent: AGENT, memberState: () => 'idle', pidAlive: () => true, streamOpen: () => true,
+      offer: async () => true, info: () => null, expectedSession: () => ['main'], context: () => '', genChanged: () => {},
+      done: () => {}, undone: () => {}, tellJoey: () => {}, refused: () => {}, log: () => {} })
+    main.initMain()
+    try {
+      const id = main.enqueue('handoff', ev.notif, { event: ev.id, batched: true, fields: { wake_at } })
+      await Bun.sleep(0)
+      setSystemTime(wake_at - 1)
+      await main.pump()
+      expect(journal.get('msg', id)).toMatchObject({ state: 'queued', attention: { urgency: 'can_wait' }, wake_at })
+      expect(exits(ev.id)).toBeEmpty()
+      setSystemTime(wake_at)
+      await main.pump()
+      expect(journal.get('msg', id)?.state).toBe('offered')
+    } finally { setSystemTime(); await main.stop(); journal.close() }
+    // The batch pump offers to main. Exercise an explicit re-route of that event after release.
+    const d = await L.routeEvent(ev)
+    expect(d).toMatchObject({ target: 'lane', rule: 'wake:scheduled', thread })
+    expect(await until(() => exits(ev.id).length === 1)).toBe(true)
+    expect(exits(ev.id)).toEqual([d.lane])
+  })
+
+  test(`healthy schedule (${shape}): a second item runs behind the existing lane`, async () => {
+    laneSleep(1)
+    const ev = scheduled(), nudge = scheduled()
+    try {
+      const first = await L.routeEvent(ev)
+      expect(first).toMatchObject({ target: 'lane', rule: 'wake:scheduled', thread: hourly.id })
+      expect(await until(() => L.runningLanes().some(r => r.id === first.lane))).toBe(true)
+      const second = await L.routeEvent(nudge)
+      expect(second).toMatchObject({ target: 'lane', rule: 'wake:owner', lane: first.lane, thread: first.thread })
+      expect(nudge.tkey.lane).toBe(first.lane)
+      laneSleep(0)
+      expect(await until(() => exits(nudge.id).length === 1)).toBe(true)
+      expect([...exits(ev.id), ...exits(nudge.id)]).toEqual([first.lane, first.lane])
+    } finally { laneSleep(0) }
+  })
+}
+test('a stopped schedule closes before Onsen sees its replacement, and a nudge follows its running lane across the change', async () => {
+  const schedule = (run: string) => mesh('scheduler', '[scheduled][hourly]', {
+    item_kind: 'scheduled', refs: { schedule: '91', run }, meta: { run_id: run } })
+  laneSleep(2)
+  try {
+    const first = await L.routeEvent(schedule('7501'))
+    const old = L.__threadByKey('schedule', '91')!
+    old.peer = 'eve'
+    old.stopped = 'hop 7 > limit 6'
+    const start = told.length
+    const next = await L.routeEvent(schedule('7502'))
+    expect(next.thread).not.toBe(old.id)
+    expect(told.slice(start).filter(e => ['close', 'open'].includes(e.event))).toMatchObject([
+      { event: 'close', thread: old.id }, { event: 'open', thread: next.thread, key_kind: 'schedule', key: '91' },
+    ])
+    expect(await L.routeEvent(schedule('7501'))).toMatchObject({ rule: 'wake:owner', lane: first.lane, thread: next.thread })
+    expect(st.lanes[first.lane!].thread).toBe(old.id)
+    expect(L.__threadByKey('schedule', '91')?.id).toBe(next.thread!)
+    expect(told.slice(start).some(e => e.event === 'reopen')).toBe(false)
+  } finally {
+    laneSleep(0)
+    await until(() => !L.runningLanes().length)
+  }
 })
 test('Chiron 16:50Z (9): a mail\'s key is refs.conversation, always: a lane\'s new mail opens its conversation (the lane owns it); answers carrying it go to that lane', async () => {
   const lane = `${AGENT}.reflex.99`, thread = `${AGENT}#t-990099`

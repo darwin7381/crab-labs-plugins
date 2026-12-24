@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, openSync, readSync, statSync } from 'node:fs'
 import { basename, isAbsolute } from 'node:path'
-import { fileId, taskReturns, textOf, TranscriptHistory, type TaskReturn } from './background-agent-history.ts'
+import { copyCapture, fileId, taskReturns, textOf, TranscriptHistory, type TaskReturn } from './background-agent-history.ts'
 import { toolWhat } from './children-transcript.ts'
 import type { Child } from './children-view.ts'
 import { isObservationTime } from './onsen-agent-rows.ts'
@@ -36,7 +36,8 @@ class ShellHistory extends TranscriptHistory<ShellEvent> {
     const uuid = /(?<!\\)"uuid"\s*:\s*"([\w-]+)"/.exec(text)?.[1]
     if (!uuid) return
     const parent = /(?<!\\)"parentUuid"\s*:\s*(?:null|"([\w-]+)")/.exec(text)
-    this.record({ uuid, parentUuid: parent ? parent[1] ?? null : undefined,
+    // Only uuid becomes a branch key. The other captures are consumed during record().
+    this.record({ uuid: copyCapture(uuid), parentUuid: parent ? parent[1] ?? null : undefined,
       sessionId: /(?<!\\)"sessionId"\s*:\s*"([\w-]+)"/.exec(text)?.[1],
       type: /(?<!\\)"type"\s*:\s*"(assistant|user)"/.exec(text)?.[1],
       isCompactSummary: text.includes('"compact_boundary"') || /"isCompactSummary"\s*:\s*true/.test(text),
@@ -61,7 +62,7 @@ class ShellHistory extends TranscriptHistory<ShellEvent> {
         // Other punctuation and spaces inside a path belong to its name.
         const pathEnd = tail && /\.output\.(?=\s|$)/.exec(tail)
         const file = tail && (pathEnd ? tail.slice(0, pathEnd.index + '.output'.length) : tail.replace(/\.(?:$| (?=(?:If |You |To |No |Use ))[\s\S]*$)/, ''))
-        if (file && isAbsolute(file)) yield { kind: 'receipt', tool: b.tool_use_id, id: match[1]!, file,
+        if (file && isAbsolute(file)) yield { kind: 'receipt', tool: b.tool_use_id, id: copyCapture(match[1]!), file: copyCapture(file),
           turnBound: tail.slice(file.length).trimStart().startsWith('. ' + turnBoundNotice) }
         else yield { kind: 'discard', tool: b.tool_use_id }
       }

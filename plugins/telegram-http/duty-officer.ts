@@ -6,7 +6,7 @@
 //            (same rules as Chiron's). OTHER with the same screen for STALL_MS = stalled. One more gate
 //            from the transcript: a screen with no key hint while the agent's transcript is still being
 //            written is not a stall yet (it is printing or starting); a screen with a key hint always is.
-//   judge    one headless `claude -p` (Opus 5.5, effort low, no tools, JSON schema) with Chiron's two
+//   judge    one headless `claude -p` (Opus, effort low, no tools, JSON schema) with Chiron's two
 //            files: aide_prompt.md as the system prompt and rulings.md in the evidence bundle. Both are
 //            re-read on every call and never copied: Chiron maintains them.
 //   act      none     → one log line.
@@ -39,13 +39,14 @@ import {
 import { homedir, hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { PaneLook } from './pane-look.ts'
+import { OPUS, SONNET } from './model-ids.ts'
 import { helperSettings, prepareWorkspacePin } from './fleet-launch.ts'
 
 // ---------------------------------------------------------------- constants (Chiron's interim values)
-export const MODEL = 'claude-opus-5-5'
+export const MODEL = OPUS
 // used only when MODEL refuses a judgement on its safeguards (an AUP false flag: Opus 5.5 refused a permission
 // prompt to `rm -rf` its own scratch dir at 23:01Z that it had judged fine four times earlier). config: fallback_model
-export const FALLBACK_MODEL = 'claude-sonnet-5-5'
+export const FALLBACK_MODEL = SONNET
 export const EFFORT = 'low'
 export const KEYMAP: Readonly<Record<string, string>> = {
   Up: 'Up', Down: 'Down', Left: 'Left', Right: 'Right', Enter: 'Enter', Esc: 'Escape', Tab: 'Tab', Space: 'Space',
@@ -61,7 +62,7 @@ const TRANSCRIPT_TAIL_BYTES = 8 * 1024 * 1024
 const JOEY_ID = '1828173984'
 const SHELLS = new Set(['zsh', 'bash', 'sh', '-zsh', '-bash', '-sh', 'fish'])
 const FOOTER = ['bypass permissions on', '? for shortcuts']
-const HINTS = ['enter confirm', 'Enter to confirm', 'Enter to select', 'esc not now',
+const HINTS = ['enter confirm', 'Enter to confirm', 'enter to confirm', 'Enter to select', 'enter to select', 'esc not now',
   'Esc to cancel', 'esc to cancel', '↑/↓', 'Do you want to']
 // variables that would tie the `claude -p` child to a Claude Code session; the duty officer runs on its own
 const SCRUB_ENV = ['CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_SESSION_ID',
@@ -119,7 +120,7 @@ export function classify(lines: string[], cmd: string, extra: ReadonlySet<string
 // /rate-limit-options (Chiron btcc 9583): at a quota wall every agent shows it at once and `claude -p` has no
 // quota either, so it is never sent to the model; com.btai.ratelimit-modal-guard answers it until it is merged here
 const RATE_LIMIT = /Stop and wait|Switch to usage credits|Upgrade your plan/
-const CONFIRM = /Esc.*cancel|Enter.*confirm/
+const CONFIRM = /Esc.*cancel|Enter.*confirm/i
 export function isRateLimitMenu(lines: string[]): boolean {
   const t = lines.join('\n')
   return RATE_LIMIT.test(t) && CONFIRM.test(t)

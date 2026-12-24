@@ -531,6 +531,12 @@
       "doc": "a colleague's call: a reflex lane first; the lane hands the main what it cannot do."
     },
     {
+      "id": "onsen-deadline",
+      "when": { "kind": ["external"], "sender": ["onsen"], "no_reply": true, "sub": ["過了該回的時間，還沒做完"] },
+      "to": "ledger",
+      "replaces": ["external for Onsen deadline notices to the waiter"]
+    },
+    {
       "id": "external",
       "when": {
         "kind": [

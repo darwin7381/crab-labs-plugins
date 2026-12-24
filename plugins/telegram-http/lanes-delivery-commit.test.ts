@@ -48,6 +48,30 @@ async function waitingForMain() {
   return { main, env, journal, root, transcript, logs, turn, post }
 }
 
+test('a slow Onsen claim cannot rebind the local row taken by a parallel hook', async () => {
+  const { post, env, transcript, journal } = await waitingForMain()
+  writeFileSync(transcript, ['first', 'next'].map(id => JSON.stringify(toolRow(id)) + '\n').join(''))
+  const pending = Promise.withResolvers<void>()
+  let calls = 0
+  env.itemReceiver = () => ({
+    mode: { active: true }, claims: { handbackInTurn: () => false, contextPrefix: () => '', checkMainCall: () => 'open' },
+    async receive() {
+      if (calls++) return { given: new Set() }
+      await pending.promise
+      return { given: new Set(['c']) }
+    }, bind() {},
+  } as any)
+  journal.write('msg', 'call', 'queued', { kind: 'peer', via: 'tg', notif: journal.get('msg', 'one')!.notif,
+    onsen_items: [{ kind: 'call', onsen_item_id: 'c', onsen_version: 1, from: 'atlas' }] })
+  const first = post('first')
+  const next = await post('next')
+  pending.resolve()
+  expect(next.additionalContext).toContain('did="one"')
+  const late = await first
+  expect(late.additionalContext).toContain('did="call"')
+  expect(late.additionalContext).not.toContain('did="one"')
+})
+
 test('PostToolUse without agent_id and with the main prompt cannot pull a message into a background agent', async () => {
   const { main, env, journal, root, transcript, logs, turn, post } = await waitingForMain()
   const child = join(root, 'child.jsonl'), id = 'toolu_0123456789'

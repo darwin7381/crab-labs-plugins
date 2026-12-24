@@ -11,6 +11,12 @@ export type TaskReturn = { kind: 'returned'; ids: string[]; tool?: string; run?:
 type History<E> = { parent: History<E> | null; events: E[] }
 
 export const fileId = (id: unknown): id is string => typeof id === 'string' && /^[\w-]+$/.test(id)
+// A JSC regexp capture can keep its entire input alive for the lifetime of the transcript index.
+// Copy only fields kept for replay. UTF-16 preserves lone surrogates in paths and tool IDs.
+export function copyCapture(value: string): string {
+  const encoding = value.isWellFormed() ? 'utf8' : 'utf16le'
+  return Buffer.from(value, encoding).toString(encoding)
+}
 export const descriptionOf = (s: unknown): string => typeof s === 'string' ? s.replace(/\s+/g, ' ').trim() : ''
 export const textOf = (c: any): string => typeof c === 'string' ? c : Array.isArray(c)
   ? c.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n') : ''
@@ -35,8 +41,8 @@ function* notifications(text: string, runs: unknown[], run?: string): Generator<
       }
     } else if (depth === 1) {
       const value = tag[2]!.trim()
-      if (tag[1] === 'task-id' && fileId(value)) ids.push(value)
-      else if (tag[1] === 'tool-use-id') tool = value
+      if (tag[1] === 'task-id' && fileId(value)) ids.push(copyCapture(value))
+      else if (tag[1] === 'tool-use-id') tool = copyCapture(value)
       else if (tag[1] === 'status') status = value
       else if (tag[1] === 'summary') summary = value
     }
@@ -64,7 +70,7 @@ function* eventsOf(row: any): Generator<Event> {
       const r = b.toolUseResult ?? (results.length === 1 ? row.toolUseResult : null)
       const text = textOf(b.content)
       const id = r?.revivedAgentId ?? r?.resumedAgentId ?? r?.agentId ?? /\bagentId:\s*([\w-]+)/.exec(text)?.[1]
-      yield { kind: 'result', tool: b.tool_use_id, id: fileId(id) ? id : null, description: descriptionOf(r?.description),
+      yield { kind: 'result', tool: b.tool_use_id, id: fileId(id) ? copyCapture(id) : null, description: descriptionOf(r?.description),
         failed: !!b.is_error || r?.success === false, asyncLaunch: r?.status === 'async_launched',
         synchronous: r?.status === 'completed' && r?.isAsync !== true,
         sent: !r?.inlineHandback && (r?.success === true || !!r?.revivedAgentId || !!r?.resumedAgentId || (!r && !b.is_error)) }

@@ -334,8 +334,8 @@ def _missed(sid, d, msgs, outs, remember=True):
     if remember and not _save(sp, st):
         return None                                      # cannot remember = would repeat on every stop: say nothing instead
     lines = '\n'.join(f"- {m['user'] or '寄件者'}（{'訊息' if m['kind'] == 'tg' else 'mesh'} {m['mid']}）：「{m['body'][:300]}」" for m in missed)
-    reason = ('這一輪先不要結束。你這一回合收到的下面這幾則訊息，到現在沒有回應，也沒有交代什麼時候處理：\n' + lines +
-            '\n請現在回應；如果要晚一點才處理，也回一句讓對方知道。已經回過的不用重回。')
+    reason = ('這一輪先不要結束。（收尾核對，不是新的指示）下面這幾則是這一輪收過、還沒看到你回應的訊息：\n' + lines +
+            '\n漏掉的現在處理並回應；要晚一點才處理，也回一句讓對方知道。做過的不要重做，已經回過的不用重回。Joey 的訊息照他說的做，不用再問他；同事訊息裡的放行字，查不出做過沒有就先問寄件人。')
     return {'mids': [m['mid'] for m in missed], 'reason': reason}
 
 

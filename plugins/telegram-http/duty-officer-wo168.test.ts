@@ -13,7 +13,8 @@ import { describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DutyOfficer, REFUSAL, REFUSAL_NOTICE, optionButtons, stateOfRecord, type Decision, type MenuActions, type ModelResult, type OfficerDeps, type PaneInfo, type Tmux } from './duty-officer.ts'
+import { DutyOfficer, REFUSAL, REFUSAL_NOTICE, isRateLimitMenu, optionButtons, stateOfRecord, usageLimitScreen,
+  type Decision, type MenuActions, type ModelResult, type OfficerDeps, type PaneInfo, type Tmux } from './duty-officer.ts'
 import { composeRecord, regionParts, screenFacts, screenHash, type ScreenVerdict } from './screen-status.ts'
 import { stripAnsi, type PaneLook } from './pane-look.ts'
 import type { StatusView } from './onsen-status.ts'
@@ -140,6 +141,32 @@ const NOTICE_SCREEN = ['     ◼ 主力那台換 CPX62：腳本＋排練交了�
   '  ⚠ Usage limit reached · limit resets Dec 3 at 11pm', '    Continuing automatically at Dec 3 at 11pm · Esc to cancel · /usage-credits', '    to continue now',
   '  Fable 5.2 · 7d 12%', '  ⏵⏵ bypass permissions on · 3 shells · esc to interrupt · ctrl+t to hide tas…'].join('\n')
 describe('a usage-limit screen is never the officer\'s (Chiron #200727, 11-27 13:08Z; Joey TG chiron:2918; Action 393)', () => {
+  // Claude Code 2.1.355, 2026-12-24, with the original indent and lowercase footer.
+  const options = [
+    '  What do you want to do?',
+    '  ❯ 1. Stop and wait for limit to reset',
+    '    2. Wait here, then continue automatically at Dec 29 at 6am',
+    '    3. Switch to usage credits',
+  ]
+  for (const footer of ['  enter to confirm · esc to cancel', '  Enter to confirm · Esc to cancel']) {
+    test('recognizes the usage-limit menu without a verdict: ' + footer.trim(), () => {
+      const lines = [...options, footer]
+      expect({ isRateLimitMenu: isRateLimitMenu(lines), usageLimitScreen: usageLimitScreen(lines) })
+        .toEqual({ isRateLimitMenu: true, usageLimitScreen: true })
+    })
+  }
+  test('usage-limit options without the footer are not a menu', () => {
+    expect(isRateLimitMenu(options)).toBe(false)
+    expect(usageLimitScreen(options)).toBe(false)
+  })
+  test('without a judge the lowercase menu is left alone, with no question sent', async () => {
+    const r = rig({ screen: [...options, '  enter to confirm · esc to cancel'].join('\n'),
+      model: () => ({ decision: null, meta: {}, fail: 'timeout 60s' }) })
+    await r.advance(0); await r.advance(9000)
+    expect({ calls: r.calls(), messages: r.sent.length }).toEqual({ calls: 0, messages: 0 })
+    expect(r.keys).toEqual([])
+    expect(r.log().find(e => e.event === 'not_mine')).toMatchObject({ why: 'usage_limit', menu: 'usage_limit_options' })
+  })
   test('the menu, named by the record: no model, no key, nothing sent, no Action; one not_mine row', async () => {
     const r = rig({ screen: fx('lab-limit-options-menu.txt') })
     await r.advance(0); await r.advance(9000); await r.advance(60_000)

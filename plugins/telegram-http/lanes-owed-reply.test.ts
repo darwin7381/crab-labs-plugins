@@ -26,7 +26,7 @@ let deliveryFails = false
 let mainState: string | undefined
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {},
   mainStatus: () => mainState ? { state: mainState } : null,
-  authOk: (v: string) => v === 'Bearer test', registryNames: () => ['chiron', 'sonn', 'sandwich-master', 'sandwich-duke', 'atlas'],
+  authOk: (v: string) => v === 'Bearer test', registryNames: () => ['chiron', 'sonn', 'sandwich-master', 'sandwich-duke', 'atlas', 'nestor'],
   notifySession: async () => true, streamOpen: () => true, toolsChanged: () => {}, sendBot: async (_chat: string, text: string) => {
     if (deliveryFails) throw Error('Telegram unavailable')
     return pushes.push(text)
@@ -114,10 +114,10 @@ const reports = [
 ] as const
 
 const lane = 'adam.reflex.900'
-function laneDelivery(ev: InEvent) {
+function laneDelivery(ev: InEvent, id = 'lane-' + ev.id) {
   const s = L.__lanesState()
   s.lanes[lane] ??= { id: lane, kind: 'reflex', status: 'running', thread: 'adam#t-900a' } as any
-  const copy = { ...ev, id: 'lane-' + ev.id }
+  const copy = { ...ev, id }
   L.__putQueue({ ev: copy, lane, state: 'leased', attempts: 1 })
   return { evId: copy.id, runId: copy.id + '.r1', lane, cls: 'peer', trigger: 'peer', closers: [] } as any
 }
@@ -437,9 +437,9 @@ test('one delivered thread reply meets both answers to that peer on that thread'
 test('a quote targets only its request across turns, even with a thread and another answer in the current turn', async () => {
   const quoted = letter(), threaded = letter(undefined, 'chiron', false, 'adam#t-aaaa'), current = letter()
   const t = await turn(current)
-  await L.noteMainOutbound(90, 'adam#t-aaaa', undefined, 'chiron', '引用來信', 'mesh-' + quoted.id, true, { quoteOnly: true })
+  await L.noteMainOutbound(90, 'adam#t-aaaa', undefined, 'chiron', '引用來信', undefined, true, { quoteOnly: true })
   for (const m of [current, quoted, threaded]) expect(m.record().state).toBe('handed')
-  await L.noteMainOutbound(92, 'adam#t-aaaa', undefined, 'chiron', '完成', 'mesh-' + quoted.id, true)
+  await L.noteMainOutbound(92, 'adam#t-aaaa', undefined, 'chiron', '完成', 'mesh-' + quoted.id, true, { quoteOnly: true })
   expect(current.record().state).toBe('handed')
   expect(quoted.record().by).toBe('send_to_agent (reply_to)')
   expect(threaded.record().state).toBe('handed')
@@ -447,6 +447,77 @@ test('a quote targets only its request across turns, even with a thread and anot
   expect(threaded.record().by).toBe('send_to_agent (thread)')
   expect((await t.stop()).block).toContain('回 chiron')
   await mailbox(current)('mailbox_check')
+  await t.end()
+})
+
+test('only a delivered quote-only answer to the request number marks a delivery handled', async () => {
+  const m = letter()
+  E.set(m.event, m.record().id, { req: '332005', mail_id: '217008' })
+  const t = await turn(m)
+  const did = L.__main().items(r => r.event === m.event)[0]!.id
+  const send = (ref: string, text = '週五會交件。', delivered = true) =>
+    L.mainSentTo(m.from, null, ref, text, '80010', delivered, { quoteOnly: true })
+  for (const ref of [m.event, did, '217008', 'mesh-217008']) expect(await send(ref)).toEqual([])
+  for (const text of ['', '收到', '因為：先跟你確認我有收到訊息\n收到']) expect(await send('332005', text)).toEqual([])
+  expect(await send('332005', undefined, false)).toEqual([])
+  expect(m.record().state).toBe('handed')
+  expect(L.__journal().get('msg', did)?.handled_by).toBeUndefined()
+  expect(await send('332005')).toEqual([m.event])
+  expect(L.__journal().get('msg', did)?.handled_by).toBe('send_to_agent')
+  await t.end()
+})
+
+test('58753 stays owed through a failed or held send and closes on delivered quote 58772', async () => {
+  const item = { id: '89594', version: 1, kind: 'call', call_id: '45111', from: 'nestor', payload: { msg_id: 58753 } } as InboxItem
+  const ev = peerMessage('58753', '週五可以交嗎？', { from: item.from, item_kind: 'peer_call', call_id: item.call_id, onsen_items: [itemRef(item)] })
+  ev.meta.user = item.from
+  const tok = laneDelivery(ev, 'item-89594-v1')
+  const owed = () => E.mainObs(tok.evId).find(o => o.kind === 'peer')
+  L.__setMeshSend(async () => ({ msgId: 58755, delivered: true }))
+  L.useItemReceiver({ mode: { active: true }, claims: { owns: () => true, callsInTurn: () => [], blocked: () => false }, report() {} } as any)
+  try {
+    await L.callLaneTool(tok, 'handoff_main', { text: '請確認交期', urgency: 'now' })
+    expect(owed()).toMatchObject({ owner: 'main', req: '58753', sent: '58755' })
+    for (const [msg, delivered] of [[58770, false], [undefined, false], [58772, true]] as const) {
+      const args = { line: 'call', to: 'nestor', reply_to: 58753, text: '可以，週五上午會交件。' }
+      await callInboxTool('send_to_agent', args, {
+        callReply: L.resolveMainCall,
+        async call(to, text, _reply, noReply, _op, call, quote) {
+          expect(call).toBeUndefined()
+          expect(quote).toBe('58753')
+          await L.noteMainOutbound(msg, undefined, undefined, to, text, quote, delivered, { noReply, quoteOnly: !!quote && !call })
+          return delivered ? 'delivered' : msg ? 'send failed' : 'queued in the local result outbox'
+        },
+      } as FleetDeps, false)
+      if (!delivered) expect(owed()?.req).toBe('58753')
+    }
+    expect(owed()).toBeUndefined()
+    expect(E.obsOf(E.get(tok.evId)).find(o => o.level === 'answer')).toMatchObject({ state: 'met', ref: '58772' })
+    expect(L.ledgerQueryTool({ text: '主線已回覆 nestor' })).toContain('主線已回覆 nestor')
+  } finally { L.__setMeshSend(null); L.useItemReceiver(undefined) }
+})
+
+test('Stop gives the event ID for handoff_done and only the peer answer can be waived', async () => {
+  const m = letter(), id = m.event
+  const receipt = E.add(id, { kind: 'receipt', level: 'run', state: 'handed', run_id: '9301' })!
+  const t = await bindTurn([id])
+  const others = () => E.mainObs(id).filter(o => o.kind !== 'peer')
+  const before = others()
+  expect(before.map(o => o.kind)).toEqual(['joey', 'receipt'])
+  expect((await t.stop()).block).toContain(`handoff_done(id="${id}", reason=`)
+  const done = (reason?: unknown) => L.callMainTool('handoff_done', { id, reason }, 'mcp-main')
+  for (const invalid of [undefined, '  ', 42]) {
+    expect(await done(invalid)).toContain('reason')
+    expect(m.record().state).toBe('handed')
+  }
+  const reason = '對方已在會議確認撤回此問題'
+  expect(await done(reason)).toContain('已勾掉')
+  expect(m.record()).toMatchObject({ state: 'waived', by: 'handoff_done' })
+  expect(L.ledgerQueryTool({ text: reason })).toContain(reason)
+  expect(others()).toEqual(before)
+  expect((await t.stop()).items?.find(r => r.mid === String(m.id))?.no_reply).toBe(true)
+  E.set(id, receipt.id, { state: 'met' })
+  L.mainReplied(null, 23)
   await t.end()
 })
 

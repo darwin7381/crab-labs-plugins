@@ -5,6 +5,7 @@ import { test, expect, beforeAll, afterAll } from 'bun:test'
 import { mkdtempSync, writeFileSync, mkdirSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { changelogVersion } from './version-check.ts'
 
 const HOOK = join(import.meta.dir, 'lanes-hooks', 'main-hook.py')
 const REPLY = 'mcp__plugin_telegram-http_telegram-http__reply'
@@ -111,9 +112,10 @@ test('PreToolUse of the reply tool: the summary gate runs on the daemon\'s turn;
 test('a daemon block produces exactly one Stop check and a separate StopHeld notification', async () => {
   fresh(() => ({ block: 'continue writing' }))
   expect(await hook(world(), { hook_event_name: 'Stop' })).toEqual({ decision: 'block', reason: 'continue writing' })
+  const hook_version = changelogVersion()
   expect(posted).toEqual([
-    expect.objectContaining({ event: 'Stop', phase: 'check', prompt_id: 'p1', session_id: 's1', pid: 42 }),
-    { event: 'StopHeld', prompt_id: 'p1', session_id: 's1', pid: 42 },
+    expect.objectContaining({ event: 'Stop', phase: 'check', prompt_id: 'p1', session_id: 's1', pid: 42, hook_version }),
+    { event: 'StopHeld', prompt_id: 'p1', session_id: 's1', pid: 42, hook_version },
   ])
 })
 

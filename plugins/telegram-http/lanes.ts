@@ -22,6 +22,8 @@
  * (main writes), run/ (per-run MCP configs, stderr).
  */
 import { warnSend } from './outbound-log.ts'
+import { SONNET } from './model-ids.ts'
+import { changelogVersion } from './version-check.ts'
 import { isObservationTime } from './onsen-agent-rows.ts'
 import { COUNTDOWN_MAX_MINUTES, COUNTDOWN_TOOL, countdownEnabled, countdownJob, countdownLine, parseCountdown } from './lanes-countdown.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
@@ -126,8 +128,7 @@ export function transcriptUsage(path: string, ids: Iterable<string>): Map<string
   return out
 }
 const RESUME_MAX_AGE_MS = Number(process.env.LANES_RESUME_MAX_AGE_MS ?? 24 * 3600_000)
-// lanes-golive: the lane model's fleet default is Sonnet 5.5 (configurable, LANES_MODEL); the lab ran Haiku 5.5, the merged code Opus 5.5
-export const LANE_MODEL_DEFAULT = 'claude-sonnet-5-5'
+export const LANE_MODEL_DEFAULT = SONNET
 const MODEL = process.env.LANES_MODEL || LANE_MODEL_DEFAULT
 export const laneModel = (): string => MODEL
 /** lanes-topics (item 3): the model a lane of this kind runs. A worker lane (a work topic) and a fork lane (the main's side task) do the main's own work, so
@@ -778,7 +779,7 @@ function holdClosed(id: string, items: { row: Row; text: string }[], review = fa
     return `${heading}\n${text}`
   }).join('\n\n')
   ledger({ lane: 'router', event: id, kind: 'escalation', text: `〔${id}〕${body}`, refs: { handoff: id } })
-  const task = review ? `切斷前回過 ${items.length} 則，接著做沒做完的並回報 Joey` : `請接手 ${items.length} 則未完成訊息`
+  const task = review ? `切斷前回過的 ${items.length} 則舊訊息，不是新的指示。先查做到哪：做過的不要重做，沒做完的接著做並回報 Joey` : `請接手 ${items.length} 則未完成訊息`
   const what = `${task}，全文：message("${id}")，處理完用 handoff_done(id="${id}") 勾掉`
   events.open(id, { class: 'followup', owner: 'main', from: 'router', text: what,
     obligations: [{ kind: 'main', level: 'held', owner: 'main', handoff: id, what },
@@ -1092,6 +1093,7 @@ export type Thread = { id: string; lane: string | null; peer: string | null; hop
   /** WO-164: the thread's fresh tokens when its current lane was opened on it (a schedule's next run, a new lane on a ticket or an incident): the budget
    *  counts from there, as it did when each run had a thread of its own */
   fresh_base?: number
+  closed_for_schedule?: boolean  // Closed for the key and Onsen. Late peers still hit the original stop.
   /** WO-164: Onsen holds another open thread on this key (a conflict): this one joined it */
   alias_of?: string
   /** WO-164 titles (Chiron 17:18Z): the title was made by threadTitle (from the key); the start retitles the open threads without it, once */
@@ -1474,10 +1476,27 @@ function tapWake(line: Record<string, unknown>): void {
     D.log('error', 'lanes: wake observer failed: '+err)
   }
 }
+const daemonVersion = changelogVersion()
+const warnedSessions: string[] = []
+let mainHook: { session_id: string; version: string | null; daemon_version: string; status: string } | undefined
+
 /** /lanes/main-event (and the tests' __mainEvent): the tap sees the event, then M2 handles it */
 function mainEventIn(b: any) {
   try { onsenTap?.mainEvent?.(b) } catch (e) { D.log('error','lanes: main event observer failed: '+e) }
-  return main.mainEvent(b)
+  const reply = main.mainEvent(b)
+  const g = mainGenRow()
+  if (g && !stopping && !b.sub && b.session_id === g.session_id && Number(b.pid) === Number(g.pid)) {
+    const version = typeof b.hook_version === 'string' && /^[\w.+-]{1,64}$/.test(b.hook_version) ? b.hook_version : null
+    if (mainHook && mainHook.session_id === g.session_id && mainHook.version === version) return reply
+    mainHook = { session_id: g.session_id, version, daemon_version: daemonVersion,
+      status: !version ? 'unknown' : version === daemonVersion ? 'ok' : 'mismatch' }
+    if (version !== daemonVersion && !warnedSessions.includes(g.session_id)) {
+      D.log('warn', `lanes: main hook version ${version ?? 'missing'}, daemon ${daemonVersion} session=${g.session_id}`)
+      if (warnedSessions.length === 50) warnedSessions.shift()
+      warnedSessions.push(g.session_id)
+    }
+  }
+  return reply
 }
 export function mainCountdownJob(now = Date.now()) {
   const c = main?.countdown(now)
@@ -1710,6 +1729,7 @@ function bindThread(ev: InEvent, d: Decision, kind: string): void {
     t = ensureThread(newThreadId(), owner, null, 0)
   }
   if (t.alias_of) t = threadById(t.alias_of) ?? t
+  if (t.key_kind === 'schedule' && t.state === 'closed') return
   if (!t.key_kind && !stampKey(t, k.key_kind, k.key)) keyOfThread(t)       // a key another open thread holds (should not happen: it was looked up)
   if (owner && t.lane !== owner) t.lane = owner
   if (t.state === 'closed') S.thread_keys![keyId(t.key_kind!, t.key!)] = t.id
@@ -2489,7 +2509,14 @@ function wakeItemOf(ev: InEvent, cfg: RouterCfg): WakeItem {
   // watchdog's STALL through BTCC, a program's notice too), so it is derived like an item with no kind; a wake-up field (wake=…) wins over any kind
   const sent = ev.item_kind && ev.item_kind !== 'peer_call' && !ev.wake && (WAKE_KINDS as readonly string[]).includes(ev.item_kind) ? ev.item_kind : null
   const kind = sent ?? sourceKindOf({ source: ev.source, from: ev.from }, ev, { alertSenders: cfg.alert_senders ?? [], roster: kindRoster })
-  const sub = ev.mail_call ? 'call_reply' : ev.source === 'mail' ? (ev.kind === 'mail_decision' ? 'decision' : ev.kind === 'mail_due' ? 'due' : String(ev.kind ?? '')) : undefined
+  let sub = ev.mail_call ? 'call_reply' : ev.source === 'mail' ? (ev.kind === 'mail_decision' ? 'decision' : ev.kind === 'mail_due' ? 'due' : String(ev.kind ?? '')) : undefined
+  if (ev.source === 'mesh' && ev.from === 'onsen' && ev.no_reply === true) {
+    const take = ev.item_kind === 'notice' && ev.onsen_items?.[0]?.kind === 'notice'
+    const fields = ev.text.split('｜', 8)
+    if ((ev.item_kind === 'item_notice' || take) && /^收件 #\d+$/.test(fields[0]) && fields[1]?.includes('/') && fields[2] === '通知' &&
+        fields[3]?.startsWith('onsen → 等的人 ') && fields[4] && /^失敗 \d+$/.test(fields[5]) && fields[6]) sub = fields[7]
+    else if (take && /^[a-z0-9_.-]+$/.test(fields[0])) sub = fields[1]
+  }
   return { kind, ...(ev.urgency ? { urgency: ev.urgency } : {}), ...(ev.no_reply ? { no_reply: true } : {}), sender: ev.from, ...(sub ? { sub } : {}),
     // Only an explicit field can lead a main batch. Body timing governs the reader and decision cards.
     ...(ev.deadline ? { deadline: ev.deadline } : {}),
@@ -2717,6 +2744,7 @@ async function routeResolvedEvent(ev: InEvent): Promise<Decision> {
     }
   }
   let d: InboundDecision = { rule: 'none', target: 'main' }
+  const bound = ev.tkey?.thread  // decideFor can fill in the schedule's current thread on first delivery.
   let decided: ReturnType<typeof decideFor> = null                      // WO-157: the verdict, when decideWake decided this event
   // 002k (Jev design A6): a peer's message is shown to Jev BEFORE routing, with the triage questions (the shadow record reuses the
   // answers). Text that tries to change the agent's rules or identity, to get keys or tokens, or to hide something from the boss
@@ -2757,6 +2785,21 @@ async function routeResolvedEvent(ev: InEvent): Promise<Decision> {
   } else if ((decided = decideFor(ev, cfg))) {
     // WO-157: decideWake decides; the doing code of today's router does what it says (which lane, the thread gates, the repeat / incident merge)
     newLanes = []
+    const k = ev.tkey
+    if (k?.key_kind === 'schedule' && k.key && k.via === 'field' && ev.source === 'mesh' && ev.from === 'scheduler' && ev.verified
+        && runOf(ev.refs, ev.meta?.run_id) && !ev.reply_to_id && !ev.onsen_items?.[0]?.refused_lane && (decided.v.then ?? decided.v.target) === 'lane:reflex'
+        && !k.lane && !bound && !ev.thread && !ev.refs?.thread) {
+      // A saved tkey with a null thread can predate the schedule's current thread.
+      const current = threadByKey('schedule', k.key)
+      const stoppedOrClosed = current ? current.stopped : viewStateRows(S.threads, threadViewFields)
+        .some(t => t.key_kind === 'schedule' && t.key === k.key && t.state === 'closed' && !t.alias_of)
+      if (stoppedOrClosed && !events.get(ev.id)?.thread) {
+        if (current) { current.state = 'closed'; current.closed_for_schedule = true }
+        do k.thread = newThreadId(); while (threadMetadata(k.thread))
+        const fresh = ensureThread(k.thread, null, null, 0)
+        stampKey(fresh, 'schedule', k.key, threadTitle('schedule', k.key, ev)); fresh.title_v = TITLE_V
+      }
+    }
     d = await applyRule(ruleForVerdict(decided.v, ev, decided.item, decided.st, cfg), ev)
     if (d.batch && decided.v.wake_at != null) d.wake_at = decided.v.wake_at
     if (ev.tkey && d.rule !== 'closed-thread' && d.itemTake !== 'unavailable') bindThread(ev, d, String(decided.item.kind))
@@ -3692,6 +3735,7 @@ function firstStoppedCall(t: Thread): boolean {
   return !handed
 }
 
+const closedForPeer = (t: Thread) => t.state === 'closed' && !t.closed_for_schedule
 function stoppedItem(ev: InEvent, t: Thread, laneId: string | null): Decision {
   recordIncomingHop(t, ev); saveState()
   const call = meshCall(ev)
@@ -3706,7 +3750,7 @@ function stoppedItem(ev: InEvent, t: Thread, laneId: string | null): Decision {
     obligations: followup ? handedObligations(ev, evClassOf(ev)).filter(o => o.kind === 'peer') : [],
     fields: { stop: { why: 'already-stopped', thread: t.id, note: t.stopped }, did: text, ...(quiet ? { stopped_delivery: stoppedDelivery(ev) } : {}) } })
   // A closed thread must stay closed when the keyed router handles this delivery.
-  return { rule: t.state === 'closed' ? 'closed-thread' : 'thread-gate', target: 'ledger', lane: laneId ?? undefined,
+  return { rule: closedForPeer(t) ? 'closed-thread' : 'thread-gate', target: 'ledger', lane: laneId ?? undefined,
     note: `already stopped (${t.stopped}): recorded, nobody woken`, thread: t.id }
 }
 
@@ -3881,7 +3925,7 @@ async function applyRule(r: Rule, ev: InEvent): Promise<InboundDecision> {
     const thread = ev.tkey?.thread ?? owner?.thread ?? ev.thread
     const t = thread && threadById(thread)
     if (ev.source === 'mesh' && t && t.stopped && (!t.peer || t.peer === ev.from)
-        && (meshCall(ev) || (t.state !== 'closed' && laneSummary(t.lane)?.status !== 'closed'))) {
+        && (meshCall(ev) || (!closedForPeer(t) && laneSummary(t.lane)?.status !== 'closed'))) {
       if (meshCall(ev) && (ev.no_reply || ev.urgency === 'silent')) {
         const refs = await takeRouterItems(itemReceiver!, ev.onsen_items)
         if (!refs.length) return { rule: 'thread-gate', target: 'ledger', itemTake: 'unavailable', note: 'quiet Item not granted' }
@@ -3895,7 +3939,7 @@ async function applyRule(r: Rule, ev: InEvent): Promise<InboundDecision> {
   if (meshCall(ev)) {
     const id = ev.tkey?.thread ?? threadOwnerFor(ev)?.thread ?? ev.thread
     const t = id ? threadById(id) : undefined
-    const laneClosed = t?.state === 'closed' || (t?.lane && laneSummary(t.lane)?.status === 'closed')
+    const laneClosed = (t && closedForPeer(t)) || (t?.lane && laneSummary(t.lane)?.status === 'closed')
     if (t && (!t.peer || t.peer === ev.from) && (t.stopped || laneClosed)) {
       // A retired lane still forwards its non-silent results, including no_reply.
       gated = !!t.stopped && !laneClosed
@@ -3934,6 +3978,8 @@ async function applyRule(r: Rule, ev: InEvent): Promise<InboundDecision> {
       return { ...d, ...(t ? { thread: t.id } : {}), note: `${what}${d.note ? `: ${d.note}` : ''}` }
     }
     case 'ledger': {
+      const notices = r.id === 'wake:onsen-deadline' && ev.onsen_items?.length && takingItems() ? await takeRouterItems(itemReceiver!, ev.onsen_items) : null
+      if (notices && !notices.length) return { ...base, target: 'ledger', itemTake: 'unavailable' }
       const o = threadOwnerFor(ev)
       const thread = closed?.thread ?? o?.thread ?? ev.thread ?? null
       // Record the FYI before delivery so it stays in the activity list and the recipient owes no reply.
@@ -3942,6 +3988,10 @@ async function applyRule(r: Rule, ev: InEvent): Promise<InboundDecision> {
       ledger({ lane: 'router', thread, event: ev.id, kind: 'fyi',
         text: `${ev.from}${o ? `（回覆 ${o.owner} 的提問）` : ''}：${ev.text.slice(0, 300)}`,
         refs: { btcc_msg_id: ev.btcc_msg_id ?? null, ...(o ? { answers: o.owner } : {}) } })
+      if (notices) {
+        itemReceiver!.report(notices, 'completed')
+        return { ...base, target: 'ledger', itemTake: 'handled' }
+      }
       if ((o || closed) && ev.urgency !== 'silent') {
         const d = closed ?? await toThreadOwner(ev, o!, { ...base, thread: thread ?? undefined })
         // M1 offers an item while its delivery is open. Finishing the main turn meets it without a reply.
@@ -7435,7 +7485,7 @@ function mainOwed(ids: string[], prompt?: string) {
     const owes = os.map(o => {
       if (o.kind === 'joey' && o.handoff === id) return `回 Joey 並用 handoff_done(id="${id}") 勾掉，已經回過的不用再回`
       if (o.level === 'commitment') return `主線已用 commitment 承諾（${id}，完成後用 commitment_done 結清）`
-      if (o.kind === 'peer') return `回 ${o.to}（${replyReason[e.peer_reply as keyof typeof replyReason] ?? replyReason.request}）`
+      if (o.kind === 'peer') return `回 ${o.to}（${replyReason[e.peer_reply as keyof typeof replyReason] ?? replyReason.request}）。若確定不用回，用 handoff_done(id="${id}", reason="原因")`
       return o.kind === 'joey' ? '回 Joey 一句' : `排程 run ${o.run_id} 的回執（btcc-receipt complete ${o.run_id}）`
     })
     return [{ id, messageId: e.peer_message_id ?? answer?.mail_id ?? answer?.req ?? e.tg?.message_id ?? id,
@@ -8065,12 +8115,14 @@ function keepPromise(p: { ev: Row; o: Ob }, how: 'thread' | 'reply_to', ref: str
 export async function mainSentTo(to: string, thread: string | null, replyTo?: string | number | null, text?: string, ref = '', delivered = true,
   options: { quoteOnly?: boolean; admitted?: Journal } = {}): Promise<string[]> {
   const rt = String(replyTo ?? '').trim()
-  if (!events || options.quoteOnly || (!rt && !thread)) return []
-  const answer = hasAnswerText(text)
+  if (!events || (!rt && !thread)) return []
+  // sendCall prepends the reason. It cannot turn an acknowledgement into an answer.
+  const answer = hasAnswerText(options.quoteOnly ? text?.replace(/^因為：[^\n]*\n/, '') : text)
+  const quotedId = /^mesh-([1-9]\d*)$/.exec(rt)?.[1] ?? rt
+  if (options.quoteOnly && (!delivered || !answer || !/^[1-9]\d*$/.test(quotedId))) return []
   const targets = new Set<string>()
   const peer = to.toLowerCase()
   const eventId = rt.startsWith('m-') ? journal.get('msg', rt)?.event : rt
-  const quotedId = /^mesh-([1-9]\d*)$/.exec(rt)?.[1] ?? rt
   const turn = mainTurn()
   const inTurn = new Set(turn?.events.map(e => e.id))
   const met: string[] = []
@@ -8078,7 +8130,7 @@ export async function mainSentTo(to: string, thread: string | null, replyTo?: st
     if (!rt && ev.thread !== thread) continue
     for (const o of events.mainObs(ev.id)) {
       if (o.kind !== 'peer' || o.to !== peer) continue
-      if (rt && ev.id !== eventId && o.req !== quotedId && o.mail_id !== quotedId) continue
+      if (options.quoteOnly ? o.req !== quotedId : rt && ev.id !== eventId && o.req !== quotedId && o.mail_id !== quotedId) continue
       if (delivered) targets.add(ev.id)
       if (!answer) continue
       if (turn && inTurn.has(ev.id)) {
@@ -10278,8 +10330,8 @@ export function mainToolDefs(): any[] {
   const commitmentWaiter = takingItems() ? 'the member named in who' : 'Joey'
   return [
     ...(countdownEnabled(D?.agent) ? [COUNTDOWN_TOOL] : []),
-    { name: 'handoff_done', description: '[lanes · main only] Check off a held message batch from open-handoffs.md after reading message(id) and handling it. Ordinary handoffs close automatically at the end of the main turn.',
-      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
+    { name: 'handoff_done', description: '[lanes · main only] Check off a held message batch from open-handoffs.md after reading message(id) and handling it. To waive an owed peer answer, use the event ID from Stop and explain why no reply is needed. Ordinary handoffs close automatically at the end of the main turn.',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' }, reason: { type: 'string', description: 'Required to waive a peer answer.' } }, required: ['id'] } },
     { name: 'open_worker', description: '[lanes · main only] Open a worker lane: a parallel headless session bound to a new thread of your conversation with Joey (he sees it as a topic). Joey talks to it in that thread; it reports there. Use for long tasks.',
       inputSchema: { type: 'object', properties: { title: { type: 'string' }, brief: { type: 'string', description: 'Everything the worker needs: goal, constraints, what done looks like.' } }, required: ['title', 'brief'] } },
     { name: 'fork', description: '[lanes · main only] Fork this session (full context so far) into a fork lane to work on a side task. Its result lands in the ledger and your next digest; it never merges back silently.',
@@ -10561,6 +10613,15 @@ export const callMainTool = laneOperation(async function callMainTool(name: stri
     case 'receipt': return mainReceipt(a)
     case 'handoff_done': {
       const id = String(a.id ?? '')
+      const peer = events.mainObs(id).find(o => o.kind === 'peer')
+      if (peer) {
+        const reason = typeof a.reason === 'string' ? a.reason.trim() : ''
+        if (!reason) return 'handoff_done 免回同事時必須用 reason 說明原因。'
+        events.set(id, peer.id, { state: 'waived', by: 'handoff_done' }, { tool: 'handoff_done' })
+        ledger({ lane: 'main', event: id, thread: events.get(id)?.thread, kind: 'action',
+          text: `handoff_done 免回 ${peer.to}：${reason}`, refs: { obligation: peer.id, reason } })
+        return `已勾掉 ${id} 給 ${peer.to} 的回覆`
+      }
       const held = events.obsOf(events.get(id)).find(o => o.kind === 'main' && o.level === 'held' && o.state === 'open')
       if (!held) return 'handoff_done 只用於明列要勾掉的訊息批次。一般交接請用 message(id) 查看全文，處理並回報後正常結束回合，系統會自動結案。排程若還欠回執，請用 receipt(run_id=…)。'
       main.finishReview(id)
@@ -11426,8 +11487,9 @@ async function serveLanesHttp(u: URL, req: IncomingMessage, res: ServerResponse)
 /** /healthz extras */
 export function lanesHealth(): Record<string, unknown> {
   if (journal?.failed || lanesStartup) return {lanes_on:false,lanes_state:journal?.failed ? 'failed' : lanesStartup}
+  const session = D?.role === 'tg' ? main?.mainSession()?.session_id ?? null : undefined
   return { lanes_on: true, main_phase: D?.role === 'tg' ? main?.mainPhase() : undefined, main_delivery: D?.role === 'tg' ? main?.deliveryNow() : undefined,   // WO-177 一
-    main_session: D?.role === 'tg' ? main?.mainSession()?.session_id ?? null : undefined,
+    main_session: session, main_hook: session && mainHook?.session_id === session ? mainHook : undefined,
     lanes_running: D?.role === 'tg' ? running.size : undefined, lane_slots: D?.role === 'tg' && LANES_DIR ? laneSlots() : undefined, lanes_queued: D?.role === 'tg' ? [...queue.values()].filter(i => i.state === 'queued').length : undefined,
     followups_pending: D?.role === 'tg' ? Object.values(S?.followups ?? {}).filter(f => f.state === 'pending').length : undefined,
     handoffs_pending: D?.role === 'tg' && events ? journal.pending('event', e => e.state === 'open').filter(e => (e.obligations ?? []).some((o: Ob) => o.kind === 'main' && o.state === 'open')).length : undefined,

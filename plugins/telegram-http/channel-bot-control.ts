@@ -38,6 +38,7 @@ import { osProcStart, pidAlive, psProcStartUTC } from './onsen-status.ts'
 import { homedir } from 'node:os'
 import { spawn, spawnSync } from 'node:child_process'
 import { writeJsonAtomic } from './atomic-json.ts'
+import { FABLE, HAIKU, OPUS, SONNET } from './model-ids.ts'
 export { writeJsonAtomic } from './atomic-json.ts'
 import { MainModelControl, modelStatusLines, type ModelMainLookup, type SeenModel } from './model-control.ts'
 import { SEND_NOW, SEND_NOW_LABEL, ControlWait } from './control-wait.ts'
@@ -1071,16 +1072,12 @@ const SHARED_TUI_SENDABLE_WITH_ARG = new Set(['/model', '/effort'])
  * Values are what gets typed after `/model ` in the claude TUI (alias or full id).
  */
 const DEFAULT_MODEL_CHOICES: Array<{ label: string; value: string }> = [
-  // 2026-11-12 (Joey TG 7059 "Fable都出到5.2了"): the current line-up per
-  // platform.claude.com models overview = Fable 5.2 / Opus 5.5 / Sonnet 5.5 /
-  // Haiku 5.5, each row replacing its older version (Joey 6392/6414 logic).
-  // Fable 5.2 needs CLI >=2.1.321 (2.1.281 answers "unrecognized_model"),
-  // Haiku 5.5 >=2.1.293, Sonnet 5.5 >=2.1.284; fleet moved to 2.1.322.
-  // Older ids stay reachable by typing `/model <id>`.
-  { label: '✨ Fable 5.2', value: 'claude-fable-5-2' },
+  { label: '✨ Fable 5.2', value: FABLE },
+  { label: '🏺 Opus 5.6', value: OPUS },
+  { label: '🎼 Sonnet 5.6', value: SONNET },
   { label: '🏺 Opus 5.5', value: 'claude-opus-5-5' },
   { label: '🎼 Sonnet 5.5', value: 'claude-sonnet-5-5' },
-  { label: '⚡ Haiku 5.5', value: 'claude-haiku-5-5' },
+  { label: '⚡ Haiku 5.5', value: HAIKU },
   { label: '↩️ Default（回 TUI 預設）', value: 'default' },
 ]
 

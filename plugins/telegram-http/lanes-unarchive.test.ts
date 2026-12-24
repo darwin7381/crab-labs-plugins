@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { acquireBotGuard } from './bot-lock.ts'
 import { journalFiles, journalNames } from './journal-files.ts'
 
 const dirs: string[] = []
@@ -19,6 +20,24 @@ function fixture() {
   return { dir, stateDir, pid, run }
 }
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+
+test('rollback refuses a starting daemon before it publishes bot.lock', () => {
+  const { dir, stateDir, run } = fixture() // bot.pid still points to the previous daemon
+  const archive = join(dir, 'lanes-archive.jsonl'), state = join(dir, 'state.json')
+  writeFileSync(archive, '{"id":"first"}\n')
+  writeFileSync(state, '{}')
+  const release = acquireBotGuard(stateDir)
+  try {
+    expect(existsSync(join(stateDir, 'bot.lock'))).toBe(false)
+    const result = run()
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr.toString()).toContain('bot.lock.guard is busy')
+    expect(readFileSync(state, 'utf8')).toBe('{}')
+    expect(existsSync(archive)).toBe(true)
+  } finally { release() }
+  expect(run().success).toBe(true)
+  expect(JSON.parse(readFileSync(state, 'utf8')).lanes.first.id).toBe('first')
+})
 
 test('offline rollback refuses a live PID before touching any source', () => {
   const { dir, stateDir, pid, run } = fixture()

@@ -86,6 +86,41 @@ async function allowed(fields: object = {}, list?: string) {
   expect(mainState()).toMatchObject({ state: 'idle', stopped_prompt: prompt })
 }
 
+test('main hook versions are visible and only the last 50 warned sessions survive a resume', async () => {
+  await start()
+  const health = async () => (await (await fetch(`http://127.0.0.1:${daemon.port}/healthz`)).json() as any).main_hook
+  const register = async (session_id: string, hook_version?: string) => {
+    const token = readFileSync(join(root, 'tok', String(daemon.port)), 'utf8').trim()
+    const result = await fetch(`http://127.0.0.1:${daemon.port}/lanes/main-event`, {
+      method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+      body: JSON.stringify({ event: 'SessionStart', pid: process.pid, source: 'resume', session_id, hook_version }),
+    })
+    expect(await result.json()).toMatchObject({ accepted: true })
+  }
+  const warnings = () => daemon.log().split('\n').filter(l => l.includes('main hook version'))
+  expect(await health()).toMatchObject({ version: '1.59.71', daemon_version: '1.59.71', status: 'ok' })
+  expect(warnings()).toHaveLength(0)
+  await register(session, '1.59.60')
+  expect(await health()).toMatchObject({ status: 'mismatch', version: '1.59.60' })
+  await register(randomUUID())
+  expect(await health()).toMatchObject({ status: 'unknown', version: null })
+  await register(session)
+  expect(warnings()).toHaveLength(2)
+  for (let i = 0; i < 48; i++) await register(randomUUID())
+  await register(session)
+  expect(warnings()).toHaveLength(50)
+  await register(randomUUID())
+  await register(session)
+  expect(warnings()).toHaveLength(52)
+  await daemon.stop()
+  expect(readFileSync(join(daemon.ws, '.lanes', 'state.json'), 'utf8')).not.toContain('hook_warnings')
+  await boot('')
+  await register(session, '1.59.60')
+  expect(warnings()).toHaveLength(53)
+  await hook('UserPromptSubmit')
+  expect(await health()).toMatchObject({ status: 'ok' })
+}, 30_000)
+
 test('three Tasks, one finished: Stop holds the main with the two remaining IDs and at most 60 characters per subject', async () => {
   await start()
   task('1', 'pending')
@@ -255,7 +290,7 @@ test('the real owed gate and open Tasks block in a single reason, with the owed 
   await hook('UserPromptSubmit', { prompt: `<channel did="${item().id}">測試用交代事項</channel>` })
   const held = await hook('Stop')
   expect(held.decision).toBe('block')
-  expect(held.reason).toMatch(/^這一輪還欠事沒交代[^\n]*測試用交代事項[^\n]*\n你手上還有 1 件現在就能做：#1 工作1。/)
+  expect(held.reason).toMatch(/^（收尾核對，不是新的指示[^）]*）這一輪還欠事沒交代[^\n]*測試用交代事項[^\n]*\n你手上還有 1 件現在就能做：#1 工作1。/)
   expect(audit()).toEqual([])
 }, 15_000)
 
