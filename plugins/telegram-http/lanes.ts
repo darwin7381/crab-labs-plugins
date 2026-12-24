@@ -2509,7 +2509,14 @@ function wakeItemOf(ev: InEvent, cfg: RouterCfg): WakeItem {
   // watchdog's STALL through BTCC, a program's notice too), so it is derived like an item with no kind; a wake-up field (wake=…) wins over any kind
   const sent = ev.item_kind && ev.item_kind !== 'peer_call' && !ev.wake && (WAKE_KINDS as readonly string[]).includes(ev.item_kind) ? ev.item_kind : null
   const kind = sent ?? sourceKindOf({ source: ev.source, from: ev.from }, ev, { alertSenders: cfg.alert_senders ?? [], roster: kindRoster })
-  const sub = ev.mail_call ? 'call_reply' : ev.source === 'mail' ? (ev.kind === 'mail_decision' ? 'decision' : ev.kind === 'mail_due' ? 'due' : String(ev.kind ?? '')) : undefined
+  let sub = ev.mail_call ? 'call_reply' : ev.source === 'mail' ? (ev.kind === 'mail_decision' ? 'decision' : ev.kind === 'mail_due' ? 'due' : String(ev.kind ?? '')) : undefined
+  if (ev.source === 'mesh' && ev.from === 'onsen' && ev.no_reply === true) {
+    const take = ev.item_kind === 'notice' && ev.onsen_items?.[0]?.kind === 'notice'
+    const fields = ev.text.split('｜', 8)
+    if ((ev.item_kind === 'item_notice' || take) && /^收件 #\d+$/.test(fields[0]) && fields[1]?.includes('/') && fields[2] === '通知' &&
+        fields[3]?.startsWith('onsen → 等的人 ') && fields[4] && /^失敗 \d+$/.test(fields[5]) && fields[6]) sub = fields[7]
+    else if (take && /^[a-z0-9_.-]+$/.test(fields[0])) sub = fields[1]
+  }
   return { kind, ...(ev.urgency ? { urgency: ev.urgency } : {}), ...(ev.no_reply ? { no_reply: true } : {}), sender: ev.from, ...(sub ? { sub } : {}),
     // Only an explicit field can lead a main batch. Body timing governs the reader and decision cards.
     ...(ev.deadline ? { deadline: ev.deadline } : {}),
@@ -3971,6 +3978,8 @@ async function applyRule(r: Rule, ev: InEvent): Promise<InboundDecision> {
       return { ...d, ...(t ? { thread: t.id } : {}), note: `${what}${d.note ? `: ${d.note}` : ''}` }
     }
     case 'ledger': {
+      const notices = r.id === 'wake:onsen-deadline' && ev.onsen_items?.length && takingItems() ? await takeRouterItems(itemReceiver!, ev.onsen_items) : null
+      if (notices && !notices.length) return { ...base, target: 'ledger', itemTake: 'unavailable' }
       const o = threadOwnerFor(ev)
       const thread = closed?.thread ?? o?.thread ?? ev.thread ?? null
       // Record the FYI before delivery so it stays in the activity list and the recipient owes no reply.
@@ -3979,6 +3988,10 @@ async function applyRule(r: Rule, ev: InEvent): Promise<InboundDecision> {
       ledger({ lane: 'router', thread, event: ev.id, kind: 'fyi',
         text: `${ev.from}${o ? `（回覆 ${o.owner} 的提問）` : ''}：${ev.text.slice(0, 300)}`,
         refs: { btcc_msg_id: ev.btcc_msg_id ?? null, ...(o ? { answers: o.owner } : {}) } })
+      if (notices) {
+        itemReceiver!.report(notices, 'completed')
+        return { ...base, target: 'ledger', itemTake: 'handled' }
+      }
       if ((o || closed) && ev.urgency !== 'silent') {
         const d = closed ?? await toThreadOwner(ev, o!, { ...base, thread: thread ?? undefined })
         // M1 offers an item while its delivery is open. Finishing the main turn meets it without a reply.

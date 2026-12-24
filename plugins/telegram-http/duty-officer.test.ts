@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync } from 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  DutyOfficer, MODEL, buildBundle, checkDo, classify, fit, numberedMenu, pendingIn, redact, scanTranscript, tailLines, thash,
+  DutyOfficer, MODEL, buildBundle, checkDo, classify, fit, hasHints, numberedMenu, pendingIn, redact, scanTranscript, tailLines, thash,
   type Decision, type ModelResult, type OfficerDeps, type PaneInfo, type Sent, type Tmux,
 } from './duty-officer.ts'
 
@@ -21,6 +21,10 @@ const WORKING = ['✻ Thinking… (12s · ↓ 300 tokens · esc to interrupt)', 
 const MENU = ['This session is 3d old and 600k tokens.', '  1. Resume from summary', '❯ 2. Resume full session', '  3. Don\'t ask me again'].join('\n')
 
 describe('screen', () => {
+  for (const hint of ['enter to select', 'enter to confirm']) test(`a lone menu hint overrides the idle footer (${hint})`, () => {
+    expect(hasHints([hint])).toBe(true)
+    expect(classify(tailLines(IDLE + '\n' + hint), '2.1.355')).toBe('OTHER')
+  })
   test('classify: dialog hints win over the spinner and the footer', () => {
     expect(classify(tailLines(DIALOG), '2.1.322')).toBe('OTHER')
     expect(classify(tailLines(IDLE), '2.1.322')).toBe('IDLE')

@@ -62,7 +62,7 @@ const TRANSCRIPT_TAIL_BYTES = 8 * 1024 * 1024
 const JOEY_ID = '1828173984'
 const SHELLS = new Set(['zsh', 'bash', 'sh', '-zsh', '-bash', '-sh', 'fish'])
 const FOOTER = ['bypass permissions on', '? for shortcuts']
-const HINTS = ['enter confirm', 'Enter to confirm', 'Enter to select', 'esc not now',
+const HINTS = ['enter confirm', 'Enter to confirm', 'enter to confirm', 'Enter to select', 'enter to select', 'esc not now',
   'Esc to cancel', 'esc to cancel', '↑/↓', 'Do you want to']
 // variables that would tie the `claude -p` child to a Claude Code session; the duty officer runs on its own
 const SCRUB_ENV = ['CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_SESSION_ID',

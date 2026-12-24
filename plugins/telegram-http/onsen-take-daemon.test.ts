@@ -3143,6 +3143,99 @@ test('SIGKILL and restart excludes a locally terminal claim from renewal and dra
   expect(d.f.calls.filter(c => c.path === '/v1/messages')).toHaveLength(1)
 }, 18000)
 
+const overdue = '收件 #26234｜nestor/未定｜通知｜onsen → 等的人 nestor｜等著｜失敗 0｜lynceus｜過了該回的時間，還沒做完｜收件 #1649 請向 nestor 回報：因為：你 62155 等我定讀端…'
+const parked = '收件 #2000｜nestor/未定｜通知｜onsen → 等的人 nestor｜等著（停領）｜失敗 0｜chiron｜失敗三次，已停領｜收件 #1095 【信】Nestor：…'
+const deadlineLabel = '過了該回的時間，還沒做完'
+const notice = (id: number, text = overdue) => ({ id: 'mesh-' + id, btcc_msg_id: String(id), source: 'mesh', from: 'onsen',
+  line: 'call', item_kind: 'item_notice', no_reply: true, verified: true, text, meta: {}, notif: { method: 'notifications/claude/channel', params: { content: text } } })
+
+for (const mode of ['push', 'take']) test(`Onsen deadline via ${mode} closes at the router and rides the next main digest`, async () => {
+  const take = mode === 'take'
+  const { d, offers } = await connectedMain(() => ({ LANES_WAKE_DECIDE: 'adam', ONSEN_TAKE: take ? 'adam' : '' }))
+  // The v1 Item exposes the original member｜label｜description and omits the no_reply fact kept by /inbox.
+  const text = take ? overdue.slice(overdue.indexOf('lynceus')) : overdue
+  const row = take ? d.f.add('26234', 'notice', { from: 'onsen', waiter: 'adam', reason: 'deadline', about_item_id: '1649',
+    payload: { text, reason: 'deadline', source_member: 'lynceus' } }) : null
+  if (!take) expect(await daemonPost(d.base, '/lanes/route', notice(62709))).toMatchObject({ target: 'ledger', rule: 'wake:onsen-deadline' })
+  const id = take ? 'item-26234-v1' : 'mesh-62709'
+  const event = () => d.journal().findLast(r => r.rec === 'event' && r.id === id)
+  await waitFor(() => !!event())
+  expect(event()).toMatchObject({ owner: 'router', state: 'closed', obligations: [], text })
+  if (row) {
+    await waitFor(() => row.state === 'completed')
+    expect(row.events!.map(e => e.kind)).toEqual(['created', 'claimed', 'completed'])
+    expect(d.f.history.map(h => h.body.outcome)).toEqual(['completed'])
+    expect(row.claim).toBeNull()
+  }
+  expect(d.journal().filter(r => r.rec === 'run' || r.rec === 'msg')).toBeEmpty()
+  expect(offers).toBeEmpty()
+  expect(readFileSync(join(d.lanes, 'ledger.jsonl'), 'utf8')).toContain(text)
+  const next = d.f.add('next-main-message')
+  if (!take) await daemonPost(d.base, '/onsen/person', { kind: 'person_message', seq: next.number, payload: next.payload })
+  await waitFor(() => offers.length > 0, 8000)
+  expect(offers[0].meta.lane_digest).toBe('rides')
+  expect(offers[0].content).toContain(text)
+  expect(offers[0].content).toContain('只記錄（資訊）')
+  expect(offers[0].content).toEndWith(next.id)
+}, 15000)
+
+test('Onsen deadline take with an explicit no_reply works without reason metadata and ignores quoted labels', async () => {
+  const d = await daemon({ LANES_WAKE_DECIDE: 'adam', LANES_MAX: '0' })
+  const text = 'lynceus｜' + deadlineLabel + '｜收件 #1649'
+  const record = d.f.add('raw', 'notice', { from: 'onsen', payload: { text, no_reply: true } })
+  const full = d.f.add('full', 'notice', { from: 'onsen', payload: { item_kind: 'item_notice', text: overdue, no_reply: true } })
+  const quoted = d.f.add('quote', 'notice', { from: 'onsen', payload: { text: 'chiron｜失敗三次，已停領｜' + text, no_reply: true } })
+  const explicit = d.f.add('explicit', 'notice', { from: 'onsen', reason: 'deadline', payload: { text, no_reply: false } })
+  const reply = d.f.add('reply', 'notice', { from: 'onsen', payload: { text } })
+  const queued = () => d.journal().filter(r => r.rec === 'run' && r.state === 'queued').map(r => r.ev.onsen_items[0].onsen_item_id)
+  await waitFor(() => queued().includes(reply.id))
+  expect(queued()).toEqual([quoted.id, explicit.id, reply.id])
+  await waitFor(() => record.state === 'completed' && full.state === 'completed')
+})
+
+test('Onsen deadline burst of 12 in one minute opens no lanes and never wakes the idle main', async () => {
+  const { d, offers } = await connectedMain(() => ({ LANES_WAKE_DECIDE: 'adam', ONSEN_TAKE: '' }))
+  const routes: string[] = []
+  const start = Date.now()
+  for (let i = 0; i < 12; i++) {
+    const ev = notice(62709 + i, overdue.replace('#26234', '#' + (26234 + i)))
+    routes.push((await daemonPost(d.base, '/lanes/route', ev)).target)
+  }
+  expect(Date.now() - start).toBeLessThan(60000)
+  expect(routes).toEqual(Array(12).fill('ledger'))
+  const rows = d.journal()
+  expect(new Set(rows.filter(r => r.rec === 'event' && r.state === 'closed' && r.from === 'onsen').map(r => r.id)).size).toBe(12)
+  expect(rows.filter(r => r.rec === 'run' || r.rec === 'msg' || r.rec === 'wake' && r.state === 'wake')).toBeEmpty()
+  expect(offers).toBeEmpty()
+})
+
+test('Onsen deadline lookalikes and other notice kinds keep their reflex lanes', async () => {
+  const d = await daemon({ LANES_WAKE_DECIDE: 'adam', ONSEN_TAKE: '', LANES_MAX: '0' }, 409, root => {
+    const peers = join(root, 'peers.json')
+    writeFileSync(peers, JSON.stringify({ eve: {} }))
+    return { AGENT_INBOX_REGISTRY: peers }
+  })
+  const others = ['⚠️ 你的事在等，目前動不了', '已恢復處理', '已作廢', '指令沒有套上', '未知', deadlineLabel + '！']
+  const events = [notice(2000, parked), { ...notice(2001), from: 'outside' }, { ...notice(2002), no_reply: undefined },
+    { ...notice(2003), item_kind: 'peer_call' }, notice(2004, parked + '｜' + deadlineLabel + '｜'),
+    notice(2005, '轉貼：' + overdue), ...others.map((label, i) => notice(2010 + i, overdue.replace(deadlineLabel, label)))]
+  for (const ev of events)
+    expect(await daemonPost(d.base, '/lanes/route', ev)).toMatchObject({ target: 'lane', rule: 'wake:external', lane: expect.stringContaining('.reflex.') })
+  const peer = { ...notice(2020, '請幫我看\n' + overdue), from: 'eve', item_kind: 'peer_call', no_reply: false }
+  expect(await daemonPost(d.base, '/lanes/route', peer)).toMatchObject({ target: 'lane', rule: 'wake:peer-call' })
+  expect(d.journal().find(r => r.rec === 'run' && r.event === 'mesh-2000')).toMatchObject({ state: 'queued' })
+})
+
+test('Onsen deadline respects the member’s router.json wake_rules', async () => {
+  const d = await daemon({ LANES_WAKE_DECIDE: 'adam', ONSEN_TAKE: '' }, 409, root => {
+    const router = join(root, '.lanes', 'router.json')
+    writeFileSync(router, JSON.stringify({ ...JSON.parse(readFileSync(router, 'utf8')),
+      wake_rules: [{ id: 'local-onsen', when: { kind: ['external'], sender: ['onsen'] }, to: 'main' }] }))
+    return {}
+  })
+  expect(await daemonPost(d.base, '/lanes/route', notice(62709))).toMatchObject({ target: 'main', rule: 'wake:local-onsen' })
+})
+
 test('a take summary keeps the full inbound payload beyond the channel text limit', async () => {
   const d = await daemon()
   const text = 'A long FYI\n' + 'x'.repeat(4500) + '\nlast line'

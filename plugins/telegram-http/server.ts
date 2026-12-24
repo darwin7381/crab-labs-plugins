@@ -5894,6 +5894,8 @@ async function routeInboxItem(row: InboxItem, change?: 'edited' | 'version'): Pr
   const refs = Object.fromEntries(row.refs.map(r => [r.kind, r.value]))
   if (row.kind === 'mail' && refs.mail) refs.conversation ??= refs.mail
   const cancellation = row.kind === 'notice' && payload.withdrawn_call_id
+  // Onsen writes these notices with no_reply, but its v1 Item omits that fact.
+  if (row.kind === 'notice' && row.from === 'onsen' && !cancellation && (payload.reason ?? row.reason) === 'deadline' && Lanes.wakeDecideOn()) payload.no_reply ??= true
   const result = await deliverPulled({ seq: row.number, kind: cancellation ? 'peer_cancel' : kinds[row.kind] ?? row.kind,
     ...(cancellation ? { peer_message_id: 'cm' + row.id } : {}), sender: row.from, relay: row.relay,
     dedupe: 'item:' + row.id, refs, payload }, false, item)
