@@ -98,7 +98,7 @@ test('main hook versions are visible and only the last 50 warned sessions surviv
     expect(await result.json()).toMatchObject({ accepted: true })
   }
   const warnings = () => daemon.log().split('\n').filter(l => l.includes('main hook version'))
-  expect(await health()).toMatchObject({ version: '1.59.68', daemon_version: '1.59.68', status: 'ok' })
+  expect(await health()).toMatchObject({ version: '1.59.70', daemon_version: '1.59.70', status: 'ok' })
   expect(warnings()).toHaveLength(0)
   await register(session, '1.59.60')
   expect(await health()).toMatchObject({ status: 'mismatch', version: '1.59.60' })

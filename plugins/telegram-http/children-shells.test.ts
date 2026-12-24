@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { estimateShallowMemoryUsageOf } from 'bun:jsc'
 import { appendFileSync, mkdtempSync, readSync, rmSync, truncateSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -157,6 +158,22 @@ test('journal replay recovers only transcript registrations since the current pr
   const restarted = new Journal(journal.path); restarted.load()
   expect(restarted.mainTranscripts(42, now).map(f => f.session_id)).toEqual(['before-clear','after-clear'])
   expect(restarted.mainTranscripts(43, now)).toEqual([])
+})
+
+test('branch and task keys do not retain large tool results or notifications', () => {
+  const uuid = '11111111-2222-4333-8444-555555555555', task = 'a1234567890abcdef', text = 'x'.repeat(96 * 1024)
+  add({ type: 'user', uuid, message: { content: [{ type: 'tool_result', tool_use_id: 'read', content: text }] } },
+    notice(task, 'completed', text))
+  reader = new ChildShells(readSync, () => 0)
+  read()
+  // JSC charges the backing storage to the actual Map key, even when it compares equal to a short string.
+  const history = reader['cursors'].get(path)!.history
+  const [branchKey] = history['at'].keys(), [taskKey] = history.returns.keys()
+  expect([branchKey, taskKey]).toEqual([uuid, task])
+  for (const key of [branchKey, taskKey]) expect(estimateShallowMemoryUsageOf(key)).toBeLessThan(1024)
+  read([])
+  read([], now + windowMs + 1)
+  expect(reader['cursors'].has(path)).toBe(false)
 })
 
 test('a fork from a neutral row retracts the launch on the abandoned branch', () => {
