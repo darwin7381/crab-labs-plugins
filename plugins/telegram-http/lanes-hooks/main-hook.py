@@ -53,7 +53,7 @@ def post(body, timeout, path='/lanes/main-event'):
     if not port:
         return {}
     if path == '/lanes/main-event':
-        body['hook_version'] = '1.59.70'
+        body['hook_version'] = '1.59.71'
     req = urllib.request.Request(f'http://127.0.0.1:{port}{path}', data=json.dumps(body, ensure_ascii=False).encode('utf-8'), method='POST',
                                  headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {token(port)}'})
     try:

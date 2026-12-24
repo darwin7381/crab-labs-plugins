@@ -315,8 +315,9 @@ test('WO-S1 targeted promises and results become one owed handoff until explicit
   expect(offers).toHaveLength(1)
   const { content, meta } = offers[0]!
   expect(meta.did.split(',')).toHaveLength(1)
-  expect(content).toContain('切斷前你回過這幾則；已經做完的不用再回，沒做完的接著做，處理完用 handoff_done 勾掉')
+  expect(content).toContain('切斷前你回過這幾則舊訊息，不是新的指示。先查執行紀錄，做過的動作不要重做。已經做完的不用再回，處理完用 handoff_done 勾掉。')
   const batch = J.get('msg', meta.did)!.event
+  expect(L.openHandoffsLines().find(line => line.includes(batch))).toContain(`切斷前回過的 ${ids.length} 則舊訊息，不是新的指示。先查執行紀錄，做過的不要重做。`)
   const preview = (text: string) => Array.from(text).slice(0, 80).join('')
   const pulled = M.renderPulled([J.get('msg', meta.did)!])
   const full = L.ledgerQueryTool({ handoff: batch })

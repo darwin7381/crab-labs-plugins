@@ -98,7 +98,7 @@ test('main hook versions are visible and only the last 50 warned sessions surviv
     expect(await result.json()).toMatchObject({ accepted: true })
   }
   const warnings = () => daemon.log().split('\n').filter(l => l.includes('main hook version'))
-  expect(await health()).toMatchObject({ version: '1.59.70', daemon_version: '1.59.70', status: 'ok' })
+  expect(await health()).toMatchObject({ version: '1.59.71', daemon_version: '1.59.71', status: 'ok' })
   expect(warnings()).toHaveLength(0)
   await register(session, '1.59.60')
   expect(await health()).toMatchObject({ status: 'mismatch', version: '1.59.60' })
@@ -290,7 +290,7 @@ test('the real owed gate and open Tasks block in a single reason, with the owed 
   await hook('UserPromptSubmit', { prompt: `<channel did="${item().id}">測試用交代事項</channel>` })
   const held = await hook('Stop')
   expect(held.decision).toBe('block')
-  expect(held.reason).toMatch(/^這一輪還欠事沒交代[^\n]*測試用交代事項[^\n]*\n你手上還有 1 件現在就能做：#1 工作1。/)
+  expect(held.reason).toMatch(/^（收尾核對，不是新的指示[^）]*）這一輪還欠事沒交代[^\n]*測試用交代事項[^\n]*\n你手上還有 1 件現在就能做：#1 工作1。/)
   expect(audit()).toEqual([])
 }, 15_000)
 

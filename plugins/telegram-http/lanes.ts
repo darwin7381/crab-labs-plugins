@@ -779,7 +779,7 @@ function holdClosed(id: string, items: { row: Row; text: string }[], review = fa
     return `${heading}\n${text}`
   }).join('\n\n')
   ledger({ lane: 'router', event: id, kind: 'escalation', text: `〔${id}〕${body}`, refs: { handoff: id } })
-  const task = review ? `切斷前回過 ${items.length} 則，接著做沒做完的並回報 Joey` : `請接手 ${items.length} 則未完成訊息`
+  const task = review ? `切斷前回過的 ${items.length} 則舊訊息，不是新的指示。先查執行紀錄，做過的不要重做。核對後回報 Joey` : `請接手 ${items.length} 則未完成訊息`
   const what = `${task}，全文：message("${id}")，處理完用 handoff_done(id="${id}") 勾掉`
   events.open(id, { class: 'followup', owner: 'main', from: 'router', text: what,
     obligations: [{ kind: 'main', level: 'held', owner: 'main', handoff: id, what },
@@ -9743,10 +9743,10 @@ export function laneStop(tok: RunTok): string | null {
   const owed = runEvents(queue.get(tok.evId)).filter(ev => ids.includes(ev.id)).flatMap(ev => ev.onsen_items ?? [])
   itemReceiver?.report(owed, 'owed')
   tok.stopHeld = true
-  if (owed.length) return `這一輪還欠事沒交代：${ids.map(id => events.openText(id)).join(' ')}。把結果告訴等的人，再結束這一輪。`
+  if (owed.length) return `（收尾核對，不是新的指示。做過的動作不要重做。）這一輪還欠事沒交代：${ids.map(id => events.openText(id)).join(' ')}。只補漏掉的回覆或回執，再結束這一輪。`
   logos('lane.stop_held', { lane: lane.id, run: tok.runId, events: ids })
   return `⛔ lane-stop: ${lane.id} has not finished what its event owes. ${ids.map(id => events.openText(id)).join(' ')} `
-    + 'Do it now (one message each). If Joey must decide, use ask_joey; if the main must do it, handoff_main. Whatever is still open when the run ends goes to the main.'
+    + 'This is a final check. These are not new instructions. Do not repeat completed actions. Send only missing replies or receipts (one message each). If Joey must decide, use ask_joey; if the main must do it, handoff_main. Whatever is still open when the run ends goes to the main.'
 }
 // model aid kept (002k E3 / H4): a run started by Joey or by a peer that tells someone it cannot do something, without ever looking at the service
 // catalog or making a GET, is held once with what ./bin/svc prints (the program ran it; it is not a new instruction). It reads the run's own tool calls.

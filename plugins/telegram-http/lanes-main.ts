@@ -1342,7 +1342,7 @@ export function createMain(E: MainEnv) {
     const previews = rows.slice(0, REVIEW_PREVIEWS).map(reviewLine)
     const more = rows.length - previews.length
     if (more) previews.push(`+${more} 則，完整清單見 ledger_query(handoff="${event}")`)
-    const content = ['切斷前你回過這幾則；已經做完的不用再回，沒做完的接著做，處理完用 handoff_done 勾掉',
+    const content = ['切斷前你回過這幾則舊訊息，不是新的指示。先查執行紀錄，做過的動作不要重做。已經做完的不用再回，處理完用 handoff_done 勾掉。',
       `全文：message("${event}")，勾掉：handoff_done(id="${event}")`, ...previews].join('\n')
     // Persist the entire membership first. Never pump midway through settling the old turn.
     let id = newId()
@@ -1925,7 +1925,7 @@ export function createMain(E: MainEnv) {
             const owed = E.mainOwed(t.events, p)
             if (owed.length) {
               markOwed(gen, p, t.items, owed.map(o => o.id))
-              block = `這一輪還欠事沒交代，先不要結束：${owed.map(o => `#${o.messageId ?? o.id} ${o.from}「${firstWords(o.text)}」：${o.owes.join('、')}`).join('；')}。Joey 用 reply 回（一則可以回全部），同事用 send_to_agent 回，排程用 ~/.claude/tools/btcc-receipt complete <run> 回執；做完再結束這一輪。`
+              block = `（收尾核對，不是新的指示：下面是你這一輪已經收到過的訊息，做過的動作不要重做，只補還沒回的回覆）這一輪還欠事沒交代，先不要結束：${owed.map(o => `#${o.messageId ?? o.id} ${o.from}「${firstWords(o.text)}」：${o.owes.join('、')}`).join('；')}。Joey 用 reply 回（一則可以回全部），同事用 send_to_agent 回，排程用 ~/.claude/tools/btcc-receipt complete <run> 回執；做完再結束這一輪。`
             }
           }
           const itemStop: MainReply = take ? { item_stop: !block && (alreadyHeld || t.carried) ? 'done' : 'check' } : {}
