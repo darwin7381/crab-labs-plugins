@@ -118,7 +118,7 @@ export function classify(lines: string[], cmd: string, extra: ReadonlySet<string
   return 'OTHER'
 }
 // /rate-limit-options (Chiron btcc 9583): at a quota wall every agent shows it at once and `claude -p` has no
-// quota either, so it is never sent to the model; com.btai.ratelimit-modal-guard answers it until it is merged here
+// quota either. Never send it to the model. Like com.btai.ratelimit-modal-guard, dismiss the confirmed menu with Esc.
 const RATE_LIMIT = /Stop and wait|Switch to usage credits|Upgrade your plan/
 const CONFIRM = /Esc.*cancel|Enter.*confirm/i
 export function isRateLimitMenu(lines: string[]): boolean {
@@ -126,10 +126,9 @@ export function isRateLimitMenu(lines: string[]): boolean {
   return RATE_LIMIT.test(t) && CONFIRM.test(t)
 }
 // WO-168 (Chiron #200727, 11-27 13:08Z; Joey TG chiron:2918 「這個偵測也不準對吧？根本沒撞到用量上線他卻在跳」: sandwich-master's limit had cleared at
-// 10:52:54Z, the officer read the line left under its prompt and asked Joey whether to buy credits, Action 393): a usage-limit screen is never the
-// officer's. Neither the menu (usage_limit_options; the connector takes it, 「停下來等」, WO-204) nor the line Claude Code leaves under the prompt after its
-// 2nd option: 「⚠ Usage limit reached · limit resets …」 / 「Continuing automatically at … · Esc to cancel · /usage-credits」 / 「to continue now」. Whether
-// a limit is hit is the keeper's state file, never this text; the officer does nothing on it: no model, no key, no question
+// 10:52:54Z, the officer read the line left under its prompt and asked Joey whether to buy credits, Action 393). Only dismiss a menu on the officer's
+// own pane when the record and text agree. Esc on 「Continuing automatically at … · Esc to cancel · /usage-credits」 would cancel the automatic resume.
+// The keeper's file still determines the limit. The connector's recovery probe (「停下來等」, WO-204) is independent.
 const USAGE_NOTICE = /Usage limit reached|Continuing automatically at|\/usage-credits|^\s*to continue now\s*$/
 export function withoutUsageNotice(lines: string[]): string[] { return lines.filter(l => !USAGE_NOTICE.test(l)) }
 export function hasUsageNotice(lines: string[]): boolean { return lines.some(l => USAGE_NOTICE.test(l)) }
@@ -720,7 +719,7 @@ export interface OfficerDeps {
   /** `to` is set only for a test target (config test_rulings_to); otherwise the daemon's rulings recipient. */
   mail(title: string, body: string, to?: string): Promise<string>
   recipients(): string[]
-  /** lanes-golive (C8): another program owns this screen (with lanes on: the main's usage-limit menu is the lanes main-wall probe's): its name, or null.
+  /** lanes-golive (C8): for screens without a recorded menu, the name of another program that owns the screen, or null.
    *  An owned screen is never judged, pressed or sent; absent = nobody else owns anything (the fleet's behaviour). */
   owner?(t: Target, lines: string[]): string | null
   log(level: 'info' | 'warn' | 'error', msg: string): void
@@ -758,7 +757,7 @@ const NO_CONFIG: Config = { enabled: [], dry_keys: false, test_targets: {}, test
 interface Rec { action: string; t: number; askId?: string; resolved?: boolean | null }
 interface PaneState { hash: string; state: State; since: number; rec: Rec | null; attendedLogged?: boolean }
 interface Ask {
-  /** WO-168: program, a question the program asks with no model (a re-arm another program promised Joey; the usage-limit menu's rule) */
+  /** WO-168: program, a question the program asks with no model (a re-arm another program promised Joey) */
   id: string; tmux: string; label: string; host: string; hash: string; created: string; kind: 'ask_joey' | 'unreadable' | 'program'; test?: boolean
   reason: string; text: string; options: Array<{ button: string; keys: string[] | null; means?: string
     /** WO-176 r2: the option as the screen shows it (the decision's on_screen) */
@@ -779,7 +778,7 @@ interface Ask {
   assignees?: string[]
   /** WO-176 r4: the permission prompt this question is about, taken when it was asked (MenuActions.bindPermission) */
   perm_bind?: PermBinding
-  /** WO-168: Joey's choice is not mailed to Chiron as a ruling (the usage-limit menu: his resource decision each time, never a rule to write down) */
+  /** WO-168: older usage-limit questions kept Joey's choice out of Chiron's rulings. We no longer ask about this menu. */
   no_ruling?: true
   /** WO-168 (own pane): the record's screen hash when it was asked: a tap presses only on that screen */
   screen_hash?: string | null
@@ -896,6 +895,7 @@ export class DutyOfficer {
   private readonly rulesDirs: string[]
   private readonly extra: Set<string>
   private readonly st = new Map<string, PaneState>()
+  private readonly lastLimitEsc = new Map<string, number>()
   private readonly busy = new Set<string>()
   private readonly asks = new Map<string, Ask>()
   private readonly lookFailed = new Map<string, number>()
@@ -1147,7 +1147,15 @@ export class DutyOfficer {
     // WO-168 item 6: the refusal-fallback picker has its own clock (modal-guard's: from first seen, whatever else on the screen moves); gone, it starts again
     if (lk.menu?.kind === 'refusal_fallback') { void this.refusalRule(t, lk, s, now).catch(e => this.event('error', { agent: t.label, tmux: t.tmux, where: 'refusal rule', error: String(e).slice(0, 300) })); return }
     this.refusalGone(t)
-    // WO-168 (Chiron #200727): a usage-limit screen is not the officer's: nothing judged, pressed or asked, whatever the record or the text says
+    // WO-168 (Chiron #200727): even a quoted menu can match the text. A known input box (typed or empty) rules it out.
+    if (lk.menu?.kind === 'usage_limit_options' && lk.typed == null && isRateLimitMenu(lines)) {
+      if (s.rec?.action === 'not_mine') { s.rec = null; s.since = now }
+      if (s.rec || now - s.since < 2000 || now - (this.lastLimitEsc.get(t.tmux) ?? -Infinity) < 30_000) return
+      this.busy.add(t.tmux)
+      void this.programPress(t, lk, s, ['Esc'], lk.menu.kind, '')
+        .catch(e => this.event('error', { agent: t.label, tmux: t.tmux, where: 'usage_limit_options', error: String(e).slice(0, 300) })).finally(() => this.busy.delete(t.tmux))
+      return
+    }
     if (state === 'OTHER' && usageLimitScreen(lines, lk.menu?.kind ?? null)) {
       if (!s.rec) { s.rec = { action: 'not_mine', t: now }; this.event('not_mine', { agent: t.label, tmux: t.tmux, why: 'usage_limit', screen_hash: hash, menu: lk.menu?.kind ?? null }) }
       return
@@ -1158,7 +1166,7 @@ export class DutyOfficer {
     // WO-168: the program's rules for the menus the record names on the own pane (Chiron's rulings, as code, not for the model):
     //   switch_confirm       a /model or /effort confirm still up after the stall: no program is taking it: Esc (No, go back); model and effort unchanged
     //   refusal_fallback     above (refusalRule)
-    //   usage_limit_options  not the officer's (above)
+    //   usage_limit_options  one silent Esc on a stable menu (above)
     if (!s.rec && lk.menu && lk.menu.kind === 'switch_confirm') {
       const who = await this.attended(t.tmux)
       if (who != null) {
@@ -1304,7 +1312,7 @@ export class DutyOfficer {
 
   /** Press `keys` if the screen is still the one that was judged; returns the screen afterwards. */
   /** WO-168: `screenHash`, the record's screen hash the decision was made on (the own pane): the screen must still be that one too */
-  private async pressKeys(tmux: string, hash: string, keys: string[], dry: boolean, byJoey = false, screenHash: string | null = null): Promise<{ ok: false; now: Look; off?: boolean; attended?: boolean } | { ok: true; after: Look; leftMode: boolean; at: number
+  private async pressKeys(tmux: string, hash: string, keys: string[], dry: boolean, byJoey = false, screenHash: string | null = null, limitEsc = false): Promise<{ ok: false; now: Look; off?: boolean; attended?: boolean } | { ok: true; after: Look; leftMode: boolean; at: number
     /** WO-97: the keys were sent a second time (the screen had not changed after the first) */
     retried?: boolean; waitedMs?: number }> {
     if (!this.stillOn(tmux)) return { ok: false, now: null, off: true }
@@ -1323,13 +1331,14 @@ export class DutyOfficer {
       }
     }
     await send()
+    if (limitEsc) this.lastLimitEsc.set(tmux, this.now())
     // WO-97 (Chiron 07:46Z; claude-kot 11-26 07:18Z, ask 67ecdc67: a /clear's screen changed 13 s after the Enter, the officer looked once at 2 s and told
     // Joey 「畫面沒變」): the screen is looked at until it changes, up to changeWaitMs. Unchanged, the screen is still the one judged: the same keys once
-    // more (the first may only have picked the completion), and the same wait; only then is it unchanged
+    // more (the first may only have picked the completion), and the same wait. A usage-limit Esc is never repeated on an unchanged screen.
     const moved = (x: Look): boolean => !x || x.hash !== hash || x.state === 'IDLE' || x.state === 'WORKING' || (screenHash != null && x.screenHash !== screenHash)
     let after = await this.waitForChange(tmux, moved)
     let retried = false
-    if (after && !moved(after) && this.stillOn(tmux)) {
+    if (!limitEsc && after && !moved(after) && this.stillOn(tmux)) {
       retried = true
       if (after.info.inMode) await this.d.tmux.cancelMode(tmux)
       await send()
@@ -1662,12 +1671,13 @@ export class DutyOfficer {
   }
 
   /** WO-168: keys the program's rule presses itself (no model): pressed only if the screen is still the one seen (the officer's tail hash and the record's
-   *  screen hash), the screen looked at after; the press is recorded as an Action resolved by the duty officer. Returns the screen after, null: not pressed */
+   *  screen hash), then checked again. Only the usage-limit Esc skips both the WO-97 retry and the resolved Action. */
   private async programPress(t: Target, lk: NonNullable<Look>, s: PaneState, keys: string[], rule: string, summary: string): Promise<Look | 'not_pressed'> {
     s.rec = { action: `program:${rule}`, t: this.now() }
     const dry = this.config().dry_keys
     {
-      const r = await this.pressKeys(t.tmux, lk.hash, keys, dry, false, lk.screenHash ?? null)
+      const limitEsc = rule === 'usage_limit_options'
+      const r = await this.pressKeys(t.tmux, lk.hash, keys, dry, false, lk.screenHash ?? null, limitEsc)
       if (!r.ok) {
         this.event('aborted', { agent: t.label, tmux: t.tmux, rule, keys, why: r.off ? 'switched off before pressing' : r.attended ? 'a person started typing before pressing' : 'screen changed before pressing' })
         this.setRec(t.tmux, lk.hash, null)
@@ -1675,6 +1685,7 @@ export class DutyOfficer {
       }
       this.event('pressed', { agent: t.label, tmux: t.tmux, rule, keys, screen_hash: lk.hash, record_hash: lk.screenHash ?? null, pressed_at: iso(r.at),
         ...(dry ? { dry_keys: true } : { after_state: r.after?.state ?? null, after_tail: r.after?.lines ?? null }) })
+      if (limitEsc) return dry ? null : r.after
       const acts = this.d.actions
       const pane = dry ? null : this.actionPane(t, { _menu_kind: lk.menu?.kind ?? null })
       if (acts && pane && !dry) {
@@ -1773,7 +1784,7 @@ export class DutyOfficer {
       const lk = await this.look(tmux)
       if (!lk) return { result: 'unreadable', options: [] }
       if (lk.state !== 'OTHER') return { result: 'no_menu', options: [] }
-      // WO-168 (Chiron #200727): a usage-limit screen is not put to Joey (the connector takes the menu; the keeper's file says whether a limit is hit)
+      // WO-168 (Chiron #200727): never ask Joey about a usage limit. Only step() may dismiss the recorded menu.
       if (usageLimitScreen(lk.lines, lk.menu?.kind ?? null)) { this.event('rearm', { agent: this.labels.get(tmux) ?? tmux, tmux, how: 'not_mine', why: 'usage_limit' }); return { result: 'not_mine', options: [] } }
       const t: Target = { label: this.labels.get(tmux) ?? tmux, tmux, projectsDir: null }
       // WO-168: the own pane's options are the record's (as the screen shows them); a roamer pane's, read from its text as before

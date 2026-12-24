@@ -2,8 +2,7 @@
 //   it reads state, menu kind, options and freshness from the status record of the look it acts on (no capture of its own on that pane), and keeps
 //   its rulings: /model, /resume and trust-folder menus judged and handled as before (ticket criterion 6)
 //   program rules, as code, not for the model:
-//     usage_limit_options  not the officer's (Chiron's v3, 11-27: the lanes main-wall probe takes it, choosing 「停下來等」): left to that owner; lanes off,
-//                          left to modal-guard, as before
+//     usage_limit_options  Esc like modal-guard on the own pane only. Chiron's v3 (11-27) left this to the lanes main-wall probe.
 //     switch_confirm       still up after the stall (no program took it): Esc (No, go back)
 //     refusal_fallback     modal-guard's rule moved in: 120 s from first seen, then Esc and its notice; once per 5 min; the 3rd in 30 min: no Esc, no
 //                          notice, the alert; left to modal-guard while its script is installed (one of them, never both)
@@ -29,7 +28,7 @@ const decision = (over: Partial<Decision> = {}): Decision => ({
   to_joey: '', unsure: [], options: [{ on_screen: 'Esc to cancel', means: '關掉', button: 'Esc', keys: ['Esc'] }], ...over })
 
 function rig(o: { screen?: string; verdict?: (t: string) => ScreenVerdict | null; model?: () => ModelResult; config?: Record<string, unknown>; modalGuard?: boolean
-  onKey?: (k: string, p: { screen: string }) => void; prog?: StatusView; owner?: boolean } = {}) {
+  onKey?: (k: string, p: { screen: string }) => void; prog?: StatusView; owner?: boolean; noRecord?: boolean; roamer?: boolean } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'do168-home-')), dir = join(home, 'do'), rules = mkdtempSync(join(tmpdir(), 'do168-rules-'))
   mkdirSync(dir, { recursive: true })
   if (o.modalGuard) { mkdirSync(join(home, '.claude', 'scripts'), { recursive: true }); writeFileSync(join(home, '.claude', 'scripts', 'ratelimit-modal-guard.sh'), '#!/bin/sh\n') }
@@ -46,6 +45,7 @@ function rig(o: { screen?: string; verdict?: (t: string) => ScreenVerdict | null
     tmux: 'claude-x',
     look: async (): Promise<PaneLook> => { looks++; const v = stripAnsi(pane.screen); return { at: clock, seq: ++seq, cmd: '2.1.322', inMode: false, path: '/nowhere', visible: v, visibleAnsi: pane.screen, text: v } },
     recordOf: (l: PaneLook) => {
+      if (o.noRecord) return null
       const parts = regionParts(l.visible), hash = screenHash(parts)
       return { view: composeRecord(o.verdict?.(l.visible) ?? null, parts.st, prog, { alive: true }, { hash, seen_at: l.at, facts: screenFacts(l.visible, l.visibleAnsi, parts.st) }).view, hash }
     },
@@ -54,7 +54,7 @@ function rig(o: { screen?: string; verdict?: (t: string) => ScreenVerdict | null
     open: (f, _k, made) => { acts.push(`open:${f.menu_kind}:${f.options.map(x => x.label).join('|')}`); setTimeout(() => made('a1', 1), 0) },
     pressed: (f, id) => { acts.push(`pressed:${f.menu_kind}:${id}:${f.assignees.join(',')}`) }, answered: (_r, id) => { acts.push(`answered:${id}`) },
     applied: () => { acts.push('applied') }, cancel: (_r, why) => { acts.push(`cancel:${why}`) } }
-  const deps: OfficerDeps = { listTargets: async () => [{ label: 'claude-x', tmux: 'claude-x', projectsDir: null }], tmux, ownPane, actions,
+  const deps: OfficerDeps = { listTargets: async () => [{ label: 'claude-x', tmux: 'claude-x', projectsDir: null }], tmux, ownPane: o.roamer ? undefined : ownPane, actions,
     model: async () => { calls++; return o.model ? o.model() : { decision: decision(), meta: {}, fail: null } },
     send: async (_c, text, buttons) => { sent.push({ text, buttons }); return [{ chat: '1828173984', msg: 100 + sent.length }] }, edit: async () => {},
     mail: async (title) => { mails.push(title); return '#1' }, recipients: () => ['1828173984'], log: () => {}, now: () => clock, sleep: async ms => { clock += ms },
@@ -63,7 +63,7 @@ function rig(o: { screen?: string; verdict?: (t: string) => ScreenVerdict | null
   const settle = async () => { for (let i = 0; i < 30; i++) await new Promise(r => setTimeout(r, 0)) }
   const advance = async (ms: number) => { clock += ms; await off.tick(); await settle() }
   const log = () => { try { return readFileSync(join(dir, 'log.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)) } catch { return [] as any[] } }
-  return { off, pane, keys, typed, sent, mails, acts, alerts, advance, settle, log, home, calls: () => calls, captures: () => captures, looks: () => looks, clock: () => clock }
+  return { off, tmux, pane, keys, typed, sent, mails, acts, alerts, advance, settle, log, home, calls: () => calls, captures: () => captures, looks: () => looks, clock: () => clock }
 }
 
 describe('the record\'s state as the officer\'s', () => {
@@ -140,7 +140,7 @@ describe('text typed and left in the input box (rulings §2: a /clear with its c
 const NOTICE_SCREEN = ['     ◼ 主力那台換 CPX62：腳本＋排練交了（Nestor #200689）', '     … +4 tasks (1 in progress, 1 open, 2 done)', '─'.repeat(80), '❯ ', '─'.repeat(80),
   '  ⚠ Usage limit reached · limit resets Dec 3 at 11pm', '    Continuing automatically at Dec 3 at 11pm · Esc to cancel · /usage-credits', '    to continue now',
   '  Fable 5.2 · 7d 12%', '  ⏵⏵ bypass permissions on · 3 shells · esc to interrupt · ctrl+t to hide tas…'].join('\n')
-describe('a usage-limit screen is never the officer\'s (Chiron #200727, 11-27 13:08Z; Joey TG chiron:2918; Action 393)', () => {
+describe('usage limits (Chiron #200727, 11-27 13:08Z; Joey TG chiron:2918; Action 393)', () => {
   // Claude Code 2.1.355, 2026-12-24, with the original indent and lowercase footer.
   const options = [
     '  What do you want to do?',
@@ -148,37 +148,121 @@ describe('a usage-limit screen is never the officer\'s (Chiron #200727, 11-27 13
     '    2. Wait here, then continue automatically at Dec 29 at 6am',
     '    3. Switch to usage credits',
   ]
+  const menu = (footer = '  enter to confirm · esc to cancel') => [...options, footer].join('\n')
+  const permission = ['─'.repeat(80), ' Bash command', '   ls', ' Do you want to proceed?', ' ❯ 1. Yes', '   2. No', ' Esc to cancel · Tab to amend'].join('\n')
+  const otherDialogs = [permission, fx('cc-01-start.plain'), fx('yes-no-confirm-2.txt')]
+  const silent = (r: ReturnType<typeof rig>, keys: string[] = []) => {
+    expect(r.keys).toEqual(keys)
+    expect({ calls: r.calls(), sent: r.sent, typed: r.typed, acts: r.acts, mails: r.mails, alerts: r.alerts })
+      .toEqual({ calls: 0, sent: [], typed: [], acts: [], mails: [], alerts: [] })
+  }
   for (const footer of ['  enter to confirm · esc to cancel', '  Enter to confirm · Esc to cancel']) {
     test('recognizes the usage-limit menu without a verdict: ' + footer.trim(), () => {
       const lines = [...options, footer]
       expect({ isRateLimitMenu: isRateLimitMenu(lines), usageLimitScreen: usageLimitScreen(lines) })
         .toEqual({ isRateLimitMenu: true, usageLimitScreen: true })
     })
+    test('Esc only, after seeing the same menu for at least 2 s: ' + footer.trim(), async () => {
+      const r = rig({ screen: menu(footer), onKey: (_, p) => { p.screen = IDLE } })
+      await r.advance(0); silent(r)
+      await r.advance(1999); silent(r)
+      await r.advance(1); silent(r, ['Escape'])
+      expect(r.log().filter(e => e.event === 'pressed')).toMatchObject([{ rule: 'usage_limit_options', keys: ['Esc'], after_state: 'IDLE' }])
+      expect(r.log().some(e => e.event === 'not_mine')).toBe(false)
+    })
   }
-  test('usage-limit options without the footer are not a menu', () => {
+  test('a usage_limit_options verdict without a matching footer cannot trigger Esc', async () => {
     expect(isRateLimitMenu(options)).toBe(false)
     expect(usageLimitScreen(options)).toBe(false)
+    const r = rig({ screen: options.join('\n'), verdict: () => ({ state: 'waiting_for_human', menu: 'usage_limit_options', p: 1, by: 'jev' }) })
+    await r.advance(0); await r.advance(9000); silent(r)
+    expect(r.log().find(e => e.event === 'not_mine')).toMatchObject({ menu: 'usage_limit_options' })
   })
-  test('without a judge the lowercase menu is left alone, with no question sent', async () => {
-    const r = rig({ screen: [...options, '  enter to confirm · esc to cancel'].join('\n'),
-      model: () => ({ decision: null, meta: {}, fail: 'timeout 60s' }) })
-    await r.advance(0); await r.advance(9000)
-    expect({ calls: r.calls(), messages: r.sent.length }).toEqual({ calls: 0, messages: 0 })
-    expect(r.keys).toEqual([])
-    expect(r.log().find(e => e.event === 'not_mine')).toMatchObject({ why: 'usage_limit', menu: 'usage_limit_options' })
-  })
-  test('the menu, named by the record: no model, no key, nothing sent, no Action; one not_mine row', async () => {
+  test('unchanged menu: one Esc, no 15 s retry or repeat even after an hour', async () => {
     const r = rig({ screen: fx('lab-limit-options-menu.txt') })
-    await r.advance(0); await r.advance(9000); await r.advance(60_000)
-    expect(r.calls()).toBe(0); expect(r.keys).toEqual([]); expect(r.sent).toEqual([]); expect(r.acts).toEqual([])
-    expect(r.log().filter(e => e.event === 'not_mine')).toMatchObject([{ why: 'usage_limit', menu: 'usage_limit_options' }])
+    await r.advance(0); await r.advance(3000)
+    silent(r, ['Escape'])
+    for (const ms of [3000, 12_000, 30_000, 60_000, 3_600_000]) await r.advance(ms)
+    silent(r, ['Escape'])
+    expect(r.log().filter(e => e.event === 'pressed')).toHaveLength(1)
   })
-  test('the same with Jev\'s verdict naming it, while walled, and with the lanes\' owner hook there', async () => {
+  test('a different menu starts its own 2 s, but the pane keeps the 30 s gap even across an idle screen', async () => {
+    const r = rig({ screen: menu(), onKey: (_, p) => { p.screen = IDLE } })
+    await r.advance(0)
+    r.pane.screen = fx('lab-limit-options-menu.txt')
+    await r.advance(3000); silent(r)
+    await r.advance(2000); silent(r, ['Escape'])
+    const first = T0 + 5000
+    await r.advance(0)
+    r.pane.screen = menu()
+    await r.advance(3000); await r.advance(first + 29_999 - r.clock()); silent(r, ['Escape'])
+    await r.advance(1); silent(r, ['Escape', 'Escape'])
+    expect(r.log().filter(e => e.event === 'pressed').map(e => Date.parse(e.pressed_at))).toEqual([first, first + 30_000])
+  })
+  test('a person at the terminal aborts the press, the same menu gets Esc after 120 s of inactivity', async () => {
+    const r = rig({ screen: menu() })
+    r.tmux.clientActivity = async () => T0
+    await r.advance(0); await r.advance(3000); await r.advance(116_999); silent(r)
+    expect(r.log().find(e => e.event === 'aborted')).toMatchObject({ why: 'a person started typing before pressing' })
+    await r.advance(1); silent(r, ['Escape'])
+  })
+  test('abort if a notice, another dialog or a draft replaces the menu before the final look', async () => {
+    for (const screen of [NOTICE_SCREEN, ...otherDialogs, TYPED]) {
+      const r = rig({ screen: menu() })
+      r.tmux.clientActivity = async () => { r.pane.screen = screen; return null }
+      await r.advance(0); await r.advance(3000); silent(r)
+      expect(r.log().find(e => e.event === 'aborted')).toMatchObject({ rule: 'usage_limit_options', why: 'screen changed before pressing' })
+    }
+  })
+  test('abort on a change above the last 12 rows that only the record hash sees', async () => {
+    const r = rig({ screen: fx('lab-limit-options-menu.txt') })
+    r.tmux.clientActivity = async () => { r.pane.screen = r.pane.screen.replace(/^.+/, 'Changed above tail'); return null }
+    await r.advance(0); await r.advance(3000); silent(r)
+    expect(r.log().find(e => e.event === 'aborted')).toMatchObject({ why: 'screen changed before pressing' })
+  })
+  test('Jev names the menu while walled and the lanes owner hook is present: still just Esc', async () => {
     const r = rig({ owner: true, screen: fx('lab-limit-options-menu.txt'), verdict: () => ({ state: 'waiting_for_human', menu: 'usage_limit_options', p: 1, by: 'jev' }),
       prog: { state: 'idle', detail: { queued_joey: 0, walled: { until: '2026-12-01T06:00:00Z', kind: 'weekly' } }, last_activity_at: null } })
-    await r.advance(0); await r.advance(9000)
-    expect(r.calls()).toBe(0); expect(r.keys).toEqual([]); expect(r.sent).toEqual([])
-    expect(r.log().find(e => e.event === 'not_mine')).toBeTruthy()
+    await r.advance(0); await r.advance(9000); silent(r, ['Escape'])
+  })
+  test('a reply or tool output quotes the entire menu above a live input box', async () => {
+    for (const source of ['● Example', '  ⎿  Tool output']) {
+      const screen = [source, menu(), '─'.repeat(80), '❯ ', '─'.repeat(80), '  ? for shortcuts'].join('\n')
+      // Even a mistaken verdict on the tool output must leave the input box alone.
+      const r = rig({ screen, verdict: () => source.startsWith('●') ? null : { state: 'waiting_for_human', menu: 'usage_limit_options', p: 1, by: 'jev' } })
+      await r.advance(0); await r.advance(9000); silent(r)
+    }
+  })
+  test('permission, trust folder and model switch dialogs get no early Esc (switch_confirm keeps its own 8 s rule)', async () => {
+    for (const screen of otherDialogs) {
+      const r = rig({ screen })
+      await r.advance(0); await r.advance(3000); await r.advance(4999); silent(r)
+    }
+  })
+  test('a roamer and an own pane with no record stay hands-off even with matching text', async () => {
+    for (const o of [{ roamer: true }, { noRecord: true }]) {
+      const r = rig({ ...o, screen: menu() })
+      await r.advance(0); await r.advance(3000); await r.advance(60_000); silent(r)
+      expect(r.log().filter(e => e.event === 'not_mine')).toMatchObject([{ why: 'usage_limit', menu: null }])
+    }
+  })
+  test('the record becomes available on an unchanged pane: wait for two matching looks', async () => {
+    const opts = { noRecord: true, screen: menu() }
+    const r = rig(opts)
+    await r.advance(0); await r.advance(3000); silent(r)
+    opts.noRecord = false
+    await r.advance(3000); silent(r)
+    await r.advance(2000); silent(r, ['Escape'])
+  })
+  test('dry_keys simulates the press', async () => {
+    const dry = rig({ screen: menu(), config: { dry_keys: true } })
+    await dry.advance(0); await dry.advance(3000); silent(dry)
+    expect(dry.log().find(e => e.event === 'pressed')).toMatchObject({ keys: ['Esc'], dry_keys: true })
+  })
+  test('the disabled officer never attempts a press', async () => {
+    const off = rig({ screen: menu(), config: { enabled: [] } })
+    await off.advance(0); await off.advance(9000); silent(off)
+    expect(off.looks()).toBe(0)
   })
   test('the line left under the prompt (sandwich-master 13:00:34Z), even if a judge calls it a menu: not the officer\'s', async () => {
     const r = rig({ screen: NOTICE_SCREEN, verdict: () => ({ state: 'waiting_for_human', menu: 'other', p: 0.9, by: 'jev' }) })
