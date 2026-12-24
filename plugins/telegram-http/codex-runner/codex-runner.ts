@@ -1991,9 +1991,15 @@ export class CodexRunner {
     if (this.stopped || !this.walled() || this.probingWall) return
     this.probingWall = true
     try {
+      let tag: string | null | undefined
       if (this.residentOn() && this.app && !this.app.closed) {     // the resident app-server says it without a run (account/rateLimits/read)
+        if (!(await this.resConnect())) return
+        if (await this.renewIfStale(true) && !(await this.resConnect())) return
+        tag = this.app.hello?.tag
+        if (tag !== this.wantTag()) return
         let r: any = null
         try { r = await this.app.request('account/rateLimits/read', {}, 30_000) } catch (e) { this.log('warn', `usage-limit probe: ${e}`) }
+        if (tag !== this.wantTag()) return
         if (r && r.ordinaryUsageAllowed === true && !((r.rateLimits?.primary?.usedPercent ?? 0) >= 100)) {
           this.log('info', `the account's usage limit has lifted (the app-server says ordinary use is allowed): starting again`)
           this.state.walled_until = this.state.walled_since = this.state.walled_note = null
@@ -2017,6 +2023,7 @@ export class CodexRunner {
         const t = setTimeout(() => { try { process.kill(-child.pid!, 'SIGKILL') } catch {}; res(null) }, 180_000)
         child.on('exit', c => { clearTimeout(t); res(c) }); child.on('error', () => { clearTimeout(t); res(null) })
       })
+      if (tag && tag !== this.wantTag()) return
       const ev = readEvents(out)
       const wall = usageWall(ev.error, this.now())
       if (wall) { this.state.walled_until = new Date(wall).toISOString(); this.save() }
@@ -2081,8 +2088,8 @@ export class CodexRunner {
   /** connect to the member's app-server (app-broker: started when nothing listens); a new instance gets the thread loaded, and a turn that
    *  was going in the old one is listed again in a new turn */
   async resConnect(): Promise<boolean> {
-    if (this.app && !this.app.closed && this.app.hello) return true
     if (this.appConnecting) return this.appConnecting
+    if (this.app && !this.app.closed && this.app.hello) return this.app.hello.tag !== ''
     this.appConnecting = (async (): Promise<boolean> => {
       const sock = this.appSock()
       this.linkFleetDoc()
@@ -2101,7 +2108,13 @@ export class CodexRunner {
       if (!hello || this.stopped) { if (!this.stopped) this.log('error', `resident: no app-server at ${sock} (see ${join(this.cfg.stateDir, 'app-broker.log')}); trying again in 10 s`); client.close(); this.later(10_000, () => void this.resConnect()); return false }
       this.app = client
       const rs = this.res()
+      this.accountHash ||= hello.tag?.split(':')[1] ?? ''
       if (rs.instance !== hello.instance) {
+        if (rs.instance && hello.tag?.includes(':') && (await client.request('account/read', {}).catch(() => null))?.account === null) {
+          hello.tag = ''                                          // login missing at launch: leave work queued until the idle retry
+          this.later(60_000, () => this.renewIfStale())
+          return false
+        }
         // one writer per history: a `codex exec` run of the home session from before (the switch to resident) ends first
         for (let i = 0; this.homeExecBusy() && !this.stopped; i++) { if (i % 30 === 0) this.log('info', `resident: waiting for the home session's codex exec run to end before loading its thread`); await Bun.sleep(2_000) }
         if (this.stopped) return false
@@ -2201,7 +2214,7 @@ export class CodexRunner {
     if (!(await this.resConnect())) { j.state = 'queued'; this.changed(j); return }
     // no turn going on, and the app-server is older than the member's settings or persona (edited while it was idle): a new one first, so
     // this turn reads them (Codex stop review 12-22: a persona edited while idle missed the next turn)
-    if (!this.res().turn_id && this.app?.hello && this.app.hello.tag !== this.wantTag()) {
+    if (!this.res().turn_id && this.app?.hello && this.app.hello.tag?.split(':')[0] !== this.wantTag(false)) {
       if (!(await this.renewNow()) || !(await this.resConnect())) { j.state = 'queued'; this.changed(j); this.later(5_000, () => this.pump()); return }
     }
     const rs = this.res(), app = this.app!
@@ -2504,16 +2517,20 @@ export class CodexRunner {
       this.save()
     }).catch(e => this.log('error', `resident: the turn after the rollover did not start: ${e}`))
   }
-  /** what the app-server should have been started with: its arguments and the member's persona (Codex reads <CODEX_HOME>/AGENTS.md when the
-   *  thread loads; bench 12-22 04:04Z: an edited AGENTS.md was read after the restart, the same thread resumed) */
-  wantTag(): string {
+  private accountHash = ''
+  /** Turn intake and reminders check only the original settings. A login change waits for idle. */
+  wantTag(withAccount = true): string {
+    if (withAccount) try {
+      const id = JSON.parse(readFileSync(join(this.cfg.codexHome ?? process.env.CODEX_HOME ?? join(homedir(), '.codex'), 'auth.json'), 'utf8'))?.tokens?.account_id
+      if (typeof id === 'string' && id.trim()) this.accountHash = Bun.SHA256.hash(id, 'hex').slice(0, 16)
+    } catch {}
     let persona = ''
     try { persona = readFileSync(join(this.cfg.codexHome ?? '', 'AGENTS.md'), 'utf8') } catch {}
     // 12-22 (Chiron mesh 57896 §1): the root AGENTS.md (the fleet's global rules, linked) and the fleet's file for Codex members count too
     for (const f of [join(this.cfg.root, 'AGENTS.md'), this.cfg.fleetDoc]) if (f) try { persona += '\n\u0000' + readFileSync(f, 'utf8') } catch {}
     let tools = ''
     try { tools = readFileSync(join(import.meta.dir, 'fleet-mcp.ts'), 'utf8') } catch {}   // the tools' own code: a new version is loaded at the next idle moment
-    return brokerTag(this.cfg.codexBin, [...this.appArgs(), `persona:${Bun.hash(persona).toString(16)}`, `tools:${Bun.hash(tools).toString(16)}`, 'env:v2'])
+    return brokerTag(this.cfg.codexBin, [...this.appArgs(), `persona:${Bun.hash(persona).toString(16)}`, `tools:${Bun.hash(tools).toString(16)}`, 'env:v2']) + (withAccount && this.accountHash ? ':' + this.accountHash : '')
   }
   /** restart the app-server now (no turn going on): its socket gone, the next connect starts a new one; false: it did not end */
   private async renewNow(): Promise<boolean> {
@@ -2531,11 +2548,13 @@ export class CodexRunner {
   }
   /** an app-server an older runner started (other tools, other settings), or with a persona since changed, is restarted once no turn goes on:
    *  the next connect starts a new one */
-  private renewIfStale(): void {
+  private renewIfStale(probe = false): void | Promise<boolean> {
     const h = this.app?.hello, rs = this.res()
-    if (!h || this.stopped || rs.turn_id || this.app?.closed || this.feeding > 0 || this.moving) return
+    if (!h || this.stopped || this.app?.closed || this.feeding > 0 || this.moving) return
+    if (rs.instance === h.instance && (rs.turn_id || rs.turn_jobs.length)) return
     const want = this.wantTag()
     if (h.tag === want) return
+    if (probe) return this.renewNow()
     this.log('info', `resident: app-server ${h.instance.slice(0, 8)} was started with other settings (tag ${h.tag ?? 'none'}, now ${want}): restarted while idle`)
     try { process.kill(h.pid, 'SIGTERM') } catch {}
   }
@@ -2549,7 +2568,7 @@ export class CodexRunner {
       ...left.map(x => `- #${x.id} ${this.resWho(x)}：${cut((x.own_text ?? x.text).split('\n').find(l => l.trim()) ?? '', 120)}`)].join('\n')
     this.feedChain = this.feedChain.then(async () => {
       if (!(await this.resConnect())) return
-      if (!rs.turn_id && this.app?.hello && this.app.hello.tag !== this.wantTag() && (!(await this.renewNow()) || !(await this.resConnect()))) throw new Error('the app-server could not be renewed')
+      if (!rs.turn_id && this.app?.hello && this.app.hello.tag?.split(':')[0] !== this.wantTag(false) && (!(await this.renewNow()) || !(await this.resConnect()))) throw new Error('the app-server could not be renewed')
       if (!(await this.resStartTurn({ [`runner${rs.turns}`]: { value: text, kind: 'application' } }, rs.turn_jobs))) { rs.note_at = this.now(); await this.resNote(text) }
       rs.turn_jobs = [...new Set([...rs.turn_jobs, ...left.map(x => x.id)])]
       rs.reminder = true; rs.interrupt_why = null; rs.last_event_at = this.iso()

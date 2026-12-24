@@ -14,7 +14,7 @@
 // Every job's own tmux (Chiron mesh 14825): its TMUX_TMPDIR / TMPDIR / no TMUX, the shim's -L, the job's servers killed by socket path at its end.
 // No real tmux anywhere (a stand-in that logs). Run: bun test codex-runner/codex-runner.test.ts
 import { afterEach, describe, expect, test } from 'bun:test'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -2876,6 +2876,132 @@ describe('CODEX_RUNNER_RESIDENT (12-22, Chiron mesh 57181; Joey TG chiron:3678):
   const settled = (o: FakeOnsen, id: string) => () => ['completed', 'cancelled'].includes(o.items.get(id)?.state)
   const ev = (log: () => any[], e: string) => log().filter((x: any) => x.ev === e)
   const replyTo = (o: FakeOnsen, mid: number) => o.sends.find(x => x.payload.reply_to_id === mid)
+
+  function linkedLogin(cfg: Cfg, first: string) {
+    const link = join(cfg.codexHome!, 'auth.json'), path = join(cfg.authFrom, 'auth.json')
+    mkdirSync(cfg.authFrom, { recursive: true })
+    rmSync(link)
+    symlinkSync(path, link)
+    const change = (account_id?: string) => {
+      writeFileSync(path + '.tmp', JSON.stringify({ tokens: { account_id, access_token: crypto.randomUUID() } }), { mode: 0o600 })
+      renameSync(path + '.tmp', path)
+    }
+    change(first)
+    return change
+  }
+
+  test('only a different account changes the tag, even across a gap in the linked login and a runner restart', async () => {
+    const { cfg, onsen, codexLog } = take()
+    onsen.mode = 'take'
+    const change = linkedLogin(cfg, 'first')
+    const r = runner(cfg), first = r.wantTag(), path = join(cfg.authFrom, 'auth.json')
+    await r.start()
+    await until(() => !!r.state.resident?.thread_id)
+    change('first')
+    expect(r.wantTag()).toBe(first)
+    change()
+    expect(r.wantTag()).toBe(first)
+    writeFileSync(path, '{')
+    expect(r.wantTag()).toBe(first)
+    rmSync(path)
+    expect(r.wantTag()).toBe(first)
+    await r.stop({ offline: false })
+    const next = runner(cfg)
+    await next.start()
+    await next.resConnect()
+    expect(next.wantTag()).toBe(first)
+    change('second')
+    expect(next.wantTag()).not.toBe(first)
+    change('first')
+    expect(next.wantTag()).toBe(first)
+    expect(ev(codexLog, 'app-start')).toHaveLength(1)
+  })
+
+  test('a changed login waits for both unanswered jobs to finish their reminder in the original app-server', async () => {
+    const { cfg, onsen, codexLog } = take()
+    onsen.mode = 'take'
+    const change = linkedLogin(cfg, 'first'), r = runner(cfg)
+    await r.start()
+    const a = onsen.addItem('message', pm(9911, { text: 'NOANSWER SLEEP:1' }))
+    await until(() => ev(codexLog, 'turn-start').length === 1)
+    const b = onsen.addItem('message', pm(9912, { text: 'NOANSWER' }))
+    await until(() => ev(codexLog, 'steer').length === 1)
+    change('second')
+    await until(() => settled(onsen, a)() && settled(onsen, b)())
+    await until(() => ev(codexLog, 'account').length === 1)
+    const turns = ev(codexLog, 'turn-start')
+    expect(turns[1].pid).toBe(turns[0].pid)
+    expect(ev(codexLog, 'app-start')).toHaveLength(2)
+    expect(onsen.records).toHaveLength(2)
+  }, 30_000)
+
+  test('a delayed allowance for the replacement cannot lift the original login’s wall', async () => {
+    const { cfg, onsen, codexLog } = take({ wallProbeMs: 60_000 })
+    onsen.mode = 'take'
+    const change = linkedLogin(cfg, 'limited'), r = runner(cfg)
+    await r.start()
+    await until(() => !!r.state.resident?.thread_id)
+    const untilAt = r.state.walled_until = new Date(Date.now() + 86_400_000).toISOString()
+    change('available')
+    writeFileSync(join(cfg.codexHome!, 'HOLD-QUOTA'), '')
+    const pending = r.probeWall()
+    await until(() => ev(codexLog, 'quota').length === 1)
+    change('limited')
+    rmSync(join(cfg.codexHome!, 'HOLD-QUOTA'))
+    await pending
+    expect(r.state.walled_until).toBe(untilAt)
+    await r.probeWall()
+    expect(ev(codexLog, 'quota').map(q => q.limited)).toEqual([false, true])
+    expect(r.state.walled_until).toBe(untilAt)
+  }, 30_000)
+
+  test('a replacement that missed the login at launch is retried after a minute, never used to lift the wall', async () => {
+    const { cfg, onsen, codexLog } = take({ wallProbeMs: 300_000 })
+    onsen.mode = 'take'
+    const change = linkedLogin(cfg, 'limited'), r = runner(cfg)
+    await r.start()
+    await until(() => !!r.state.resident?.thread_id)
+    r.state.walled_until = new Date(Date.now() + 86_400_000).toISOString()
+    const retry: Array<() => void> = [], later = (r as any).later.bind(r)
+    ;(r as any).later = (ms: number, fn: () => void) => ms === 60_000 ? retry.push(fn) : later(ms, fn)
+    change('available')
+    writeFileSync(join(cfg.codexHome!, 'NO-ACCOUNT'), '')
+    await r.probeWall()
+    rmSync(join(cfg.codexHome!, 'NO-ACCOUNT'))
+    await r.probeWall()
+    expect(r.walled()).toBe(true)
+    expect(ev(codexLog, 'quota')).toHaveLength(0)
+    expect(ev(codexLog, 'app-start')).toHaveLength(2)
+    expect(retry).toHaveLength(1)
+    retry[0]!()
+    await until(() => ev(codexLog, 'account').length === 2)
+    expect(ev(codexLog, 'account').map(x => x.loaded)).toEqual([false, true])
+    await r.probeWall()
+    expect(r.walled()).toBe(false)
+  }, 30_000)
+
+  for (const restart of [false, true]) test(`12-23: login replaced before the old app-server hits its limit, first probe recovers (restart=${restart})`, async () => {
+    const { cfg, onsen, codexLog } = take({ wallProbeMs: 1_500 })
+    const change = linkedLogin(cfg, 'limited')
+    onsen.mode = 'take'
+    let r = runner(cfg)
+    await r.start()
+    await until(() => !!r.state.resident?.thread_id)
+    const thread = r.state.resident!.thread_id
+    change('available')
+    onsen.call('942', 'nestor', 9420)
+    const item = onsen.addItem('call', { text: 'try again', msg_id: 9420 }, { from: 'nestor', call_id: '942' })
+    await until(() => r.walled())
+    if (restart) { await r.stop({ offline: false }); r = runner(cfg); await r.start() }
+    await until(() => ev(codexLog, 'quota').length > 0)
+    expect(ev(codexLog, 'quota')[0].limited).toBe(false)
+    await until(settled(onsen, item))
+    expect(r.state.walled_until).toBeNull()
+    expect(ev(codexLog, 'quota')).toHaveLength(1)
+    expect(ev(codexLog, 'app-start')).toHaveLength(2)
+    expect(ev(codexLog, 'turn-start').map(t => t.thread)).toEqual([thread, thread])
+    expect(onsen.sends).toHaveLength(1)
+  }, 30_000)
 
   test('the setting: on unless 0; only a Codex member with a home thread', () => {
     expect(configFromEnv({ HOME: '/x' }).resident).toBe(true)
