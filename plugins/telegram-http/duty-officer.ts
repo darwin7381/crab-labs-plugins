@@ -120,7 +120,7 @@ export function classify(lines: string[], cmd: string, extra: ReadonlySet<string
 // /rate-limit-options (Chiron btcc 9583): at a quota wall every agent shows it at once and `claude -p` has no
 // quota either, so it is never sent to the model; com.btai.ratelimit-modal-guard answers it until it is merged here
 const RATE_LIMIT = /Stop and wait|Switch to usage credits|Upgrade your plan/
-const CONFIRM = /Esc.*cancel|Enter.*confirm/
+const CONFIRM = /Esc.*cancel|Enter.*confirm/i
 export function isRateLimitMenu(lines: string[]): boolean {
   const t = lines.join('\n')
   return RATE_LIMIT.test(t) && CONFIRM.test(t)

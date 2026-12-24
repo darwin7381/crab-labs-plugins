@@ -156,7 +156,7 @@ const RULE_ROW = /^\s*[─━╌┄▔]{8,}\s*$/                   // a rule ins
 const NUM_OPT = /^(\s*)([❯›▶>])?(\s*)(\d+)\.\s+(.*?)\s*$/
 const CUR_OPT = /^(\s*)❯\s+(\S.*?)\s*$/
 const RATE_LIMIT_MENU = /Stop and wait|Switch to usage credits|Upgrade your plan/     // duty-officer.ts isRateLimitMenu, ratelimit-modal-guard.sh
-const RATE_LIMIT_FOOTER = /Esc.*cancel|Enter.*confirm/
+const RATE_LIMIT_FOOTER = /Esc.*cancel|Enter.*confirm/i
 const RESUME_MENU = /Resume session/                                                 // the record's resume_picker kind
 const indentOf = (r: string): number => r.length - r.trimStart().length
 const tidy = (s: string): string => s.replace(/[│╮╯╰╭]+\s*$/, '').replace(/^\s*[│]\s?/, '').trim()
@@ -257,7 +257,7 @@ export function inputTyped(boxAnsi: string[], strict = false): boolean {
 }
 // the two layouts of the refusal-fallback picker, anchored as ratelimit-modal-guard.sh:106-107 anchors them (option rows at column 0-4, so the same words
 // inside tool output, indented further, never match); layout 2 draws no footer
-const REFUSAL_1 = [/^(❯ |  )[0-9]\. Switch automatically/m, /^(❯ |  )[0-9]\. Stay on (Opus|Fable|Sonnet)/m, /^Enter to select .*Esc to cancel/m]
+const REFUSAL_1 = [/^(❯ |  )[0-9]\. Switch automatically/m, /^(❯ |  )[0-9]\. Stay on (Opus|Fable|Sonnet)/m, /^ {0,4}Enter to select .*Esc to cancel/im]
 const REFUSAL_2 = [/^ {0,4}Session paused/m, /^ {0,4}(❯ +)?[0-9]\. Switch to (Opus|Fable|Sonnet|Haiku)/m, /^ {0,4}(❯ +)?[0-9]\. Edit prompt and retry/m]
 // the Yes / No confirm of /model and /effort (channel-bot-control.ts isYesNoConfirmPickerOpen); it draws no footer either
 const CONFIRM = [/^ {0,4}(Switch model\?|Change effort level\?)/m, /❯\s*1\.\s*Yes/i, /No,\s*go\s*back/i]

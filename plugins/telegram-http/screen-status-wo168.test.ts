@@ -130,6 +130,49 @@ describe('facts: real screens', () => {
   })
 })
 
+describe('menu footers in Claude Code 2.1.355', () => {
+  // Transcribed 2026-12-24, preserving the indent. Only the lowercase footer was observed.
+  const options = [
+    '  What do you want to do?',
+    '  ❯ 1. Stop and wait for limit to reset',
+    '    2. Wait here, then continue automatically at Dec 29 at 6am',
+    '    3. Switch to usage credits',
+  ]
+  for (const footer of ['  enter to confirm · esc to cancel', '  Enter to confirm · Esc to cancel']) {
+    test('usage-limit options with ' + footer.trim(), () => {
+      const text = [...options, footer].join('\n')
+      expect(factsOf(text)).toMatchObject({ menu_open: true, menu_kind: 'usage_limit_options' })
+    })
+  }
+  test('usage-limit text without a footer or above an input box is not a menu', () => {
+    const rule = '─'.repeat(80)
+    expect(factsOf(options.join('\n'))).toMatchObject({ menu_open: false, menu_kind: null })
+    expect(factsOf([...options, '  enter to confirm · esc to cancel', rule, '❯ ', rule].join('\n')))
+      .toMatchObject({ menu_open: false, menu_kind: null })
+  })
+  test('the permission footer from 2026-12-22 opens a menu without naming it a usage-limit menu', () => {
+    expect(factsOf(' tab to amend · ctrl+x r to report unwanted prompt · esc to cancel')).toMatchObject({ menu_open: true, menu_kind: null })
+  })
+  // No real 2.1.355 refusal picker has been observed. Simulate its footer on the older capture.
+  const refusal = fx('refusal-fallback-1.txt')
+  const original = 'Enter to select · ↑/↓ to navigate · Esc to cancel'
+  for (const footer of [original.toLowerCase(), original]) {
+    test('simulated refusal footer at 0–4 spaces: ' + footer, () => {
+      for (let n = 0; n <= 4; n++) {
+        const text = refusal.replace(original, ' '.repeat(n) + footer)
+        expect(factsOf(text).menu_kind, 'leading spaces: ' + n).toBe('refusal_fallback')
+      }
+    })
+  }
+  test('tool output indented at least five spaces cannot supply a refusal footer or a whole refusal picker', () => {
+    for (const n of [5, 8]) {
+      const indent = ' '.repeat(n)
+      expect(factsOf(refusal.replace(original, indent + original.toLowerCase())).menu_kind).toBeNull()
+      expect(factsOf(refusal.replace(/^/gm, indent)).menu_kind).toBeNull()
+    }
+  })
+})
+
 describe('record: the screen layer\'s new fields', () => {
   const look = lookOf('cc-05-model'), parts = regionParts(look.visible), facts = screenFacts(look.visible, look.visibleAnsi, parts.st)
   const sc = { hash: screenHash(parts), seen_at: look.at, facts }
