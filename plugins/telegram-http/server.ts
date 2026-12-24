@@ -4807,6 +4807,7 @@ if (Lanes.LANES_ON) {
     openWorkStop,
     watchLine: () => watchTool.sessionLine(),
     modelRefused: sid => !!watchWork.mainRefusal(sid),
+    observedModel: () => connectorModels?.observed() ?? null,
     restartNote, sessionRegistered, clearQuiet: () => watchStarts.quiet,
     crawlHint: command => crawlHints.afterBash(command, () => Object.keys(loadInboxRegistry())),
     ...(onsen && MAIL_ONSEN ? {

@@ -30,6 +30,7 @@ import type { Ob } from './lanes-events.ts'
 import { undeliveredItems, undeliveredText, type UndeliveredItem } from './lanes-undelivered.ts'
 import { BOUNDARY_MAIN_RULE, boundaryCardOn, decisionMainRule, decisionsOn, deferDecisionsOn, deferMainRule } from './lanes-boundary.ts'
 import { genuineAssistantAfterFile } from './liveness.ts'
+import { matchesModel } from './model-transcript.ts'
 import { OPEN_WORK_REMINDER, taskListId, type OpenWorkStop } from './lanes-open-work.ts'
 
 import { isNonPersonKind, type CallCheck, type CallWait } from './onsen-client.ts'
@@ -62,6 +63,7 @@ import { ACCOUNT_WALL, ResumeItems, resumeNotification, resumeText, type CutTurn
 
 /** A claimed Item carries its earlier quota refusal across daemon restarts. */
 export function itemCanProbeWall(ref: ItemRef): boolean { return !ref.reason?.startsWith('usage_limit') }
+const matchesLimitModel = (a: string, b: string) => a === 'default' || matchesModel(a.split('[')[0]!, { id: b.split('[')[0]!.toLowerCase(), default: false })
 
 export type MainEnv = {
   deliveryFailure?: (error:unknown)=>void
@@ -100,6 +102,7 @@ export type MainEnv = {
    *  keeper probes outside the session, so no item is fed to the wall; cleared (clearedMs) = its probe (or a genuine turn) got an answer: one
    *  program offer per clear. A disconnected stream can still use the clear when it opens */
   usageWall?: (wallSinceMs: number) => MainWall | null
+  observedModel?: () => import('./model-control.ts').ObservedModel | null
   callId?: (event: string) => string | undefined
   checkCall?: (id: string, why: CallWait, item: Row) => Promise<CallCheck>
   /** Persist the blocked receipt for a person's bound delivery, ordered with its other delivery facts. */
@@ -463,7 +466,13 @@ export function createMain(E: MainEnv) {
     const active = !!wall?.walled || (g?.state === 'walled' && !probe) || member() === 'walled'
     // the pace of a probe counts from the latest refusal: the keeper's, a refused offer's, or the main's own StopFailure that walled this gen
     const last = Math.max(wall?.lastWallMs ?? 0, refused, g?.state === 'walled' ? Date.parse(String(g?.wall_since ?? '')) || 0 : 0)
-    return { active, person: active && personCanProbe(last || null), clear, probe }
+    // A switch or an expired reset with no keeper can release refused work. Neither is a keeper probe (no restart on refusal).
+    const limit = active && takingItems()
+    const prior = g?.wall_model, model = limit && prior ? E.observedModel?.() : null
+    const switched = model && model.source !== 'launch' && model.at > last && !matchesLimitModel(prior, model.id) && !matchesLimitModel(model.id, prior)
+    const reset = limit && !wall && g?.kind === 'rate_limit' && g.wall_reset_at > refused && g.wall_reset_at <= Date.now() && personCanProbe(last)
+    const retry = (switched || reset) && !items(r => r.state === 'queued' && personNow(r, g)).length
+    return { active, person: active && personCanProbe(last || null), clear, probe, retry }
   }
   const accountFailure = (reason: unknown): boolean => typeof reason === 'string' && reason.startsWith('stop_failure:') && ACCOUNT_WALL.has(reason.slice('stop_failure:'.length))
   const accountCut = (r: Row): boolean => heldCut(r) && accountFailure(r.cut_by)
@@ -487,6 +496,7 @@ export function createMain(E: MainEnv) {
     if (r.cut_by === 'gen_end' && !accountFailure(r.reason)) return !wall.active
     if (!wall.active || probe) return true
     if (personNow(r, g)) return true
+    if (wall.retry && r.onsen_items?.every((ref: ItemRef) => !personMessage(ref) && !itemCanProbeWall(ref))) return true
     // A queued refusal from an older journal only carries its stop_failure reason.
     const refused = accountFailure(r.reason) || accountCut(r)
     // A fresh item can probe at the person's pace. A taken Item that this wall already
@@ -941,7 +951,7 @@ export function createMain(E: MainEnv) {
     const own = () => items(r => r.state === 'queued' && personNow(r, g)).length > 0
     // Keep the queue intact during a person's /clear. Recheck after asynchronous
     // lookups too, since the session can switch while an offer is being assembled.
-    const mayOffer = () => !E.clearQuiet?.() && (g.state === 'idle' || g.state === 'walled') && (probe || (wall.active ? (wall.person || own()) : canTake(g)))
+    const mayOffer = () => !E.clearQuiet?.() && (g.state === 'idle' || g.state === 'walled') && (probe || (wall.active ? (wall.person || wall.retry || own()) : canTake(g)))
     if (!mayOffer()) return
     const session = g.session_id
     const version = deliveryVersion(g)
@@ -949,6 +959,7 @@ export function createMain(E: MainEnv) {
       if (stopped) return false
       const fresh = wallDelivery(g)
       return currentGen() === g && deliveryVersion(g) === version && fresh.active === wall.active && fresh.person === wall.person
+        && (!wall.retry || fresh.retry)
         && fresh.probe === probe && mayOffer()
     }
     const eligible = (r: Row) => {
@@ -1996,6 +2007,8 @@ export function createMain(E: MainEnv) {
         const cur = J().get('main', g.id)!
         const first = !cur.wall_since
         setTurn(cur, 'walled', { kind: err, error: err, prompt_id: null, tool_open: null, stopped_prompt: null, wall_since: cur.wall_since ?? new Date().toISOString(), wall_refused_at: Date.now(), wall_clear_at: null,
+          wall_model: takingItems() && err === 'rate_limit' ? E.observedModel?.()?.id ?? null : null,
+          wall_reset_at: Date.parse(wall?.resets_at ?? '') || null,
           ...(refusedProbe ? { uw_clear_used: Math.max(Number(cur.uw_clear_used ?? 0), wall?.clearedMs ?? 0) } : {}),
           cut_turn: bareCut(cur, back, err) })
         if (refusedProbe) await restartForReport(cur, 'usage_limit_probe')

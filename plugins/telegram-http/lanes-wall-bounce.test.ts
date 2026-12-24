@@ -1,15 +1,18 @@
 import { afterEach, expect, setSystemTime, test } from 'bun:test'
-import { copyFileSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Decision, InEvent } from './lanes.ts'
 import type { MainWall } from './lanes-main.ts'
+import { MainModelControl } from './model-control.ts'
+import { MainModelTranscript } from './model-transcript.ts'
 import { Claims } from './onsen-claims.ts'
 import { OnsenClient } from './onsen-client.ts'
 import { ItemPeek, itemRef, type InboxItem } from './onsen-items.ts'
 import { ItemReceiver } from './onsen-receive.ts'
 import { TakeMode } from './onsen-take.ts'
 import { fakeItems } from './test-fixtures/onsen-items.ts'
+import { WallReader } from './usage-wall.ts'
 
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => {
@@ -24,9 +27,39 @@ async function until(check: () => boolean) {
 const start = Date.parse('2026-12-23T23:15:50Z')
 const sid = '00000000-0000-4000-8000-000000000001'
 const answer = '核對完成，共有八份報表。'
-async function setup(at = start, take = true) {
+
+function modelSession(dir: string) {
+  const transcript = join(dir, sid + '.jsonl'), manifest = join(dir, '.cc-agent.json')
+  const append = (type: string, message: object) => appendFileSync(transcript,
+    JSON.stringify({ sessionId: sid, type, timestamp: new Date().toISOString(), message }) + '\n')
+  append('assistant', { model: 'claude-fable-5-2' })
+  writeFileSync(manifest, JSON.stringify({ model: 'fable' }))
+  let toast = '', restarts = 0
+  const restart = async () => { restarts++; return 'unexpected restart' }
+  const history = new MainModelTranscript(manifest, 'adam', transcript, e => { throw e }, start - 1000)
+  const control = new MainModelControl({
+    main: () => ({ pid: process.pid, sessionId: sid, transcript, busy: false }),
+    startedAt: () => start - 1000, look: async () => {
+      const visible = [toast, '─'.repeat(70), '❯ ', '─'.repeat(70)].join('\n')
+      return { cmd: '2.1.332', path: dir, inMode: false, paneId: '%7', visible, visibleAnsi: visible, text: visible }
+    },
+    type: async (_, command) => {
+      expect(command).toBe('/model opus')
+      toast = 'Set model to Opus 5.5 for this session only'
+    },
+    key: async () => { throw Error('unexpected key') }, restart, idleMs: 1000, verifyMs: 1000, tries: 1,
+  }, history)
+  function tui(label: string) {
+    append('user', { content: '<command-name>/model</command-name>' })
+    append('user', { content: '<local-command-stdout>Set model to ' + label + '</local-command-stdout>' })
+  }
+  return { control, history, tui, restart, get restarts() { return restarts } }
+}
+
+async function setup(at = start, take = true, watchModel = false) {
   setSystemTime(at)
   const dir = mkdtempSync(join(tmpdir(), 'wall-bounce-'))
+  const live = watchModel ? modelSession(dir) : null
   const offers: { at: number; text: string }[] = [], sends: { text: string; call?: string }[] = []
   const inbox = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
     if (new URL(req.url).pathname === '/lanes/offer') offers.push({ at: Date.now(), text: (await req.json()).notif.params.content })
@@ -43,9 +76,11 @@ echo "$5 $6" >> sessions
 while [ ! -f result ]; do sleep 0.005; done
 cat result
 `, { mode: 0o700 })
-  const f = fakeItems()
+  const f = fakeItems('adam', undefined, live ? () => Date.now() : undefined)
   const deadlines: number[] = []
   let wall: MainWall | null = null
+  let keeper: WallReader | undefined
+  const usageWall = () => keeper ? keeper.state() : wall
   let L: typeof import('./lanes.ts'), claims: Claims, client: OnsenClient, mode: TakeMode
   let prompt = 0, pid = process.pid
   const hook = (event: string, fields = {}) => L.__mainEvent({ event, session_id: sid, pid, prompt_id: 'p' + prompt, ...fields })
@@ -73,7 +108,8 @@ cat result
     L.__setClaudeBin(bin)
     L.__setMeshSend(async msg => { sends.push(msg); return { delivered: true, text: 'sent', msgId: 90000 + sends.length } })
     L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {},
-      registryNames: () => ['eve'], mainStatus: () => ({ state: 'idle' }), usageWall: () => wall, authOk: () => false,
+      registryNames: () => ['eve'], mainStatus: () => ({ state: 'idle', detail: { walled: live && usageWall()?.walled } }), usageWall, authOk: () => false,
+      observedModel: () => live?.control.observed() ?? null, restartSession: live?.restart,
       joeyChatId: () => '1', sendBot: async () => 100, streamOpen: () => true,
       notifySession: async (_, n) => { offers.push({ at: Date.now(), text: (n.params as { content: string }).content }); return true } })
     await L.lanesReady
@@ -149,13 +185,21 @@ cat result
   const sessions = () => readFileSync(join(dir, 'sessions'), 'utf8').trim().split('\n')
   const mainModel = (model: string) => writeFileSync(join(dir, sid + '.jsonl'), JSON.stringify({ type: 'assistant', message: { model } }))
   const clear = (by = 'probe_after_reset') => { wall = { walled: false, clearedMs: Date.now() }; L.usageWallChanged({ ...wall, by }) }
+  function staleKeeper(reset: number) {
+    const now = new Date(start).toISOString()
+    writeFileSync(join(dir, 'adam.json'), JSON.stringify({ tmux: 'adam', episode: 'fable', in_wall: true,
+      updated_at: now, last_wall_at: now, resets_at: new Date(reset).toISOString() }))
+    keeper = new WallReader({ tmux: 'adam' }, { dir, onChange: (prev, next) => {
+      if (prev?.walled && !next) L.usageWallChanged(null)
+    } })
+  }
   const changeAccount = async () => {
     L.markDeliberateRestart()
     L.__noteMcpPid('replacement', ++pid)
     expect(await hook('SessionStart', { source: 'startup' })).toMatchObject({ accepted: true })
     clear('probe_after_switch')
   }
-  return { f, mainModel, get L() { return L }, offers, sends, call, run, item, peek, route, sessions, outcomes, deadlines, bind, refuse, finish,
+  return { f, live, staleKeeper, usageWall, mainModel, get L() { return L }, offers, sends, call, run, item, peek, route, sessions, outcomes, deadlines, bind, refuse, finish,
     hook, clear, changeAccount, limit: () => { wall = { walled: true, lastWallMs: Date.now(), clearedMs: null } }, restart: async () => { await stop(); await boot() } }
 }
 
@@ -258,6 +302,190 @@ async function refusedHandoff(d: Awaited<ReturnType<typeof setup>>, thread?: str
   expect(row).toMatchObject({ reason: 'usage_limit', state: 'waiting' })
   return { row, lane: first!.lane!, thread: first!.thread! }
 }
+
+const refusedAt = start + 1000, switchedAt = refusedAt + 10_000
+const origins = ['handoff', 'owner'] as const
+const limitText = "You've hit your Fable limit · resets 7:20am (Asia/Taipei)"
+const resetAt = Date.parse('2026-12-24T07:20:00+08:00')
+
+async function waitingOnFable(origin: typeof origins[number], keeper: 'up' | 'stale' | 'absent' = 'up') {
+  const d = await setup(start, true, true)
+  const live = d.live!
+  await live.control.poll()
+  expect(live.control.observed()?.id).toBe('claude-fable-5-2')
+  const thread = 'eve#t-95693', last = new Date().toISOString()
+  if (origin === 'owner') d.L.__lanesState().threads[thread] = { id: thread, peer: 'eve', lane: 'main', hops: 1, tokens: 0, created: last, last }
+  const row = origin === 'owner' ? d.call('95693', '62178', thread) : d.call('95770', '62191')
+  async function receive() {
+    let [decision] = await d.peek()
+    if (origin === 'owner') expect(decision?.rule).toBe('wake:owner')
+    // a789e477 sends the same waiting item through another lane and a new reassignment.
+    if (decision?.target === 'lane') {
+      await d.run(decision.lane!, 'handoff')
+      decision = (await d.peek())[0]
+    }
+    expect(decision?.target).toBe('main')
+  }
+  await receive()
+  await d.bind(row)
+  setSystemTime(refusedAt)
+  if (keeper === 'stale') d.staleKeeper(resetAt)
+  if (keeper === 'up') d.limit()
+  await d.refuse(keeper === 'up' ? undefined : limitText)
+  expect(row.reason).toBe('usage_limit')
+  setSystemTime(start + 5000)
+  await receive()
+  const tick = async (at: number) => {
+    setSystemTime(at)
+    await d.L.__main().tick()
+  }
+  await tick(start + 10_000)
+  expect(d.item(row)?.state).toBe('queued')
+  return { d, live, row, tick, receive }
+}
+
+for (const origin of origins) for (const via of ['TUI', 'Telegram']) test('same session: ' + origin + ' after /model via ' + via, async () => {
+  const { d, live, row, tick } = await waitingOnFable(origin)
+  setSystemTime(switchedAt)
+  if (via === 'TUI') live.tui('Opus 5.5')
+  else expect(await live.control.request('opus')).toBe('✅ 主對話已切換為 claude-opus-5-5')
+  await live.control.poll()
+  expect(live.control.observed()).toMatchObject({ id: 'claude-opus-5-5', source: 'command', at: switchedAt })
+  // No SessionStart, keeper clear, new input, or assistant reply. Just the normal 5 s main tick.
+  for (let t = start + 15_000; t < switchedAt + 57 * 60_000 + 5000 && d.offers.length === 1; t += 5000) await tick(t)
+  const delay = d.offers[1] ? d.offers[1].at - switchedAt : null
+  console.log('same session', origin, via, delay === null ? 'no offer in 57 min' : delay + ' ms')
+  expect(d.usageWall()?.walled).toBe(true)
+  expect(d.L.mainGenRow()).toMatchObject({ pid: process.pid, session_id: sid })
+  expect(live.restarts).toBe(0)
+  expect(delay).toBe(4000)
+  await d.finish(row)
+  expect(d.offers).toHaveLength(2)
+  expect(d.outcomes(row).filter(o => o === 'completed')).toHaveLength(1)
+  expect(d.f.calls.filter(c => c.path === '/v1/calls/' + row.call_id + '/state')).toHaveLength(1)
+  if (origin === 'handoff') expect(d.sessions()).toHaveLength(1)
+})
+
+test('same session: a saved preference or the same model does not retry, a refused switch waits again', async () => {
+  const { d, live, row, tick, receive } = await waitingOnFable('handoff')
+  setSystemTime(switchedAt)
+  expect(live.history.remember('opus')).toBeNull()
+  await tick(start + 65_000)
+  for (const label of ['Fable 5.2', 'fable', 'Fable 5.2 (1M context)', 'default']) {
+    live.tui(label)
+    await tick(Date.now() + 5000)
+  }
+  expect(d.offers).toHaveLength(1)
+  live.tui('Opus 5.5')
+  await tick(start + 135_000)
+  expect(d.offers).toHaveLength(2)
+  await d.bind(row)
+  await d.refuse("You've hit your Opus limit")
+  expect(row.reason).toBe('usage_limit')
+  await receive()
+  for (let t = 140_000; t <= 330_000; t += 5000) await tick(start + t)
+  expect(live.restarts).toBe(0)
+  expect(d.offers).toHaveLength(2)
+  expect(d.item(row)?.state).toBe('queued')
+  live.tui('Sonnet 5.5')
+  await tick(start + 335_000)
+  expect(d.offers).toHaveLength(3)
+  await d.finish(row)
+  expect(d.sessions()).toHaveLength(1)
+})
+
+test('same session: a switch drains both refused calls while the keeper still reports Fable', async () => {
+  const { d, live, row, tick } = await waitingOnFable('handoff')
+  const thread = 'eve#t-95693', last = new Date().toISOString()
+  d.L.__lanesState().threads[thread] = { id: thread, peer: 'eve', lane: 'main', hops: 1, tokens: 0, created: last, last }
+  const next = d.call('95693', '62178', thread)
+  expect((await d.peek())[0]).toMatchObject({ rule: 'wake:owner', target: 'main' })
+  await tick(start + 65_000)
+  await d.bind(next)
+  await d.refuse()
+  await d.peek()
+  expect([row.reason, next.reason]).toEqual(['usage_limit', 'usage_limit'])
+  setSystemTime(start + 66_000)
+  live.tui('Opus 5.5')
+  await tick(start + 70_000)
+  await tick(start + 75_000)
+  expect(d.offers).toHaveLength(3)
+  expect(d.item(row)?.state).toBe('offered')
+  await d.finish(row)
+  await tick(start + 80_000)
+  await until(() => d.item(next)?.state === 'offered')
+  await d.finish(next)
+  for (const r of [row, next]) expect(d.outcomes(r).filter(o => o === 'completed')).toHaveLength(1)
+  expect(d.usageWall()?.walled).toBe(true)
+  expect(d.offers).toHaveLength(4)
+  expect(d.sessions()).toHaveLength(1)
+})
+
+test('same session: a switch never replays Joey’s refused message or delays a new one', async () => {
+  const d = await setup(start, true, true)
+  const first = d.f.add('first'), live = d.live!
+  await d.peek()
+  await d.bind(first)
+  setSystemTime(refusedAt)
+  d.limit()
+  await d.refuse()
+  await d.peek()
+  setSystemTime(switchedAt)
+  live.tui('Opus 5.5')
+  await live.control.poll()
+  await d.L.__main().tick()
+  expect(d.offers).toHaveLength(1)
+  const second = d.f.add('second')
+  await d.peek()
+  await d.bind(second)
+  expect(d.offers.map(o => o.at)).toEqual([start, switchedAt])
+  expect(first.claim).toBeNull()
+})
+
+test('same session: a fresh Joey message still goes first when a switched model can take an older handoff', async () => {
+  const { d, live, row } = await waitingOnFable('handoff')
+  setSystemTime(switchedAt)
+  live.tui('Opus 5.5')
+  await live.control.poll()
+  const joey = d.f.add('immediate')
+  await d.peek()
+  await until(() => d.offers.length === 2)
+  expect(d.offers[1]).toMatchObject({ at: switchedAt, text: expect.stringContaining(joey.id) })
+  expect(row.claim).toBeNull()
+})
+
+for (const origin of origins) for (const keeper of ['stale', 'absent'] as const) test(keeper + ' keeper: ' + origin + ' after Fable reset', async () => {
+  const { d, live, row, tick, receive } = await waitingOnFable(origin, keeper)
+  if (keeper === 'stale') expect(d.usageWall()?.resets_at).toBe(new Date(resetAt).toISOString())
+  let offered: number | undefined
+  for (let t = start + 15_000; t <= resetAt + 57 * 60_000; t += 5000) {
+    await tick(t)
+    if (d.item(row)?.state !== 'offered') continue
+    if (t >= resetAt) { offered = d.offers.at(-1)!.at; break }
+    await d.bind(row)
+    await d.refuse(limitText)
+    await receive()
+  }
+  console.log(keeper + ' keeper', origin, offered ? (offered - resetAt) + ' ms' : 'no offer in 57 min', 'offers', d.offers.length)
+  expect(d.usageWall()).toBeNull()
+  if (keeper === 'stale') {
+    expect(offered).toBe(resetAt)
+    await d.bind(row)
+    await d.refuse()
+    await receive()
+    for (let t = 5000; t <= 180_000; t += 5000) await tick(resetAt + t)
+    expect(d.offers).toHaveLength(2)
+  }
+  // Without a recorded timestamp, a confirmed switch can still release the item.
+  expect(d.offers.filter(o => o.at < resetAt)).toHaveLength(1)
+  if (d.item(row)?.state === 'queued') {
+    live.tui('Opus 5.5')
+    await tick(Date.now() + 5000)
+  }
+  expect(live.restarts).toBe(0)
+  expect(d.offers).toHaveLength(keeper === 'stale' ? 3 : 2)
+  await d.finish(row)
+})
 
 for (const recovery of ['account', 'model', 'successful turn']) test('refused handoff survives daemon restart and ' + recovery, async () => {
   const d = await setup()

@@ -194,6 +194,7 @@ export interface LanesDeps {
   registry?: MainEnv['registry']
   watchLine?: MainEnv['watchLine']
   modelRefused?: MainEnv['modelRefused']
+  observedModel?: MainEnv['observedModel']
   sessionRegistered?: MainEnv['sessionRegistered']
   clearQuiet?: MainEnv['clearQuiet']
   restartNote?: MainEnv['restartNote']
@@ -635,6 +636,7 @@ function mainEnv() {
     },
     wallBackoff: (kind: string, probes: number) => wallBackoffMs(kind, probes),
     usageWall: (wallSinceMs: number) => D.usageWall?.(wallSinceMs) ?? null,   // WO-120: the keeper probes, not an item fed to the wall
+    observedModel: D.observedModel,
     expectedSession: (): string[] => {
       let expected = ''
       try { expected = readFileSync(join(LANES_DIR, 'main-expected'), 'utf8').trim() } catch {}
