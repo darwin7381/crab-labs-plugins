@@ -1,8 +1,33 @@
 import { closeSync, constants, fstatSync, openSync } from 'node:fs'
-import { linesBack, transcriptMark, type Mark } from './transcript-lines.ts'
+import { appendedLines, linesBack, transcriptMark, type Mark } from './transcript-lines.ts'
 
 export function turnMark(path?: string): Mark | null {
   try { return path ? transcriptMark(path) : null } catch { return null }
+}
+
+// A Stop hook summary can precede a veto. Only turn_duration ends a prompt.
+// It may omit promptId, so never borrow an ending across another prompt.
+export function endedDuringRestart(mark: Mark | null, path: string, session: string, prompt: string): boolean {
+  if (!mark || mark.path !== path || mark.ino == null) return false
+  let fd: number | undefined
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK)
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.ino !== mark.ino || stat.size <= mark.size) return false
+    const cursor = { scanned: mark.size, start: mark.size }
+    let ended = false, held = false
+    for (const { text } of appendedLines(fd, stat.size, cursor, Infinity)) {
+      if (!text) { ended = false; continue }
+      const row = JSON.parse(text)
+      if (row.isSidechain || row.agentId || row.querySource && row.querySource !== 'repl_main_thread') continue
+      if (row.sessionId && row.sessionId !== session || row.promptId && row.promptId !== prompt) return false
+      if (row.type === 'system' && row.subtype === 'stop_hook_summary') held = !!row.hookErrors?.length
+      if (row.type === 'system' && row.subtype === 'turn_duration') ended = true
+      else if (['user', 'assistant', 'api-request'].includes(row.type)) ended = false
+    }
+    const end = turnMark(path)
+    return ended && !held && cursor.start === stat.size && end?.ino === stat.ino && end.size === stat.size
+  } catch { return false } finally { if (fd !== undefined) closeSync(fd) }
 }
 
 const TOOL_TAIL_BYTES = 1024 * 1024

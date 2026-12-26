@@ -47,6 +47,7 @@ export class Claims implements ClaimStore {
   pollOffset: number | null = null
   private connector?: string
   private unrenewed = new WeakSet<Claim>()
+  private freshStops = new WeakSet<Claim>()
   private mainCallChecks = new WeakMap<Claim, { next: number; delay: number }>()
   private timers = new Map<string, ReturnType<typeof setTimeout>>()
 
@@ -303,6 +304,8 @@ export class Claims implements ClaimStore {
     for (const id of this.held()) {
       if (inReview?.has(id) && this.wasOwed(id)) continue
       const row = this.rows[id]!
+      // A final Stop recovered by initMain in this process still awaits its idle observation.
+      if (row.stop && this.freshStops.has(row)) continue
       // A finished turn's receipt may already be in the result spool after a crash.
       if (needsReceipt(row) && (row.last_outcome === 'owed' || row.stop)) this.complete(id, row)
       else this.report(id, 'cut')
@@ -658,7 +661,11 @@ export class Claims implements ClaimStore {
     let updated = false
     for (const row of Object.values(this.rows)) {
       if (!row.in_session_at || localSession(row) !== session || row.awaitingReceipt) continue
-      if (row.stop?.turn !== turn && (row.turn === turn || row.last_outcome === 'background')) { row.stop = { turn, at: this.now() }; updated = true }
+      if (row.stop?.turn !== turn && (row.turn === turn || row.last_outcome === 'background')) {
+        row.stop = { turn, at: this.now() }
+        updated = true
+      }
+      if (row.stop?.turn === turn) this.freshStops.add(row)
     }
     if (updated) this.save()
   }

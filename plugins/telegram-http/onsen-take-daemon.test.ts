@@ -430,6 +430,18 @@ test('real daemon completes an idle main person item with its reply after the fi
   expect(offers.filter(n => n.content.includes(row.id))).toHaveLength(1)
 }, 25000)
 
+test('a final Stop in the restart gap settles the bound claim once after idle', async () => {
+  const { d, row, turn, transcript, sid, registryFile, entry } = await activePerson('gap-stop')
+  await d.restart(() => {
+    appendFileSync(transcript, JSON.stringify({ sessionId: sid, promptId: turn, type: 'system', subtype: 'turn_duration' }) + '\n')
+  })
+  expect(d.journal().filter(r => r.rec === 'main').at(-1)?.state).toBe('idle')
+  await Bun.sleep(3100)
+  writeFileSync(registryFile, JSON.stringify({ ...entry, statusUpdatedAt: Date.now() }))
+  await waitFor(() => row.state === 'completed')
+  expect(d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['in_session', 'completed'])
+}, 20000)
+
 test.each(['interleaved end', 'interleaved blocked Stop', 'continued after blocked Stop'])('restart cuts the original claim regardless of transcript sequence (%s)', async scenario => {
   const { d, row, offers, turn, transcript, sid } = await activePerson('interleaved-stop')
   const claim = row.claim!.id

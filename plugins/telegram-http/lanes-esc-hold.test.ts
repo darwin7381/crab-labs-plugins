@@ -3,7 +3,7 @@ import { stateChanges } from './lanes-retention.ts'
 // WO-157c: an Esc-held item rides a different turn, and a person's item never leads a wake.
 import { appendRow, interruptRow } from './test-fixtures/turn-interrupt.ts'
 import { test, expect, setSystemTime } from 'bun:test'
-import { appendFileSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'fs'
+import { appendFileSync, mkdtempSync, readFileSync, renameSync, truncateSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { createMain, INTERRUPTED_LINE, MAIN_STUCK_MS, OFFER_LEASE_MS, type MainEnv } from './lanes-main.ts'
@@ -234,6 +234,47 @@ test('300 transcript appends write main rows only at turn boundaries', async () 
   expect(edges[2].ended_by).toBe('interrupted')
   expect(edges[3].turn_mark.size).toBeGreaterThan(edges[2].turn_mark.size)
 })
+
+for (const scenario of ['ended', 'running', 'held', 'blocked summary', 'continued', 'other prompt', 'other inode', 'other session', 'partial']) {
+  test('Stop in the restart gap: ' + scenario, async () => {
+    const b = await bench(), prompt_id = 'gap'
+    writeFileSync(b.transcript, '')
+    if (scenario === 'ended') truncateSync(b.transcript, 1_400_000_000)
+    appendFileSync(b.transcript, '\n')
+    const write = (data: object) => appendRow(b.transcript, { sessionId: SID, ...data })
+    write({ type: 'system', subtype: 'turn_duration', promptId: prompt_id })
+    const first = await b.send('peer', 'in progress')
+    await b.hook('UserPromptSubmit', { prompt_id, dids: [first] })
+    const next = await b.send('peer', 'please stop')
+    if (scenario === 'held') await b.hook('StopHeld', { prompt_id })
+    await b.M.stop()
+    if (scenario === 'other inode') {
+      renameSync(b.transcript, b.transcript + '.old')
+      writeFileSync(b.transcript, readFileSync(b.transcript + '.old'))
+    }
+    write({ type: 'assistant', promptId: prompt_id, message: { stop_reason: 'end_turn' } })
+    write({ type: 'system', subtype: 'stop_hook_summary', hookErrors: scenario === 'blocked summary' ? ['continue'] : [] })
+    if (scenario === 'other prompt') write({ type: 'user', promptId: 'different' })
+    if (scenario !== 'running') write({ type: 'system', subtype: 'turn_duration', sessionId: scenario === 'other session' ? 'other' : SID })
+    if (scenario === 'continued') write({ type: 'api-request', querySource: 'repl_main_thread' })
+    if (scenario === 'partial') appendFileSync(b.transcript, '{"type":"api-request"')
+    const journal = new Journal(b.E.journal.path)
+    journal.load()
+    const restored = createMain({ ...b.E, journal })
+    restored.initMain()
+    await restored.pump()
+    if (scenario === 'ended') {
+      expect(restored.currentGen()).toMatchObject({ state: 'idle', stopped_prompt: prompt_id })
+      expect(journal.get('msg', first)).toMatchObject({ state: 'done', received: 'stop' })
+      expect(b.offers.map(b.dids)).toEqual([[first], [next]])
+    } else {
+      expect(restored.currentGen()).toMatchObject({ state: 'in_turn', prompt_id })
+      expect(journal.get('msg', first)?.state).toBe('bound')
+      expect(journal.get('msg', next)?.state).toBe('queued')
+      expect(b.offers).toHaveLength(1)
+    }
+  })
+}
 
 test('restart takes EOF even when an open turn has an older journal mark', async () => {
   const b = await bench(), p = 'before-restart'
