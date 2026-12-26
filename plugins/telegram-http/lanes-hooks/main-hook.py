@@ -111,7 +111,8 @@ def response_text(r):
 
 
 def out(o):
-    print(json.dumps(o, ensure_ascii=False))
+    # A UTF-16 slice in the daemon can leave half an emoji. Print it as '?' instead of losing the whole answer.
+    print(json.dumps(o, ensure_ascii=False).encode('utf-8', 'replace').decode('utf-8'))
 
 
 def main():
