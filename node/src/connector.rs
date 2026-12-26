@@ -15,6 +15,7 @@ use crate::{
 
 pub fn start(member: Arc<Member>, agent: Handle) {
     let taking = Arc::new(AtomicBool::new(false));
+    crate::commands::node::start(agent.commands.clone(), taking.clone()); // [c1] A2
     tokio::spawn(member.clone().run_outbox());
     tokio::spawn(observe(member.clone(), agent.clone(), taking.clone()));
     tokio::spawn(listen(member, agent, taking));
@@ -23,19 +24,28 @@ pub fn start(member: Arc<Member>, agent: Handle) {
 async fn listen(member: Arc<Member>, agent: Handle, taking: Arc<AtomicBool>) {
     loop {
         taking.store(false, Ordering::Relaxed);
+        agent.screen.authority(&member, false); // [s2] A34
         if let Probe::NotYet(wait) = member.probe().await {
             tokio::time::sleep(wait).await;
             continue;
         }
         tracing::info!("{}: Onsen confirms take mode for {}", member.name, member.connector);
+        member.lg3.start(&member); // [g3] A47–48
         taking.store(true, Ordering::Relaxed);
+        crate::commands::node::ready(agent.commands.clone()); // [c1] A2
+        agent.screen.authority(&member, true); // [s2] A34
         let mut changed_after: Option<String> = None;
         'pass: while taking.load(Ordering::Relaxed) {
             // Looking is never held back: a person's message is delivered from what is listed here, whatever is still owed
             // to Onsen (the owner's ruling). Asking Onsen for a program's row is what waits for the reports (`may_take`).
             let (mut cursor, mut first): (Option<String>, Option<String>) = (None, None);
             loop {
-                match member.peek(changed_after.as_deref(), cursor.as_deref()).await {
+                let page = tokio::select! { // [p7] S20
+                    _ = member.pf7_revisit.notified() => { changed_after = None; continue 'pass; }, // [p7] S20
+                    page = member.peek(changed_after.as_deref(), cursor.as_deref()) => page, // [p7] S20
+                }; // [p7] S20
+                if !taking.load(Ordering::Relaxed) { break 'pass; } // [p7] S19
+                match page { // [p7] S20
                     Ok(page) => {
                         first = first.or(page.changed_after);
                         if !page.rows.is_empty() {
@@ -61,6 +71,7 @@ async fn listen(member: Arc<Member>, agent: Handle, taking: Arc<AtomicBool>) {
 
 /// The status record goes out when it changes and every 15 seconds. Each one renews the lease of the claims it lists.
 async fn observe(member: Arc<Member>, agent: Handle, taking: Arc<AtomicBool>) {
+    if agent.screen.configured() { return crate::scr2_::feed::run(member, agent, taking).await; } // [s2] A34 A35
     let mut status = agent.status.clone();
     let mut refused = String::new();
     // The record is the agent's own account of itself, and it renews every claim it lists. One that the agent could
@@ -68,6 +79,7 @@ async fn observe(member: Arc<Member>, agent: Handle, taking: Arc<AtomicBool>) {
     let mut fresh = std::time::Instant::now();
     loop {
         let now = status.borrow_and_update().clone();
+        let now = crate::scr3_screen::control::with_held(&agent, now); // [s3]
         if agent.alive(Duration::from_millis(1000)).await {
             fresh = std::time::Instant::now();
         }

@@ -18,7 +18,7 @@ use tokio::sync::Notify;
 use crate::{now_ms, store::Store, Res};
 
 pub struct Net {
-    http: reqwest::Client,
+    pub(crate) http: reqwest::Client,
     pub base: String,
 }
 
@@ -83,15 +83,17 @@ pub enum PeekFail {
     Again(Fail),
 }
 
+#[path = "pf7_page.rs"] mod pf7_page;
+
 pub struct Member {
     pub name: String,
     pub connector: String,
-    net: Arc<Net>,
+    pub(crate) net: Arc<Net>,
     credential_file: PathBuf,
     cached: Mutex<Option<(SystemTime, String)>>,
-    store: Store,
+    pub(crate) store: Store,
     /// Wakes the outbox sender.
-    kick: Notify,
+    pub(crate) kick: Notify,
     /// Told whenever the outbox holds no unsent report any more.
     pub reports_sent: Notify,
     /// Where each report's answer goes, once Onsen has given one.
@@ -99,7 +101,11 @@ pub struct Member {
     /// Where a notice about a queued reply goes: its key and what to tell the session.
     notices: Mutex<Option<tokio::sync::mpsc::UnboundedSender<(String, String)>>>,
     /// Replies Onsen refused for good are kept here, one JSON line each.
-    rejected: PathBuf,
+    pub(crate) rejected: PathBuf,
+    pub(crate) lg3: crate::lg3_ledger::Results, // [g3]
+    pub(crate) cmd2_clear: crate::cmd2_clear::ClearState, // [c2]
+    pub scr2_batch: crate::scr2_::status::Batch, // [s2]
+    pub(crate) pf7_revisit: Notify, // [p7]
 }
 
 /// A queued reply not confirmed after this long is said to the session, once (onsen-client.ts `MESSAGE_NOTICE_MS`).
@@ -120,11 +126,15 @@ pub struct Ack {
 
 impl Member {
     pub fn new(name: &str, connector: String, net: Arc<Net>, credential_file: PathBuf, store: Store, rejected: PathBuf) -> Arc<Self> {
-        Arc::new(Self { name: name.to_string(), connector, net, credential_file, cached: Mutex::new(None), store, acks: Mutex::new(None), notices: Mutex::new(None), rejected, kick: Notify::new(), reports_sent: Notify::new() })
+        Arc::new(Self { name: name.to_string(), connector, net, credential_file, cached: Mutex::new(None), store, acks: Mutex::new(None), notices: Mutex::new(None), rejected, kick: Notify::new(), reports_sent: Notify::new(), cmd2_clear: Default::default(), // [c2]
+            lg3: Default::default(), // [g3]
+            scr2_batch: Default::default(), // [s2]
+            pf7_revisit: Notify::new(), // [p7]
+        })
     }
 
     /// Read again whenever the file changed. The value never leaves this module.
-    fn credential(&self) -> Option<String> {
+    pub(crate) fn credential(&self) -> Option<String> {
         let modified = std::fs::metadata(&self.credential_file).and_then(|m| m.modified()).ok()?;
         let mut cached = self.cached.lock().unwrap();
         if cached.as_ref().is_none_or(|(at, _)| *at != modified) {
@@ -145,6 +155,7 @@ impl Member {
             .bearer_auth(credential)
             .header("User-Agent", format!("onsen-telegram/{}", self.name))
             .timeout(timeout);
+        rq = crate::cmd2_history::via_header(&self.name, rq); // [c2] A53
         if let Some(body) = body {
             rq = rq.json(body);
         }
@@ -243,6 +254,8 @@ impl Member {
             // Another connector name was seen for this member in the last 45 seconds. Asked again soon, so that the wait
             // ends when that one lapses and not a whole round later. An agent that moves here keeps its name and never waits.
             Ok((409, body)) if code_of(&body) == "not_current_connector" => Probe::NotYet(Duration::from_secs(5)),
+            // Onsen restarting or stumbling (5xx) is asked again at once: a minute's wait here is a minute's deafness for the agent.
+            Ok((status, _)) if status >= 500 => Probe::NotYet(Duration::from_secs(2)),
             Ok(_) | Err(Fail::NoCredential) | Err(Fail::Refused(..)) => Probe::NotYet(Duration::from_secs(60)),
             Err(Fail::Network(_)) => Probe::NotYet(Duration::from_secs(2)),
         }
@@ -310,6 +323,7 @@ impl Member {
         if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
             body.extend(extra.clone());
         }
+        if outcome == "completed" && self.hold_completion(item, &body).await { return } // [g3] A47
         self.push(true, "PUT", format!("/v1/items/{item}/report"), body, Some(format!("ir:{item}:{claim}:{outcome}"))).await;
     }
 
@@ -345,7 +359,7 @@ impl Member {
         rx
     }
 
-    fn notify(&self, key: String, text: String) -> bool {
+    pub(crate) fn notify(&self, key: String, text: String) -> bool {
         self.notices.lock().unwrap().as_ref().is_some_and(|tx| tx.send((key, text)).is_ok())
     }
 
@@ -439,7 +453,9 @@ impl Member {
                 self.kick.notified().await;
                 continue;
             };
+            if crate::scr2_::status::drain(&self, id, &path, &mut wait).await { continue; } // [s2] A32
             let mut body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            if crate::cmd2_lines::flush(&self, id, &path, &body, &mut wait).await { continue; } // [c2] A52
             let method = Method::from_bytes(method.as_bytes()).unwrap_or(Method::POST);
             // A reply queued before Onsen had said which conversation its chat is (the lookup timed out): its destination
             // and the message it quotes are looked up now, and written down before the first send (onsen-client.ts

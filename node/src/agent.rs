@@ -33,11 +33,9 @@ use crate::{
 /// Claude Code replaces a hook's additionalContext above 10,000 UTF-16 units by a file path and a preview.
 pub const CONTEXT_MAX: usize = 9000;
 const BODY_MAX: usize = 4000;
-/// A local item that started no turn is offered again after this long.
-const OFFER_WAIT: Duration = Duration::from_secs(45);
+/// [p7] S17. The local lease and generation retry are in pf7_offer.
 /// A row taken for the main that no turn has taken in is given back after this long (onsen-claims.ts: the take plus 20 s).
 const CLAIM_WAIT: Duration = Duration::from_secs(20);
-const OFFER_TRIES: u32 = 3;
 /// Claude Code registers its channel handler up to a second after the stream opens and drops what came earlier.
 const STREAM_READY: Duration = Duration::from_millis(2500);
 /// The hook errors that mean the account cannot use the model (the per-agent daemon's `ACCOUNT_WALL`, onsen-resume.ts:9).
@@ -46,11 +44,13 @@ const ACCOUNT_WALL: [&str; 6] = ["rate_limit", "billing_error", "account_on_hold
 const WALL_PACE: Duration = Duration::from_secs(60);
 /// A message written into the session is taken as read when its tag is in the main's transcript and the model has
 /// written since (server.ts 1533-1610, receipt.ts, liveness.ts). Looked for every 30 s. Not there after 90 s, or there
-/// with no later output after 600 s: written again, three writes in all; then it is set aside and said loudly.
+/// with no later output after 600 s: written again. There is no limit to the writes of a person's message, and it is
+/// never counted as read without that evidence (Joey TG 10508: no cap may stand between him and the session).
 const DIRECT_SWEEP: Duration = Duration::from_secs(30);
 const RECEIPT_GRACE_MS: i64 = 90_000;
 const CONSUME_GRACE_MS: i64 = 600_000;
-const MAX_WRITES: u32 = 3;
+/// When the session's record is looked at for a message just written: this long after the write, then every DIRECT_SWEEP.
+const DIRECT_LOOKS_MS: [i64; 3] = [1000, 3000, 10_000];
 /// The keeper's state file is believed only while it is this fresh (usage-wall.ts `FRESH_MS`).
 const WALL_FILE_FRESH_MS: i64 = 180_000;
 /// A session that still calls tools this long after it was first seen without an event stream has lost the stream for good.
@@ -83,6 +83,7 @@ pub struct HookEvent {
     pub sub: bool,
     pub session_id: Option<String>,
     /// The process id of the Claude Code that sent the event, when the hook script knows it.
+    #[serde(default, deserialize_with = "pf7_registration::pid")] // [p7] S3
     pub pid: Option<i64>,
     pub prompt_id: Option<String>,
     pub prompt: Option<String>,
@@ -105,6 +106,19 @@ pub struct HookEvent {
     pub stop_hook_active: Option<bool>,
     /// Stop, phase `owed`: the messages the script's own check found unanswered.
     pub owed_mids: Option<Vec<String>>,
+    pub tool_timeout_ms: Option<Value>,
+    pub interrupted: Option<bool>,
+    pub tool_brief: Option<Value>, // [s2]
+    pub watch_hash: Option<String>, // [s2]
+    pub watch_command_clipped: Option<bool>, // [s2]
+    #[serde(default)]
+    pub hook_version: Value,
+    #[serde(skip)]
+    pub lr3_rules: Option<crate::lr3_::context::Ticket>,
+    pub task_list_id: Option<String>,
+    pub channel_dids: Option<Vec<String>>,
+    #[serde(skip)]
+    pub lg4_accepted: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 pub struct NewItem {
@@ -134,8 +148,13 @@ pub enum Answer {
 #[derive(Debug, PartialEq)]
 pub struct Pull {
     ids: Vec<String>,
-    /// The tags of what was bound to the turn for this answer already.
-    parts: Vec<String>,
+    // [p7] S9. Pending rows remain queued until the owning prompt is rechecked.
+    local: Vec<i64>,
+    generation: u64,
+    session: Option<String>,
+    prompt: Option<String>,
+    closing: bool,
+    check: bool,
 }
 
 /// A row Onsen gave, rendered, its pictures fetched: ready to be stored and delivered.
@@ -145,13 +164,29 @@ pub struct Prepared {
     claim: String,
 }
 
+#[path = "pf7_receive.rs"] mod pf7_receive;
+#[path = "pf7_versions.rs"] mod pf7_versions;
+#[path = "pf7_recover.rs"] mod pf7_recover;
+#[path = "pf7_offer.rs"] mod pf7_offer;
+#[path = "pf7_wall.rs"] mod pf7_wall;
+#[path = "pf7_delivery.rs"] mod pf7_delivery;
+#[path = "pf7_resume.rs"] mod pf7_resume;
+#[path = "pf7_context.rs"] mod pf7_context;
+#[path = "pf7_prompt.rs"] mod pf7_prompt;
+#[path = "pf7_pull.rs"] mod pf7_pull;
+#[path = "pf7_private.rs"] mod pf7_private;
+#[path = "pf7_registration.rs"] mod pf7_registration;
+#[path = "pf7_registry.rs"] mod pf7_registry;
+#[path = "pf7_authority.rs"] mod pf7_authority;
+
 pub enum Msg {
     Hook(HookEvent, oneshot::Sender<Answer>),
     Enqueue(NewItem, oneshot::Sender<bool>),
     /// Rows Onsen lists as waiting for this member.
     Waiting(Vec<Row>),
     /// A waiting row's pictures are in the agent's files (or could not be taken).
-    Fetched(String),
+    Fetched(String, i64, Rendered), // [p7] S13
+    Resume(String, pf7_resume::Retake), // [p7] S12
     /// Onsen answered a report of a claim.
     Acked(crate::onsen::Ack),
     /// Is the agent's queue being worked? Answered at once.
@@ -159,7 +194,7 @@ pub enum Msg {
     /// The session wrote this Onsen message: it answers what the turn holds.
     Replied(String),
     /// The connection it belongs to, its session id, the port its opener connected from.
-    StreamOpen(&'static str, String, Option<u16>, oneshot::Sender<mpsc::Receiver<Value>>),
+    StreamOpen(&'static str, String, Option<crate::pf7_proc::Socket>, oneshot::Sender<mpsc::Receiver<Value>>),
     /// The process that opened a stream, once looked up.
     StreamPeer(String, u64, i64),
     StreamClosed(String, u64),
@@ -169,7 +204,8 @@ pub enum Msg {
     /// Onsen gave the claim on a row that was pushed into the session before asking.
     Claimed(String, String),
     /// The row asked of Onsen to start a turn with (nothing, when Onsen gave none).
-    Taken(Vec<Prepared>),
+    Taken(Vec<String>, Vec<Prepared>), // [p7] S16
+    Capacity(u64), // [p7] S16
     /// The rows asked of Onsen for a hook's answer, and where the answer goes.
     Pulled(Pull, Vec<Prepared>, oneshot::Sender<Answer>),
     OfferExpired(u64),
@@ -177,6 +213,19 @@ pub enum Msg {
     /// The process is being replaced: every stream is ended so that its connection closes. Claude Code connects again at once.
     EndStreams(oneshot::Sender<()>),
     Snapshot(oneshot::Sender<Value>),
+    Authority(String, oneshot::Sender<pf7_authority::Verdict>), // [p7] S2
+    Registry(Option<pf7_registry::Candidate>), // [p7] S4
+    Checking(Vec<String>, bool), // [p7] S20
+    LateGrants(Vec<crate::onsen::Taken>), // [p7] S20
+    Assembled(Vec<Row>), // [p7] S20
+    CancelResume(String, bool), // [p7] S20
+    Returned(String), // [p7] S20
+    GroupGone(Vec<String>), // [p7] S20
+    KeeperChanged(Option<i64>), // [p7] S14
+    ItemIndex(oneshot::Sender<HashMap<String, i64>>), // [p7] S19
+    EditQueued(String, String, String, Value, oneshot::Sender<Vec<String>>), // [p7] S19
+    HoldOffers(i64), // [p7] S5
+    CommandDone(Vec<Row>), // [c1] A4 a declined command resumes ordinary delivery
 }
 
 /// What the status record is made of. Published on every change.
@@ -194,12 +243,21 @@ pub struct Status {
     pub stream: bool,
     /// The conversation's messages the running turn took in: chat, message number, and the topic each was written in.
     pub turn_topics: Vec<(String, String, Option<String>)>,
+    pub screen_session: Option<String>,
 }
 
 #[derive(Clone)]
 pub struct Handle {
-    tx: mpsc::Sender<Msg>,
+    pub(crate) tx: mpsc::Sender<Msg>,
     pub status: watch::Receiver<Status>,
+    pub lr3_streams: crate::lr3_::delivery::Streams,
+    pub memory_facts: watch::Sender<Value>, // [g2] A27
+    pub commands: Option<Arc<crate::commands::Ctl>>, // [c1] A1
+    pub(crate) cmd2_offers: crate::cmd2_resume::Offers, // [c2]
+    pub(crate) cmd2_controls: Arc<crate::cmd2_self::Controls>, // [c2]
+    pub screens: crate::scr1_::runtime::Hub,
+    pub screen: Arc<crate::scr2_::Screen>, // [s2]
+    pub controls: Option<Arc<crate::scr3_screen::control::Controls>>, // [s3]
 }
 
 impl Handle {
@@ -215,6 +273,7 @@ impl Handle {
         self.ask(|tx| Msg::Enqueue(item, tx)).await.unwrap_or(false)
     }
     pub async fn waiting(&self, rows: Vec<Row>) {
+        let rows = crate::scr3_screen::control::separate(self, rows); // [s3]
         let _ = self.tx.send(Msg::Waiting(rows)).await;
     }
 
@@ -231,7 +290,7 @@ impl Handle {
         let _ = self.tx.send(Msg::Replied(message_id)).await;
     }
     /// `role` is the MCP connection the stream belongs to: "tg" (the conversation) or "inbox" (colleagues and programs).
-    pub async fn stream(&self, role: &'static str, session: String, peer: Option<u16>) -> Option<mpsc::Receiver<Value>> {
+    pub async fn stream(&self, role: &'static str, session: String, peer: Option<crate::pf7_proc::Socket>) -> Option<mpsc::Receiver<Value>> {
         self.ask(|tx| Msg::StreamOpen(role, session, peer, tx)).await
     }
     /// False when the session that calls is known to be another process than the agent's main (a second Claude Code in
@@ -297,6 +356,7 @@ struct Item {
     tries: u32,
     claim: Option<Claim>,
     from_owner: bool,
+    kind: String,
 }
 
 /// What a hook's answer holds for the running turn.
@@ -329,14 +389,14 @@ pub struct Look {
 impl Look {
     fn render(&self, row: &Row) -> Rendered {
         let access = self.access.as_deref().map(crate::render::Access::load);
-        render(row, self.owner.as_deref(), access.as_ref(), &self.agent)
+        pf7_delivery::inbound(row, self, access.as_ref()) // [p7] S13 S21
     }
 }
 
 /// Asks Onsen for rows and fetches their pictures. Runs off the agent's queue: nothing else of the agent waits for it.
-async fn fetch_taken(member: Arc<Member>, files: Option<std::path::PathBuf>, look: Look, ids: Vec<String>, budget: Duration, picture: Duration) -> Vec<Prepared> {
+async fn fetch_taken(member: Arc<Member>, files: Option<std::path::PathBuf>, look: Look, groups: pf7_receive::Batches, hook: bool, tx: mpsc::Sender<Msg>, picture: Duration) -> Vec<Prepared> { // [p7] S20
     let mut out = Vec::new();
-    for t in member.take(&ids, budget).await {
+    for t in pf7_receive::receive(member.clone(), groups, hook, tx).await { // [p7] S20
         let mut r = look.render(&t.row);
         pictures(Some(&member), files.as_deref(), &mut r, picture).await;
         out.push(Prepared { row: t.row, r, claim: t.claim });
@@ -411,6 +471,8 @@ struct Keeper {
     /// When it cleared, and when the account last refused, in milliseconds.
     cleared: Option<i64>,
     last_wall: Option<i64>,
+    episode: String,
+    reset: Option<String>,
 }
 
 /// One message of the running turn, as the end-of-turn checks need it (lanes-main.ts `aidItem`, lanes.ts `eventObligations`).
@@ -458,6 +520,12 @@ struct Direct {
     bound: Option<String>,
     /// Written by an earlier process of this program: its tag may lie further back in the session's record.
     restored: bool,
+    /// Onsen was told it is in the session (`in_session`): only once the session's own record shows it arrived.
+    told: bool,
+    /// When the session's record took it in (the record's own time), once seen.
+    seen_at: Option<i64>,
+    /// How many times the record was looked at for it since the last write (looks come 1, 3 and 10 s after a write, then every 30 s).
+    looks: u8,
 }
 
 /// A claim whose turn ended. It is completed once the session is seen at rest: not while any turn runs, not before the
@@ -491,8 +559,7 @@ const BG_AGENT_ACTIVE_MS: i64 = 10 * 60_000;
 struct Waiting {
     row: Row,
     r: Rendered,
-    /// Its pictures are being taken from Onsen: it is not delivered, and nothing of the same person goes ahead of it.
-    fetching: bool,
+    // [p7] S13. Attachments are filled asynchronously for this version.
 }
 
 /// What an agent needs from outside itself. Absent in the lab, where messages are injected.
@@ -513,6 +580,10 @@ pub struct Deps {
     pub btcc_base: Option<String>,
     /// The channel's allowlist file (`<state>/access.json`). Absent: no allowlist is applied (the lab).
     pub access: Option<std::path::PathBuf>,
+    pub settings: Option<crate::config::AgentConf>,
+    pub lab: bool,
+    pub machine: String,
+    pub commands: Option<Arc<crate::commands::Ctl>>, // [c1] A1
 }
 
 struct Agent {
@@ -545,6 +616,8 @@ struct Agent {
     /// Rows whose completion is written and not answered by Onsen yet, with the claim it was written on ("": the claim
     /// is not known yet). Such a row is neither delivered nor reported again.
     closing: HashMap<String, String>,
+    /// When a look at the keeper's file was last scheduled during a wall.
+    wall_looked_at: i64,
     /// Claims whose turn ended, waiting for the session to be seen at rest.
     stopped: Vec<Stopped>,
     offered: Vec<Item>,
@@ -585,17 +658,50 @@ struct Agent {
     stream_no: u64,
     hooks: u64,
     delivered: u64,
+    lr3_streams: crate::lr3_::delivery::Streams,
+    auth: pf7_authority::Authority,
+    gap: pf7_registry::Gap,
+    private: pf7_private::Private,
+    recent_local: Vec<Item>,
+    receipts: pf7_resume::Receipts,
+    wall: pf7_wall::Wall,
+    memory_facts: watch::Receiver<Value>, // [g2] A27
+    cmd2_offers: crate::cmd2_resume::Offers, // [c2]
+    cmd2_controls: Arc<crate::cmd2_self::Controls>, // [c2]
+    screens: crate::scr1_::runtime::Hub,
+    screen: Arc<crate::scr2_::Screen>, // [s2]
+    offers: pf7_offer::Offers,
+    grouped: Vec<String>,
+    versions: pf7_versions::Versions,
+    groups: pf7_receive::Groups,
 }
 
 pub async fn spawn(name: String, store: Store, deps: Deps) -> Res<Handle> {
+    let commands = deps.commands.clone(); // [c1] A1
     let (tx, mut rx) = mpsc::channel(256);
     let (status, status_rx) = watch::channel(Status::default());
+    let lr3_streams = crate::lr3_::delivery::Streams::default(); // [r3] A53
+    let (memory_facts, facts) = watch::channel(Value::Null); // [g2] A27
+    let cmd2_offers = crate::cmd2_resume::Offers::default(); // [c2]
+    let cmd2_starts = crate::cmd2_starts::Starts::load(&name, &store, deps.access.as_deref().and_then(std::path::Path::parent)).await; // [c2]
+    let cmd2_controls = crate::cmd2_self::Controls::new(deps.member.as_ref().map_or(name.as_str(), |m| m.name.as_str()), cmd2_starts.clone()); // [c2]
+    let screens = crate::scr1_::runtime::Hub::default(); // [s1]
+    let screen = crate::scr2_::Screen::new(&name, store.clone()); // [s2]
     let mut a = Agent {
+        screen: screen.clone(), // [s2]
+        auth: Default::default(), gap: Default::default(), private: Default::default(), recent_local: Vec::new(), receipts: Default::default(), wall: Default::default(), offers: Default::default(), grouped: Vec::new(), versions: Default::default(), groups: Default::default(),
         name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, transcript: None, main_pid: None, turn: None, turn_since: 0, turn_worked: false,
-        turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), finished: Default::default(), closing: Default::default(), stopped: Vec::new(), offered: Vec::new(), offer_no: 0,
+        turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), finished: Default::default(), closing: Default::default(), wall_looked_at: 0, stopped: Vec::new(), offered: Vec::new(), offer_no: 0,
         stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), stream_peers: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), direct: Vec::new(), turn_items: Vec::new(), turn_outputs: Vec::new(), turn_calls: VecDeque::new(), prev_turn_since: None, carried: (Vec::new(), Vec::new()), owed_hold: None, turn_watched: false, keeper: None, keeper_read_at: 0, claiming: false, direct_swept_at: 0, stream_no: 0, hooks: 0, delivered: 0,
+        lr3_streams: lr3_streams.clone(),
+        memory_facts: facts, // [g2] A27
+        cmd2_offers: cmd2_offers.clone(), // [c2]
+        cmd2_controls: cmd2_controls.clone(), // [c2]
+        screens: screens.clone(),
     };
     a.reload().await?;
+    pf7_registry::watch(&a); // [p7] S4
+    crate::commands::claim::recover(commands.as_deref()).await?; // [c1] A5
     a.publish();
     tokio::spawn(async move {
         while let Some(m) = rx.recv().await {
@@ -609,11 +715,21 @@ pub async fn spawn(name: String, store: Store, deps: Deps) -> Res<Handle> {
             a.publish();
         }
     });
-    Ok(Handle { tx, status: status_rx })
+    Ok(Handle { tx, status: status_rx, commands, cmd2_offers, cmd2_controls, // [c1] A1 [c2]
+        screens, // [s1]
+        screen, // [s2]
+        controls: None, // [s3]
+        memory_facts, // [g2] A27
+        lr3_streams, // [r3] A53
+    })
 }
 
 impl Agent {
     async fn reload(&mut self) -> Res<()> {
+        self.restore_main().await?; // [p7] S18
+        self.read_versions().await?; // [p7] S19
+        self.read_wall().await?; // [p7] S15
+        self.reload_receipts().await?; // [p7] S12
         let name = self.name.clone();
         let (turn, rows) = self
             .store
@@ -624,7 +740,7 @@ impl Agent {
                     })
                     .optional()?;
                 let mut q = c.prepare(
-                    "SELECT id, key, body, meta, state, onsen_item, claim, from_owner, replies, session FROM item WHERE agent = ?1 AND state IN ('queued', 'offered', 'bound', 'stopped') ORDER BY id",
+                    "SELECT id, key, body, meta, state, onsen_item, claim, from_owner, replies, session, kind FROM item WHERE agent = ?1 AND state IN ('queued', 'offered', 'bound', 'stopped') ORDER BY id",
                 )?;
                 let rows = q
                     .query_map([&name], |r| {
@@ -633,7 +749,7 @@ impl Agent {
                             (Some(item), Some(claim)) => Some(Claim { item, claim }),
                             _ => None,
                         };
-                        let item = Item { id: r.get(0)?, key: r.get(1)?, body: r.get(2)?, meta: serde_json::from_str(&meta).unwrap_or(Value::Null), tries: 0, claim, from_owner: r.get(7)? };
+                        let item = Item { id: r.get(0)?, key: r.get(1)?, body: r.get(2)?, meta: serde_json::from_str(&meta).unwrap_or(Value::Null), tries: 0, claim, from_owner: r.get(7)?, kind: r.get(10)? }; // [p7] S7
                         Ok((item, r.get::<_, String>(4)?, r.get::<_, Option<String>>(8)?, r.get::<_, Option<String>>(9)?))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -675,15 +791,16 @@ impl Agent {
             if claim.is_none() {
                 self.claim_later(row.clone());
             }
-            self.direct.push(Direct { item: turn_item(&key, &body, &meta, Some(row.clone()), from_owner), row, id, claim, at, received: false, attempts: 1, note, bound: None, restored: true });
+            self.direct.push(Direct { item: turn_item(&key, &body, &meta, Some(row.clone()), from_owner), row, id, claim, at, received: false, attempts: 1, note, bound: None, restored: true, told: false, seen_at: None, looks: 0 });
         }
         if !self.direct.is_empty() {
+            self.restore_direct_groups().await?; // [p7] S20
             self.wake_in(Duration::from_secs(1));
         }
         if let Some((phase, session, tool_open, since)) = turn {
-            self.phase = Phase::parse(&phase);
-            self.session = session;
-            self.tool_open = tool_open;
+            self.phase = if self.deps.lab { Phase::parse(&phase) } else { Phase::Unknown }; // [p7] S3
+            self.session = session.filter(|_| self.deps.lab); // [p7] S3
+            self.tool_open = tool_open.filter(|_| self.deps.lab); // [p7] S3
             self.since = since;
         }
         self.queued.clear();
@@ -718,6 +835,7 @@ impl Agent {
             }
         }
         self.mark(back, "queued").await;
+        self.arm_countdown(); // [p7] S18
         if !self.stopped.is_empty() {
             self.wake_in(Duration::from_millis(SETTLE_MS as u64 + 200));
         }
@@ -733,12 +851,14 @@ impl Agent {
             tool: self.tool_open.clone(),
             tool_since: self.tool_since,
             last_turn: self.last_turn.clone(),
-            held: self.offered.iter().chain(&self.bound).filter_map(|i| i.claim.as_ref().map(|c| c.item.clone())).chain(self.direct.iter().filter(|d| d.claim.is_some()).map(|d| d.row.clone())).chain(self.stopped.iter().filter(|s| s.claim.is_some()).map(|s| s.row.clone())).collect(),
+            held: self.grouped.iter().chain(&self.groups.checks).cloned().chain(self.offered.iter().chain(&self.bound).filter_map(|i| i.claim.as_ref().map(|c| c.item.clone())).chain(self.direct.iter().filter(|d| d.claim.is_some()).map(|d| d.row.clone())).chain(self.stopped.iter().filter(|s| s.claim.is_some()).map(|s| s.row.clone())).chain(self.closing.iter().filter(|(_, claim)| !claim.is_empty()).map(|(row, _)| row.clone())).chain(crate::commands::claim::held(self.deps.commands.as_deref()))).collect(), // [c1] A5 [p7] S20
             pending: self.queued.len() + self.waiting.len(),
             // The conversation's connection is the one that says a session is there to be woken.
-            stream: self.streams.values().any(|s| s.2 != "inbox"),
+            stream: self.ready("tg").is_some(), // [p7] S1
             turn_topics: self.turn_items.iter().filter(|t| t.kind == "tg").map(|t| (t.chat.clone(), t.mid.clone(), t.topic.clone())).collect(),
+            screen_session: self.session.clone(),
         };
+        self.cmd2_controls.publish(&next, self.main_pid, self.session.as_deref(), &self.streams, &self.stream_peers); // [c2] A54 A56
         self.status.send_if_modified(|now| {
             let changed = *now != next;
             if changed {
@@ -749,60 +869,53 @@ impl Agent {
     }
 
     async fn on(&mut self, m: Msg) {
+        let command_checked = matches!(&m, Msg::CommandDone(_)); // [c1] A4
+        let m = if let Msg::Assembled(rows) = m { self.groups.register(&rows); Msg::Waiting(rows) } else { m }; // [p7] S20
         match m {
+            Msg::Checking(ids, pending) => self.groups.checking(ids, pending), // [p7] S20
+            Msg::LateGrants(rows) => self.release_late(rows).await, // [p7] S20
+            Msg::Assembled(_) => unreachable!(), // [p7] S20
+            Msg::GroupGone(ids) => self.lose_group(ids), // [p7] S20
+            Msg::Returned(id) => self.remember_back(&id), // [p7] S20
+            Msg::CancelResume(id, withdrawn) => self.cancel_pending_resume(id, withdrawn).await, // [p7] S20
             Msg::Hook(ev, reply) => match self.on_hook(ev).await {
                 Answer::Later(pull) => match self.deps.member.clone() {
                     // Onsen is asked off the queue: a person's message that arrives meanwhile is not kept waiting for the answer.
                     Some(member) => {
-                        let (files, owner, me, ids) = (self.deps.files.clone(), self.look(), self.tx.clone(), pull.ids.clone());
+                        let (files, owner, me, ids) = (self.deps.files.clone(), self.look(), self.tx.clone(), self.groups.batches(&pull.ids)); // [p7] S20
                         tokio::spawn(async move {
-                            let got = fetch_taken(member, files, owner, ids, HOOK_TAKE, Duration::from_secs(2)).await;
+                            let got = fetch_taken(member, files, owner, ids, true, me.clone(), Duration::from_secs(2)).await; // [p7] S20
                             let _ = me.send(Msg::Pulled(pull, got, reply)).await;
                         });
                     }
                     None => {
-                        let _ = reply.send(if pull.parts.is_empty() { Answer::Nothing } else { Answer::Context(joined(&pull.parts)) });
+                        let _ = reply.send(Answer::Nothing); // [p7] S9
                     }
                 },
+                Answer::Check(v) if v.get("lg3_bash").is_some() => crate::lg3_ledger::guard::submit(self.deps.member.clone(), self.turn.clone(), v, reply), // [g3] A54
                 answer => {
                     let _ = reply.send(answer);
                     self.pump().await;
                 }
             },
             Msg::Pulled(pull, got, reply) => {
-                let items = self.store_taken(got, "bound").await;
-                let mut parts = pull.parts;
-                if self.phase == Phase::Turn {
-                    parts.extend(items.iter().map(tag));
-                    self.bind_now(items, Vec::new()).await;
-                } else {
-                    // The turn ended while Onsen answered: they start the next one.
-                    let ids = items.iter().map(|i| i.id).collect();
-                    self.queued.extend(items);
-                    self.mark(ids, "queued").await;
-                }
-                let _ = reply.send(if parts.is_empty() { Answer::Nothing } else { Answer::Context(joined(&parts)) });
+                let _ = reply.send(self.finish_wait(pull, got).await); // [p7] S9
                 self.pump().await;
             }
-            Msg::Taken(got) => {
-                self.claiming = false;
-                let mut items = self.store_taken(got, "offered").await;
-                match items.pop() {
-                    Some(item) if self.phase == Phase::Idle && !self.stalled && self.offered.is_empty() => self.offer(item).await,
-                    Some(item) => {
-                        // A turn began meanwhile: it rides that turn's next boundary.
-                        let id = item.id;
-                        self.queued.push_back(item);
-                        self.mark(vec![id], "queued").await;
-                    }
-                    None => self.pump().await,
-                }
+            Msg::Taken(ids, got) => { // [p7] S16
+                self.finish_take(ids, got).await; // [p7] S16
+                self.pump().await; // [p7] S16
             }
+            Msg::Capacity(n) => { self.capacity_ready(n); self.pump().await; } // [p7] S16
             Msg::Enqueue(new, reply) => {
                 let _ = reply.send(self.enqueue(new).await);
                 self.pump().await;
             }
-            Msg::Waiting(rows) => {
+            Msg::KeeperChanged(clear) => { self.keeper_changed(clear).await; self.pump().await; } // [p7] S14
+            Msg::ItemIndex(reply) => { self.index_page(); let _ = reply.send(self.item_index()); } // [p7] S19
+            Msg::EditQueued(chat, mid, text, at, reply) => { let _ = reply.send(self.edit_queued(chat, mid, text, at).await); } // [p7] S19
+            Msg::Waiting(rows) | Msg::CommandDone(rows) => { // [c1] A4
+                self.index_page(); // [p7] S19
                 // A row whose completion is on its way to Onsen is neither new nor to be reported again.
                 let rows: Vec<Row> = rows.into_iter().filter(|row| !self.closing.contains_key(&row.id)).collect();
                 // Unread mail that came back to waiting in a newer version than the one confirmed finished is new again.
@@ -811,6 +924,7 @@ impl Agent {
                     self.forget_finished(id).await;
                 }
                 let (again, rows): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|row| self.finished.contains_key(&row.id));
+                let again = crate::commands::entry::replay(self.deps.commands.as_ref(), again, &self.tx); // [c1] A5
                 if let (false, Some(member)) = (again.is_empty(), self.deps.member.clone()) {
                     // Onsen offers a row this agent already finished (its report was lost, or the claim lapsed meanwhile): say
                     // so again. Off to the side: the rows that are new, a person's first of all, are not kept waiting for it.
@@ -821,12 +935,18 @@ impl Agent {
                         }
                     });
                 }
-                for row in rows {
+                for mut row in rows { // [p7] S19
+                    if self.receipt_listed(&row).await { continue; } // [p7] S12
+                    if self.active_update(&row).await { continue; } // [p7] S19
                     // A row this node holds is not waiting, whatever an older listing says.
                     if self.offered.iter().chain(&self.bound).any(|i| i.claim.as_ref().is_some_and(|c| c.item == row.id)) || self.direct.iter().any(|d| d.row == row.id) || self.stopped.iter().any(|s| s.row == row.id) {
                         continue;
                     }
-                    let r = self.look().render(&row);
+                    let mut row = crate::commands::entry::group_client(row); // [c1] A4
+                    self.preserve_note(&mut row); // [p7] S19
+                    let mut r = self.look().render(&row); // [p7] S13
+                    if !command_checked { self.screen.arrived(&row); } // [s2] A26
+                    if !command_checked && !self.waiting.iter().any(|w| w.row.id == row.id) && crate::commands::entry::intercept(self.deps.commands.as_ref(), &row, r.drop, &self.tx) { continue; } // [c1] A4
                     if let Some(why) = r.drop {
                         // Not to be delivered (server.ts personArrived, takeItem): taken, and reported done with no reply.
                         if self.finished.insert(row.id.clone(), Some(row.version)).is_none() {
@@ -842,6 +962,7 @@ impl Agent {
                         }
                         continue;
                     }
+                    self.cmd2_controls.starts.arrived(&row); // [c2] A50
                     if r.meta["forged"] == "true" && std::env::var("MESH_ALLOW_FORGED").as_deref() != Ok("1") {
                         // An unverified sender claiming an identity that signs: never delivered, filed for a person to
                         // review (server.ts 5660-5664). Remembered, so that a later listing does not bring it back.
@@ -855,9 +976,10 @@ impl Agent {
                         }
                         continue;
                     }
+                    if !self.waiting.iter().any(|w| w.row.id == row.id && w.row.version >= row.version) { self.prepare_pictures(&row, &mut r); } // [p7] S13
                     match self.waiting.iter_mut().find(|w| w.row.id == row.id) {
                         Some(known) if known.row.version >= row.version => {}
-                        Some(known) => *known = Waiting { row, r, fetching: false },
+                        Some(known) => *known = Waiting { row, r },
                         None => {
                             // Where Onsen keeps its files, by the Telegram file id the tag carries (download_attachment asks by it).
                             if !r.file_refs.is_empty() {
@@ -872,20 +994,7 @@ impl Agent {
                                     })
                                     .await;
                             }
-                            // Its pictures are taken now, off the agent's queue, as the daemon takes them when a message arrives.
-                            let fetching = match (&self.deps.member, &self.deps.files) {
-                                (Some(member), Some(dir)) if !r.takes.is_empty() => {
-                                    let (member, dir, me, id) = (member.clone(), dir.clone(), self.tx.clone(), row.id.clone());
-                                    let wanted: Vec<(String, Option<String>, Option<String>)> = r.takes.iter().filter(|t| !t.url.is_empty()).map(|t| (t.url.clone(), t.name.clone(), t.mime.clone())).collect();
-                                    tokio::spawn(async move {
-                                        futures_util::future::join_all(wanted.iter().map(|(url, name, mime)| save(&member, &dir, url, name.as_deref(), mime.as_deref(), Duration::from_secs(20)))).await;
-                                        let _ = me.send(Msg::Fetched(id)).await;
-                                    });
-                                    true
-                                }
-                                _ => false,
-                            };
-                            self.waiting.push(Waiting { row, r, fetching });
+                            self.waiting.push(Waiting { row, r }); // [p7] S13
                         }
                     }
                 }
@@ -895,10 +1004,9 @@ impl Agent {
             Msg::Ping(reply) => {
                 let _ = reply.send(());
             }
-            Msg::Fetched(id) => {
-                if let Some(w) = self.waiting.iter_mut().find(|w| w.row.id == id) {
-                    w.fetching = false;
-                }
+            Msg::Resume(id, got) => { self.retaken(id, got).await; } // [p7] S12
+            Msg::Fetched(id, version, rendered) => { // [p7] S13
+                if let Some(w) = self.waiting.iter_mut().find(|w| w.row.id == id && w.row.version == version) { w.r = rendered; } // [p7] S13
                 self.pump().await;
             }
             Msg::Replied(id) => {
@@ -908,24 +1016,32 @@ impl Agent {
             }
             Msg::StreamPeer(session, no, pid) => {
                 if self.streams.get(&session).is_some_and(|(n, ..)| *n == no) {
-                    self.stream_peers.insert(session, (no, pid));
-                    // A message may have waited for the main's own stream.
-                    self.wake_in(Duration::from_millis(10));
+                    self.lr3_streams.register(&session, pid, &self.streams[&session].3); // [r3] A53
+                    self.screens.note_peer(&session, pid); // [s1] A8
+                    self.screen.permissions.peer(&session, no, pid); // [s2] A38
                 }
+                self.identify(session, no, pid); // [p7] S1
+                self.pump().await; // [p7] S1
             }
+            Msg::Registry(candidate) => { self.registry_changed(candidate).await; self.pump().await; } // [p7] S4
+            Msg::Authority(key, reply) => { let _ = reply.send(self.verdict(&key)); } // [p7] S2
+            Msg::HoldOffers(ms) => { self.auth.hold_until = now_ms() + ms; self.wake_in(Duration::from_millis(ms.max(0) as u64)); } // [p7] S5
             Msg::StreamOpen(role, session, peer, reply) => {
                 let (tx, rx) = mpsc::channel(64);
                 self.stream_no += 1;
                 let (no, me, gone, session) = (self.stream_no, self.tx.clone(), tx.clone(), format!("{role}:{session}"));
+                self.screen.permissions.stream(&session, no, tx.clone()); // [s2] A38
+                self.lr3_streams.remove(&session); // [r3] A53
                 self.streams.insert(session.clone(), (no, now_ms(), role, tx));
-                self.stream_peers.remove(&session);
-                if let Some(port) = peer {
-                    let (me, key) = (self.tx.clone(), session.clone());
+                if !self.deps.lab { // [p7] S1
+                    let (me, key, known) = (self.tx.clone(), session.clone(), self.stream_peers.get(&session).map(|v| v.1));
                     tokio::spawn(async move {
-                        // Bounded: a lookup that hangs on a loaded machine must not use up the threads other agents need.
-                        if let Ok(Ok(Some(pid))) = tokio::time::timeout(Duration::from_secs(3), tokio::task::spawn_blocking(move || peer_pid(port))).await {
-                            let _ = me.send(Msg::StreamPeer(key, no, pid)).await;
-                        }
+                        let owner = match (known, peer) {
+                            (Some(pid), _) => Some(pid),
+                            (_, Some(socket)) => socket.claude().await,
+                            _ => None,
+                        };
+                        if let Some(pid) = owner { let _ = me.send(Msg::StreamPeer(key, no, pid)).await; }
                     });
                 }
                 self.quiet.remove(&session);
@@ -938,18 +1054,16 @@ impl Agent {
                 self.wake_in(STREAM_READY);
             }
             Msg::StreamClosed(session, no) => {
+                self.screen.permissions.closed(&session, no); // [s2] A38
                 if self.streams.get(&session).is_some_and(|(n, ..)| *n == no) {
+                    self.lr3_streams.remove(&session); // [r3] A53
                     self.streams.remove(&session);
-                    self.stream_peers.remove(&session);
+                    self.pump().await; // [p7] S1
                 }
             }
             Msg::Caller(role, session, reply) => {
                 let key = format!("{role}:{session}");
-                let other = match (self.main_pid, self.stream_peers.get(&key)) {
-                    (Some(main), Some((_, pid))) => *pid != main,
-                    _ => false,
-                };
-                let _ = reply.send(!other);
+                let _ = reply.send(!self.verdict(&key).denied); // [p7] S2
             }
             Msg::Deaf(role, session, reply) => {
                 let (key, now) = (format!("{role}:{session}"), now_ms());
@@ -974,65 +1088,71 @@ impl Agent {
                     // Kept with the row, so that a restart of this program still knows the claim to report on.
                     let (id, claim) = (d.id, claimed.claim.clone());
                     let _ = self.store.call(move |c| c.execute("UPDATE item SET claim = ?2 WHERE id = ?1", rusqlite::params![id, claim])).await;
-                    // Told with the time it was really put into the session, not the time of this report (Onsen 0.46.2).
-                    let at = crate::onsen::iso(self.direct.iter().find(|d| d.row == row).map(|d| d.at).unwrap_or_else(now_ms));
-                    self.report(&claimed, "in_session", json!({ "session_id": "main", "at": at })).await;
+                    // Onsen is told it is in the session only once the session's own record shows it (a write on the
+                    // stream is not yet an arrival), with the record's time. Until then the claim is kept by the
+                    // status record's held list.
+                    let seen = self.direct.iter().find(|d| d.row == row).filter(|d| d.received && !d.told).map(|d| d.seen_at.unwrap_or(d.at));
+                    if let Some(at) = seen {
+                        if let Some(d) = self.direct.iter_mut().find(|d| d.row == row) {
+                            d.told = true;
+                        }
+                        self.report(&claimed, "in_session", json!({ "session_id": "main", "at": crate::onsen::iso(at) })).await;
+                    } else {
+                        self.wake_in(Duration::from_millis(100));
+                    }
                     self.publish();
                 } else if let Some(s) = self.stopped.iter_mut().find(|s| s.row == row) {
                     // Its turn ended before Onsen answered: it is completed with the others, once the session is at rest.
                     s.claim = Some(claimed.claim.clone());
                     let (id, claim) = (s.id, claimed.claim.clone());
                     let _ = self.store.call(move |c| c.execute("UPDATE item SET claim = ?2 WHERE id = ?1", rusqlite::params![id, claim])).await;
-                    self.report(&claimed, "in_session", json!({ "session_id": "main" })).await;
+                    let at = match &s.was {
+                        Was::Direct(d) => d.seen_at.unwrap_or(d.at),
+                        Was::Bound(_) => now_ms(),
+                    };
+                    self.report(&claimed, "in_session", json!({ "session_id": "main", "at": crate::onsen::iso(at) })).await;
                     self.wake_in(Duration::from_millis(200));
                 } else if self.closing.contains_key(&row) || self.finished.contains_key(&row) {
                     // Its turn ended before Onsen answered.
                     self.closing.insert(row.clone(), claimed.claim.clone());
                     self.report(&claimed, "completed", json!({ "session_id": "main" })).await;
+                } else if self.wall_refused.contains(&row) { // [p7] S15
+                    self.report(&claimed, "usage_limit", self.retry_after()).await; // [p7] S15
                 } else {
                     // The session that had it is gone or was refused: Onsen offers the row again.
                     self.report(&claimed, "not_taken", json!({})).await;
                 }
             }
-            Msg::OfferExpired(no) => {
-                if no == self.offer_no && !self.offered.is_empty() {
-                    let mut ids = Vec::new();
-                    for mut item in std::mem::take(&mut self.offered).into_iter().rev() {
-                        if let Some(claim) = &item.claim {
-                            self.report(claim, "not_taken", json!({})).await;
-                            self.forget(item.id).await;
-                            continue;
-                        }
-                        item.tries += 1;
-                        self.stalled |= item.tries >= OFFER_TRIES;
-                        ids.push(item.id);
-                        self.queued.push_front(item);
-                    }
-                    if self.stalled {
-                        tracing::warn!("{}: an offered message started no turn {OFFER_TRIES} times; waiting for the next event", self.name);
-                    }
-                    self.mark(ids, "queued").await;
-                    self.pump().await;
-                }
+            Msg::OfferExpired(no) => { // [p7] S17
+                self.expire(no).await; // [p7] S17
+                self.pump().await;
             }
             Msg::Wake => {
                 self.waking = false;
                 self.pump().await
             }
             Msg::CloseStream(key) => {
+                self.screen.transport_close(&key, false); // [s2] A39
+                self.lr3_streams.remove(&key); // [r3] A53
                 self.streams.remove(&key);
-                self.stream_peers.remove(&key);
+                self.forget_peer(&key); // [p7] S1
+                self.pump().await; // [p7] S16
                 self.quiet.remove(&key);
             }
             Msg::EndStreams(reply) => {
+                self.screens.stop(); // [s1] A8, A18
+                self.screen.permissions.end_streams(); // [s2] A39
+                self.lr3_streams.clear(); // [r3] A53
                 self.streams.clear();
+                self.observe_ready(); // [p7] S17
                 let _ = reply.send(());
             }
             Msg::Snapshot(reply) => {
                 let _ = reply.send(json!({
                     "agent": self.name, "phase": self.phase.as_str(), "session": self.session, "turn": self.turn, "tool_open": self.tool_open,
                     "queued": self.queued.len(), "waiting": self.waiting.len(), "offered": self.offered.len(), "bound": self.bound.len(),
-                    "streams": self.streams.len(), "streams_tg": self.streams.values().filter(|s| s.2 != "inbox").count(),
+                    "streams": self.streams.len(), "streams_tg": self.streams.values().filter(|s| s.2 != "inbox" && !s.3.is_closed()).count(), // [c1] A9
+                    "main_stream": self.session.as_ref().is_some_and(|s| !s.is_empty()) && self.streams.iter().any(|(key, (no, _, role, stream))| *role != "inbox" && !stream.is_closed() && self.stream_peers.get(key).is_some_and(|(n, pid)| n == no && Some(*pid) == self.main_pid)), // [c1] A9
                     "streams_inbox": self.streams.values().filter(|s| s.2 != "tg").count(), "main_pid": self.main_pid,
                     "stream_pids": self.stream_peers.values().map(|(_, pid)| *pid).collect::<Vec<_>>(), "hooks": self.hooks, "delivered": self.delivered, "stalled": self.stalled,
                     "onsen": self.deps.member.is_some(),
@@ -1049,8 +1169,10 @@ impl Agent {
         });
     }
 
-    async fn enqueue(&mut self, new: NewItem) -> bool {
-        let (agent, key, kind, body, meta) = (self.name.clone(), new.key.clone(), new.kind, new.body.clone(), new.meta.to_string());
+    async fn enqueue(&mut self, mut new: NewItem) -> bool {
+        if let Some(answer) = self.supply(&mut new).await { return answer; } // [p7] S7
+        let private = pf7_private::label(&new.kind); // [p7] S7
+        let (agent, key, kind, body, meta) = (self.name.clone(), new.key.clone(), new.kind.clone(), new.body.clone(), new.meta.to_string());
         let id = self
             .store
             .call(move |c| {
@@ -1065,8 +1187,8 @@ impl Agent {
             // The same key again is the same message: it was accepted before.
             Ok(None) => true,
             Ok(Some(id)) => {
-                self.queued.push_back(Item { id, key: new.key, body: new.body, meta: new.meta, tries: 0, claim: None, from_owner: false });
-                true
+                self.queued.push_back(Item { id, key: new.key, body: new.body, meta: new.meta, tries: 0, claim: None, from_owner: false, kind: new.kind });
+                !private // [p7] S7
             }
             Err(e) => {
                 tracing::error!("{}: a message could not be stored: {e}", self.name);
@@ -1075,45 +1197,10 @@ impl Agent {
         }
     }
 
-    /// Is this event from the agent's main session? Only the main drives the turn state and receives messages.
-    fn is_main(&mut self, name: &str, ev: &HookEvent) -> bool {
-        let expected = self.deps.workspace.as_ref().and_then(|ws| std::fs::read_to_string(ws.join(".lanes/main-expected")).ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let same_process = ev.pid.is_some() && ev.pid == self.main_pid;
-        let main_alive = self.main_pid.is_some_and(|pid| pid > 1 && unsafe { libc::kill(pid as i32, 0) } == 0);
-        let Some(session) = ev.session_id.as_deref() else {
-            // No session named: only the main's own process is believed, or anything where no launcher names a main at all.
-            return same_process || (expected.is_none() && self.main_pid.is_none());
-        };
-        let named = expected.as_deref() == Some(session);
-        if name == "SessionStart" {
-            // lanes-main.ts 2036-2045: the launcher named this session, or the main's own process starts another one (a
-            // /clear, a /resume). A launcher's session id is a UUID and comes with its process id; anything else is refused.
-            let well_formed = session.len() == 36 && session.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') && ev.pid.is_some();
-            let ok = if expected.is_some() { well_formed && (named || same_process) } else { true };
-            if ok && same_process && !named {
-                if let Some(ws) = &self.deps.workspace {
-                    // The launcher resumes the session named here: keep it the one the main really runs.
-                    let _ = std::fs::write(ws.join(".lanes/main-expected"), format!("{session}\n"));
-                }
-            }
-            return ok;
-        }
-        // Any other event. From the main's own process: the main's. From another process while the main's is alive: not
-        // the main's, whatever session it names. With no live main: the session we hold, or the one the launcher named
-        // (its SessionStart was lost: lanes-main.ts `adopt`), or anything where no launcher is in use.
-        if same_process {
-            return true;
-        }
-        if ev.pid.is_some() && main_alive {
-            return false;
-        }
-        self.session.as_deref() == Some(session) || named || (expected.is_none() && self.session.is_none())
-    }
-
     /// Is the tool call that just ended the main session's own? Its id must be found in an assistant record of the main's
     /// own transcript (docs/main-tool-pull.md): `main`, or why not (`missing_id`, `no_transcript`, `unreadable`, `not_found`).
     async fn check_main_tool(&self, tool_use_id: &str) -> &'static str {
-        if tool_use_id.is_empty() {
+        if tool_use_id.trim().is_empty() { // [p7] S9
             return "missing_id";
         }
         let Some(path) = self.main_transcript() else { return "no_transcript" };
@@ -1124,11 +1211,7 @@ impl Agent {
     /// The main session's own record: the path a hook registered, else the place Claude Code keeps this workspace's
     /// sessions, by the session we hold.
     fn main_transcript(&self) -> Option<std::path::PathBuf> {
-        self.transcript.clone().or_else(|| {
-            let (ws, session) = (self.deps.workspace.as_ref()?, self.session.as_ref()?);
-            let slug: String = ws.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-            Some(std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/projects").join(slug).join(format!("{session}.jsonl")))
-        })
+        self.transcript_file() // [p7] S3
     }
 
     /// Which of the messages written straight into the session have been read. `at_stop`: a turn just ended well.
@@ -1137,7 +1220,8 @@ impl Agent {
         if self.direct.is_empty() {
             return;
         }
-        let keys: Vec<String> = self.direct.iter().filter(|d| !d.received).map(|d| d.item.key.clone()).collect();
+        let keys: Vec<String> = self.direct.iter().filter(|d| !d.received).map(|d| d.delivery_tag().to_owned()).collect(); // [p7] S20
+        let mut replayed = std::collections::HashSet::new(); // [p7] S20
         // One written by an earlier process of this program may lie further back than the usual look.
         let back = if self.direct.iter().any(|d| d.restored && !d.received) { 64 } else { 4 } * 1024 * 1024;
         let evidence = match self.main_transcript() {
@@ -1155,52 +1239,55 @@ impl Agent {
                 }
                 continue;
             };
-            d.received |= seen.contains(&d.item.key);
+            if let Some(at) = seen.get(d.delivery_tag()) { // [p7] S20
+                d.received = true;
+                d.seen_at = d.seen_at.or(Some(if *at > 0 { *at } else { now }));
+            } else if !d.received {
+                d.looks = d.looks.saturating_add(1);
+            }
+            // Onsen is told it is in the session once the record shows it, with the record's own time.
+            if let (true, false, Some(claim)) = (d.received, d.told, d.claim.clone()) {
+                d.told = true;
+                self.report(&Claim { item: d.row.clone(), claim }, "in_session", json!({ "session_id": "main", "at": crate::onsen::iso(d.seen_at.unwrap_or(d.at)) })).await;
+            }
             if d.received && *newest > d.at {
                 self.finish_direct(d, replies.clone()).await;
                 continue;
             }
             let grace = if d.received { CONSUME_GRACE_MS } else { RECEIPT_GRACE_MS };
             if now - d.at > grace {
-                if d.attempts >= MAX_WRITES {
-                    self.set_aside(d).await;
-                    continue;
-                }
-                if self.ready("tg").is_some_and(|stream| stream.try_send(d.note.clone()).is_ok()) {
-                    tracing::warn!("{}: a message written {} s ago is not {} in the session's record: written again ({} of {MAX_WRITES})", self.name, (now - d.at) / 1000, if d.received { "followed by any output" } else { "seen" }, d.attempts + 1);
+                if replayed.contains(d.delivery_tag()) || self.ready("tg").is_some_and(|stream| stream.try_send(d.note.clone()).is_ok()) { // [p7] S20
+                    replayed.insert(d.delivery_tag().to_owned()); // [p7] S20
+                    tracing::warn!("{}: a message written {} s ago is not {} in the session's record: written again (write {})", self.name, (now - d.at) / 1000, if d.received { "followed by any output" } else { "seen" }, d.attempts + 1);
                     d.attempts += 1;
                     d.at = now;
                     d.received = false;
+                    d.looks = 0;
                 }
             }
             self.direct.push(d);
         }
-        if !self.direct.is_empty() {
-            self.wake_in(DIRECT_SWEEP);
+        if let Some(after) = self.next_look(now_ms()) {
+            self.wake_in(Duration::from_millis(after.max(50) as u64 + 50));
         }
     }
 
-    /// Written three times and never seen to be read: taken out of automatic delivery, its last copy kept for a person
-    /// to recover, and said loudly (server.ts 1583-1604). Onsen is not told it was read.
-    async fn set_aside(&mut self, d: Direct) {
-        let dir = self.deps.files.clone().map(|f| f.join("undeliverable"));
-        let name = format!("{}-capped.json", crate::onsen::iso(now_ms()).replace([':', '.'], "-"));
-        let kept = dir.as_ref().and_then(|dir| {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::create_dir_all(dir).ok()?;
-            let path = dir.join(&name);
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).ok()?;
-            std::io::Write::write_all(&mut f, d.note.to_string().as_bytes()).ok()?;
-            Some(path)
-        });
-        tracing::error!("{}: a message was written {MAX_WRITES} times and never read; it is set aside in {} and not delivered again by itself", self.name, kept.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(could not be saved)".into()));
-        self.finished.insert(d.row.clone(), None);
-        self.mark(vec![d.id], "done").await;
+    /// How long until the session's record is to be looked at again for the messages written into it: 1, 3 and 10 s
+    /// after a write for one not seen yet, then every 30 s. None: nothing is waiting.
+    fn next_look(&self, now: i64) -> Option<i64> {
+        self.direct
+            .iter()
+            .map(|d| match DIRECT_LOOKS_MS.get(d.looks as usize) {
+                Some(at) if !d.received => d.at + at - now,
+                _ => self.direct_swept_at + DIRECT_SWEEP.as_millis() as i64 - now,
+            })
+            .min()
     }
 
     /// Onsen answered a report (onsen-claims.ts `acknowledged`): a completion it accepted and shows completed is
     /// remembered, with the version; a row it shows waiting again is new again; the claim is settled either way.
     async fn acknowledged(&mut self, ack: crate::onsen::Ack) {
+        crate::commands::claim::ack(self.deps.commands.as_deref(), &ack); // [c1] A5
         if self.closing.get(&ack.item).is_some_and(|claim| *claim == ack.claim) {
             self.closing.remove(&ack.item);
         }
@@ -1226,39 +1313,16 @@ impl Agent {
 
     /// The node took this agent over while its session ran: no hook event has said what the session is doing.
     /// Claude Code's own record of the session says whether a turn is open. Read once, when a stream connects.
-    async fn learn_phase(&mut self) {
-        let Some(ws) = self.deps.workspace.clone() else { return };
-        let named = std::fs::read_to_string(ws.join(".lanes/main-expected")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        // Claude Code's own registry of running sessions says which one lives in this workspace and whether it is idle.
-        // It is the first thing asked: a session that has been idle since it started has no closed turn in its record.
-        let (dir, want) = (ws.clone(), self.session.clone().or(named.clone()));
-        if let Some((found, pid)) = tokio::task::spawn_blocking(move || registered_idle(&dir, want.as_deref())).await.ok().flatten() {
-            tracing::info!("{}: taken over while idle (Claude Code's session registry says so)", self.name);
-            self.session = Some(found);
-            self.main_pid = self.main_pid.or(Some(pid));
-            self.set_phase(Phase::Idle);
-            self.save_turn().await;
-            return;
-        }
-        let Some(session) = self.session.clone().or(named) else { return };
-        let slug: String = ws.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-        let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/projects").join(slug).join(format!("{session}.jsonl"));
-        if tokio::task::spawn_blocking(move || turn_closed(&path)).await.unwrap_or(false) {
-            tracing::info!("{}: taken over while idle (its last turn is closed in its own record)", self.name);
-            self.session = Some(session);
-            self.set_phase(Phase::Idle);
-            self.save_turn().await;
-        }
-    }
-
     fn set_phase(&mut self, phase: Phase) {
         if self.phase != phase {
+            self.groups.advance(); // [p7] S20
             self.phase = phase;
             self.since = now_ms();
         }
     }
 
     fn open_turn(&mut self, id: Option<String>) {
+        self.cmd2_controls.prompt(id.as_deref()); // [c2] A54
         if let Some(prompt) = id.as_deref() {
             self.continued(prompt);
         }
@@ -1279,104 +1343,38 @@ impl Agent {
         self.set_phase(Phase::Turn);
     }
 
-    async fn on_hook(&mut self, ev: HookEvent) -> Answer {
+    async fn on_hook(&mut self, mut ev: HookEvent) -> Answer {
+        self.screens.main_event(&ev, self.main_pid); // [s1] A11
         self.hooks += 1;
-        if ev.agent_id.is_some() || ev.sub {
-            return Answer::Nothing;
-        }
-        let name = if ev.hook_event_name.is_empty() { ev.event.as_str() } else { ev.hook_event_name.as_str() };
-        if !self.is_main(name, &ev) {
-            return if name == "SessionStart" { Answer::Session(false) } else { Answer::Nothing };
-        }
-        if name == "SessionStart" && ev.pid.is_some() && ev.pid != self.main_pid {
-            // Another process: another account or model may be under it. What the old one refused goes in again.
-            self.wall_since = None;
-            self.wall_refused.clear();
-        }
-        let same_process = ev.pid.is_some() && ev.pid == self.main_pid;
-        if name != "SessionStart" && ev.prompt_id.is_some() && ev.prompt_id == self.turn {
-            // This process has watched the turn run (not only read of it in the store after a restart).
-            self.turn_watched = true;
-        }
-        self.main_pid = ev.pid.or(self.main_pid);
-        self.stalled = false;
-        if matches!(name, "SessionStart" | "UserPromptSubmit" | "Stop") {
-            // Where the main's record is: never taken from a tool's hook, which could point anywhere.
-            if let Some(path) = ev.transcript_path.as_deref().filter(|p| p.ends_with(".jsonl")) {
-                self.transcript = Some(std::path::PathBuf::from(path));
-            }
-        }
+        let event = if ev.hook_event_name.is_empty() { ev.event.clone() } else { ev.hook_event_name.clone() }; // [p7] S3
+        let name = event.as_str();
+        let (was_pid, was_session, child) = (self.main_pid, self.session.clone(), ev.sub || ev.agent_id.as_ref().is_some_and(|a| !a.is_empty())); // [c2] A50: the main as it was before this hook
+        let guarded = self.guard_hook(name, &mut ev).await; // [p7] S3 S5 S6
+        let as_main = match &guarded { None => true, Some(Answer::Session(ok)) => *ok && name == "SessionStart", Some(Answer::Check(v)) => name == "SessionStart" && v["accepted"] == true, _ => false }; // accepted as the main's hook
+        if !child && (as_main || name == "SessionEnd") { self.cmd2_controls.starts.hook(name, &ev, was_pid, was_session.as_deref()).await; } // [c2] A50 (its own check of pid and session for SessionEnd)
+        if as_main && name == "SessionStart" { self.cmd2_offers.release(); } // [c2] A22
+        if as_main { crate::lr3_::context::accepted(&ev, name, self.session.as_deref(), self.main_pid).await; } // [r3] A47
+        if let Some(answer) = guarded { return answer; }
         let before = (self.phase, self.session.clone(), self.tool_open.clone());
+        self.screen.hook(name, &ev, self.session.as_deref(), self.main_pid); // [s2] A26 A29
         let answer = match name {
-            "SessionStart" => {
-                // A compaction inside a turn is not its end (lanes-main.ts 2049-2062: 82 of 82 went on under the same prompt, and
-                // queueing its items again answered nearly all of them twice). Nor is a start that names the same session from
-                // the same process while a turn this process watched is running. Anything else is a new session, which knows
-                // nothing of the old turn: what that turn held is delivered again.
-                let source = ev.source.as_deref();
-                let same_session = ev.session_id.is_some() && ev.session_id == self.session;
-                let goes_on = self.phase == Phase::Turn
-                    && self.turn.is_some()
-                    && same_session
-                    && (source == Some("compact") || ((source == Some("startup") || source.is_none()) && same_process && self.turn_watched));
-                if goes_on {
-                    tracing::info!("{}: a session start ({}) inside its running turn: the turn goes on, nothing is delivered again", self.name, source.unwrap_or("no source"));
-                } else {
-                    self.give_back("cut").await;
-                    self.drop_direct("cut").await;
-                    self.session = ev.session_id;
-                    self.turn = None;
-                    self.tool_open = None;
-                    self.set_phase(Phase::Idle);
-                }
-                Answer::Session(true)
-            }
             "UserPromptSubmit" => {
-                self.session = ev.session_id.or(self.session.take());
-                self.tool_open = None;
-                // A prompt while a turn is open is a new turn only if Claude Code says so by its id.
-                if self.phase != Phase::Turn || ev.prompt_id.is_some() {
-                    self.set_phase(Phase::Idle);
-                }
-                self.open_turn(ev.prompt_id);
-                let found = ev.dids.clone().unwrap_or_else(|| dids(ev.prompt.as_deref().unwrap_or("")).into_iter().map(str::to_string).collect());
-                // An offer of several items names them in one attribute, joined by commas.
-                let ids: Vec<&str> = found.iter().flat_map(|d| d.split(',')).collect();
-                let mut taken = Vec::new();
-                for item in std::mem::take(&mut self.offered).into_iter().rev() {
-                    if ids.iter().any(|k| *k == item.key) {
-                        taken.push(item)
-                    } else if let Some(claim) = &item.claim {
-                        // Offered, but another prompt came first: Onsen offers it again.
-                        self.report(claim, "not_taken", json!({})).await;
-                        self.forget(item.id).await;
-                    } else {
-                        self.queued.push_front(item)
+                crate::lg4_core::mail::accepted(&ev); // [g4] A71
+                self.submission(&ev).await; // [p7] S11
+                // Onsen is told a directly written message is in the session once this prompt shows it arrived (01e997a).
+                let tell: Vec<(String, String, i64)> = self.direct.iter().filter(|d| d.received && !d.told).filter_map(|d| Some((d.row.clone(), d.claim.clone()?, d.seen_at.unwrap_or(d.at)))).collect();
+                for (row, claim, at) in tell {
+                    if let Some(d) = self.direct.iter_mut().find(|d| d.row == row) {
+                        d.told = true;
                     }
-                }
-                let mut i = 0;
-                while i < self.queued.len() {
-                    // Only our own push puts an id into a prompt: an offer that had expired, or one made before a restart.
-                    if ids.iter().any(|k| *k == self.queued[i].key) {
-                        taken.extend(self.queued.remove(i))
-                    } else {
-                        i += 1
-                    }
-                }
-                self.bind(taken).await;
-                let turn = self.turn.clone();
-                for d in self.direct.iter_mut().filter(|d| ids.iter().any(|k| *k == d.item.key)) {
-                    d.bound = turn.clone();
-                    d.received = true;
-                    if !self.turn_items.iter().any(|t| t.key == d.item.key) {
-                        self.turn_items.push(d.item.clone());
-                    }
+                    self.report(&Claim { item: row, claim }, "in_session", json!({ "session_id": "main", "at": crate::onsen::iso(at) })).await;
                 }
                 Answer::Nothing
             }
             // A tool event proves a turn is running, whatever we knew before (the node may have started in the middle of it).
             "PreToolUse" => {
-                self.open_turn(ev.prompt_id);
+                if let Some(gate) = crate::lg3_ledger::guard::main_gate(self.deps.member.as_deref(), &ev) { return gate } // [g3] A54
+                self.begin_prompt(ev.prompt_id, None, false).await; // [p7] S11
                 let speaks = ev.tool_name.as_deref().is_some_and(|n| n.ends_with("__reply") || n.ends_with("__send_to_agent"));
                 self.tool_open = ev.tool_name.or(ev.tool_use_id);
                 self.tool_since = now_ms();
@@ -1384,7 +1382,8 @@ impl Agent {
                 if speaks { Answer::Check(json!({ "turn": self.turn_facts() })) } else { Answer::Nothing }
             }
             "PostToolUse" | "PostToolUseFailure" => {
-                self.open_turn(ev.prompt_id.clone());
+                if !self.deps.lab && ev.prompt_id.as_deref().is_none_or(str::is_empty) { return Answer::Nothing; } // [p7] S9
+                self.begin_prompt(ev.prompt_id.clone(), None, false).await; // [p7] S11
                 self.tool_open = None;
                 self.turn_worked = true;
                 if name == "PostToolUse" {
@@ -1393,16 +1392,16 @@ impl Agent {
                 // Something is handed over at a tool's end only when the tool call is proved to be the main's own: a
                 // background sub-agent can share the main's prompt, and what it is handed never reaches the main
                 // (docs/main-tool-pull.md). Unproved, everything stays queued for the next proved tool call or the turn's end.
-                let waits = !self.queued.is_empty() || self.waiting.iter().any(|w| w.r.in_turn || w.r.from_owner || w.row.kind == "message");
+                let waits = self.queued.iter().any(|i| self.can_pull(i, false, now_ms())) || self.waiting.iter().any(|w| pf7_pull::program(&w.row, now_ms())); // [p7] S9
                 if name != "PostToolUse" || !waits {
                     Answer::Nothing
                 } else {
                     let id = ev.tool_use_id.clone().unwrap_or_default();
                     let check = self.check_main_tool(&id).await;
-                    let short: String = id.chars().take(12).collect();
+                    let short: String = id.chars().take(12).map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect(); // [p7] S9
                     if check == "main" {
                         tracing::info!("{}: pull event=PostToolUse tool_use_id={short} check=main", self.name);
-                        match self.deliver_in_turn(false).await {
+                        match self.pull_boundary(false, false).await { // [p7] S9
                             InTurn::Text(text) => Answer::Context(text),
                             InTurn::Later(pull) => Answer::Later(pull),
                             InTurn::Nothing => Answer::Nothing,
@@ -1430,8 +1429,10 @@ impl Agent {
                 }
             }
             "Stop" => {
+                if !self.deps.lab && (self.phase != Phase::Turn || ev.prompt_id.is_none() || ev.prompt_id != self.turn) { return Answer::Nothing; } // [p7] S9
                 self.tool_open = None;
-                let delivered = if ev.phase.as_deref() == Some("final") { InTurn::Nothing } else { self.deliver_in_turn(true).await };
+                let delivered = if ev.phase.as_deref() == Some("final") { InTurn::Nothing } else { self.pull_boundary(true, ev.phase.as_deref() == Some("check")).await }; // [p7] S9
+                if let InTurn::Later(pull) = delivered { return Answer::Later(pull); } // [p7] S9
                 if let InTurn::Text(text) = delivered {
                     // The turn goes on with what arrived meanwhile. Each item blocks once, so this cannot loop.
                     self.open_turn(ev.prompt_id);
@@ -1441,6 +1442,7 @@ impl Agent {
                     if ev.prompt_id.is_none() { Answer::Nothing } else { Answer::Check(self.stop_check().await) }
                 } else {
                     let replies = json!({ "session_id": "main", "response_message_ids": self.turn_replies });
+                    self.end_receipts("stop", replies.clone()).await; // [p7] S12
                     let mut ids = Vec::new();
                     // A claim told `background` settles again from this Stop.
                     for s in self.stopped.iter_mut().filter(|s| s.at.is_none() && s.session == self.session) {
@@ -1449,13 +1451,15 @@ impl Agent {
                     }
                     // What the turn held is completed once the session is seen at rest (`settle`), not at this moment:
                     // the same prompt may run on, and a background sub-agent may still be at work.
+                    let private: Vec<String> = self.bound.iter().filter(|i| pf7_private::label(&i.kind)).map(|i| i.key.clone()).collect(); // [p7] S7
                     for item in std::mem::take(&mut self.bound) {
                         match item.claim.clone() {
                             Some(claim) => self.stopped.push(Stopped { row: claim.item, claim: Some(claim.claim), id: item.id, turn: self.turn.clone(), session: self.session.clone(), at: Some(now_ms()), replies: replies.clone(), was: Was::Bound(item) }),
-                            None => ids.push(item.id),
+                            None => { ids.push(item.id); self.recent_local.push(item); } // [p7] S11
                         }
                     }
                     self.mark(ids, "done").await;
+                    for key in private { self.private_done(&key).await; } // [p7] S7
                     self.keep_stopped().await;
                     self.wake_in(Duration::from_millis(SETTLE_MS as u64 + 200));
                     // The person's messages written straight in. One that this turn's prompt named is done with the turn. Any
@@ -1472,26 +1476,17 @@ impl Agent {
                     if let Some(turn) = self.turn.take() {
                         self.last_turn = Some((turn, "done", now_ms()));
                     }
-                    if self.wall_since.take().is_some() {
-                        // A turn that ended well is the account working again.
-                        self.wall_refused.clear();
-                        tracing::info!("{}: the usage wall is over (a turn ended well)", self.name);
-                    }
+                    self.successful_stop().await; // [p7] S15
                     self.set_phase(Phase::Idle);
                     Answer::Nothing
                 }
             }
             "StopFailure" => {
+                if ev.prompt_id.is_some() { self.begin_prompt(ev.prompt_id.clone(), None, false).await; } // [p7] S15
                 self.tool_open = None;
                 let error = ev.error.as_ref().map(|e| e.as_str().map(str::to_string).unwrap_or_else(|| e.to_string())).unwrap_or_else(|| "unknown".into());
                 if ACCOUNT_WALL.contains(&error.as_str()) {
-                    // The rows this process refused wait for another process or for the wall to end; they are not typed in again and again.
-                    self.wall_refused.extend(self.bound.iter().filter_map(|i| i.claim.as_ref().map(|c| c.item.clone())));
-                    self.wall_refused.extend(self.direct.iter().map(|d| d.row.clone()));
-                    self.give_back("usage_limit").await;
-                    self.drop_direct("usage_limit").await;
-                    self.wall_since = self.wall_since.or(Some(now_ms()));
-                    self.wall_refused_at = now_ms();
+                    self.account_refused(&error).await; // [p7] S15
                 } else {
                     self.give_back("cut").await;
                     self.drop_direct("cut").await;
@@ -1502,21 +1497,6 @@ impl Agent {
                 // The session is at its prompt again either way. A wall decides what may be offered; it is not a state in which nothing is.
                 self.set_phase(Phase::Idle);
                 tracing::warn!("{}: the turn ended on an API error: {error}", self.name);
-                Answer::Nothing
-            }
-            "SessionEnd" => {
-                // What the ended session held is cut either way. A /clear or a /resume is a switch inside the process, which
-                // stays the main and starts its next session at once; any other reason is the process ending
-                // (lanes-main.ts 2005-2020).
-                self.give_back("cut").await;
-                self.drop_direct("cut").await;
-                self.turn = None;
-                self.tool_open = None;
-                self.set_phase(Phase::Unknown);
-                if !matches!(ev.reason.as_deref(), Some("clear" | "resume")) {
-                    self.main_pid = None;
-                    self.session = None;
-                }
                 Answer::Nothing
             }
             _ => Answer::Nothing,
@@ -1557,18 +1537,15 @@ impl Agent {
         let now = now_ms();
         let mut ids = Vec::new();
         for w in &self.waiting {
-            let person = w.r.from_owner || w.row.kind == "message";
-            if person || ids.len() >= at_most || (in_turn && !w.r.in_turn) || w.r.not_before.is_some_and(|t| t > now) {
+            let person = pf7_pull::person(&w.row); // [p7] S13
+            if person || self.offers.in_flight.contains(&w.row.id) || (in_turn && (!pf7_pull::program(&w.row, now) || w.row.kind == "call" && self.same_call(w.r.meta["user"].as_str().unwrap_or_default()))) || w.r.not_before.is_some_and(|t| t > now) {
                 continue;
             }
             // To start a turn with it, its own connection has to be there. Inside a turn it goes in with the hook's answer.
             if !in_turn && self.ready(self.side(&w.r.meta)).is_none() {
                 continue;
             }
-            if !in_turn && !self.wall_allows(false, Some(&w.row.id)) {
-                continue;
-            }
-            if in_turn && self.wall_since.is_some() && self.wall_refused.contains(&w.row.id) {
+            if !self.wall_allows(false, Some(&w.row.id)) || self.active_wall() && w.row.raw["reason"].as_str().is_some_and(|r| r.starts_with("usage_limit")) { // [p7] S14
                 continue;
             }
             let size = w.r.body.encode_utf16().count().min(BODY_MAX) + 400;
@@ -1578,7 +1555,7 @@ impl Agent {
             room = room.saturating_sub(size);
             ids.push(w.row.id.clone());
         }
-        ids
+        self.available_groups(ids, at_most) // [p7] S20
     }
 
     /// Rows Onsen gave are stored before anything is done with them: one that cannot be stored is given back.
@@ -1586,6 +1563,9 @@ impl Agent {
         let mut out = Vec::new();
         for Prepared { row: taken, r, claim } in prepared {
             let key = format!("o{}", taken.id);
+            if pf7_delivery::withdrawn(&r.meta) { pf7_delivery::sent_to_main(&self.name, &taken, &r.meta); } // [p7] S21
+            let reference = self.versions.take_ref(&taken); // [p7] S19
+            let (saved, version) = (reference.clone(), taken.version); // [p7] S19
             let row = (self.name.clone(), key.clone(), taken.kind.clone(), r.body.clone(), r.meta.to_string(), taken.id.clone(), claim.clone(), r.from_owner);
             let id = self
                 .store
@@ -1595,11 +1575,13 @@ impl Agent {
                          ON CONFLICT(agent, key) DO UPDATE SET body = ?4, meta = ?5, state = ?6, queued_at = ?7, claim = ?9",
                         rusqlite::params![row.0, row.1, row.2, row.3, row.4, state, now_ms(), row.5, row.6, row.7],
                     )?;
+                    pf7_versions::persist(c, &row.0, &row.1, &row.5, &saved, version)?; // [p7] S19
                     c.query_row("SELECT id FROM item WHERE agent = ?1 AND key = ?2", rusqlite::params![row.0, row.1], |r| r.get::<_, i64>(0))
                 })
                 .await;
+            if id.is_ok() { self.index_delivery(&key, reference); } // [p7] S19
             match id {
-                Ok(id) => out.push(Item { id, key, body: r.body, meta: r.meta, tries: 0, claim: Some(Claim { item: taken.id, claim }), from_owner: r.from_owner }),
+                Ok(id) => out.push(Item { id, key, body: r.body, meta: r.meta, tries: 0, claim: Some(Claim { item: taken.id, claim }), from_owner: r.from_owner, kind: taken.kind }),
                 Err(e) => {
                     // Not stored means not safe to deliver: give it back.
                     tracing::error!("{}: a taken row could not be stored: {e}", self.name);
@@ -1610,67 +1592,11 @@ impl Agent {
         out
     }
 
-    /// What can ride into the running turn now, rendered and bound to it. `wait`: the answer may wait for Onsen here (a
-    /// turn's end); otherwise the rows still to be asked of Onsen make the answer one for later.
-    async fn deliver_in_turn(&mut self, wait: bool) -> InTurn {
-        let mut items = Vec::new();
-        let mut size = HEAD.encode_utf16().count();
-        while let Some(next) = self.queued.front() {
-            let n = tag(next).encode_utf16().count() + 1;
-            if !items.is_empty() && size + n > CONTEXT_MAX {
-                break;
-            }
-            size += n;
-            items.extend(self.queued.pop_front());
-        }
-        let local: Vec<i64> = items.iter().map(|i| i.id).collect();
-        let mut parts: Vec<String> = items.iter().map(tag).collect();
-        self.bind_now(items, local).await;
-        if !self.queued.is_empty() {
-            return InTurn::of(parts);
-        }
-        // The person's own messages that no stream carried in: from what Onsen listed, without asking first.
-        let mut at = 0;
-        while at < self.waiting.len() {
-            let w = &self.waiting[at];
-            let person = w.r.from_owner || w.row.kind == "message";
-            let n = w.r.body.encode_utf16().count().min(BODY_MAX) + 400;
-            if !person || self.wall_refused.contains(&w.row.id) || self.direct.iter().any(|d| d.row == w.row.id) || (!parts.is_empty() && size + n > CONTEXT_MAX) {
-                at += 1;
-                continue;
-            }
-            if w.fetching {
-                // Its pictures are still being taken: it and what the same person wrote after it go at the next chance.
-                break;
-            }
-            size += n;
-            let Waiting { row, mut r, .. } = self.waiting.remove(at);
-            self.fetch_pictures(&mut r).await;
-            let key = format!("o{}", row.id);
-            parts.push(tag_of(&key, &r.body, &r.meta, r.from_owner));
-            self.adopt_direct(row, r, true).await;
-        }
-        if self.may_take(true).await {
-            let ids = self.pick(true, CONTEXT_MAX.saturating_sub(size), 100);
-            if !ids.is_empty() {
-                self.waiting.retain(|w| !ids.contains(&w.row.id));
-                if !wait {
-                    return InTurn::Later(Pull { ids, parts });
-                }
-                if let Some(member) = self.deps.member.clone() {
-                    let got = fetch_taken(member, self.deps.files.clone(), self.look(), ids, HOOK_TAKE, Duration::from_secs(2)).await;
-                    let taken = self.store_taken(got, "bound").await;
-                    parts.extend(taken.iter().map(tag));
-                    self.bind_now(taken, Vec::new()).await;
-                }
-            }
-        }
-        InTurn::of(parts)
-    }
-
+    // [p7] S9. pull_boundary handles both hook paths, including asynchronous Stop.
     /// Items that go into the running turn with a hook's answer: counted, told to Onsen, known to the end-of-turn check.
     /// `local`: the ones whose stored state still has to follow (the answer does not wait for the disk).
     async fn bind_now(&mut self, items: Vec<Item>, local: Vec<i64>) {
+        self.record_bindings(&items).await; // [p7] S19
         self.delivered += items.len() as u64;
         for item in &items {
             if let Some(claim) = &item.claim {
@@ -1688,11 +1614,6 @@ impl Agent {
         }
     }
 
-    /// A picture is fetched, briefly, so that the model gets a path it can read. One that does not come in time stays an attachment id.
-    async fn fetch_pictures(&self, r: &mut Rendered) {
-        pictures(self.deps.member.as_deref(), self.deps.files.as_deref(), r, Duration::from_secs(2)).await;
-    }
-
     fn look(&self) -> Look {
         Look { owner: self.deps.owner.clone(), access: self.deps.access.clone(), agent: self.name.clone() }
     }
@@ -1705,6 +1626,8 @@ impl Agent {
         let note = json!({ "jsonrpc": "2.0", "method": "notifications/claude/channel", "params": { "content": r.body, "meta": tagged } });
         self.delivered += 1;
         let key = format!("o{}", row.id);
+        let reference = self.versions.take_ref(&row); // [p7] S19
+        let (saved, version) = (reference.clone(), row.version); // [p7] S19
         let stored = (self.name.clone(), key.clone(), row.kind.clone(), r.body.clone(), r.meta.to_string(), row.id.clone(), r.from_owner);
         let id = self
             .store
@@ -1714,6 +1637,7 @@ impl Agent {
                      ON CONFLICT(agent, key) DO UPDATE SET body = ?4, meta = ?5, state = 'direct', queued_at = ?6, claim = NULL",
                     rusqlite::params![stored.0, stored.1, stored.2, stored.3, stored.4, now_ms(), stored.5, stored.6],
                 )?;
+                pf7_versions::persist(c, &stored.0, &stored.1, &stored.5, &saved, version)?; // [p7] S19
                 c.query_row("SELECT id FROM item WHERE agent = ?1 AND key = ?2", rusqlite::params![stored.0, stored.1], |r| r.get::<_, i64>(0))
             })
             .await
@@ -1721,12 +1645,14 @@ impl Agent {
                 tracing::error!("{}: a delivered message could not be stored: {e}", self.name);
                 0
             });
+        self.index_delivery(&key, reference); // [p7] S19
         let fact = turn_item(&key, &r.body, &r.meta, Some(row.id.clone()), r.from_owner);
         if in_turn && !self.turn_items.iter().any(|t| t.key == fact.key) {
             self.turn_items.push(fact.clone());
         }
-        self.direct.push(Direct { item: fact, row: row.id.clone(), id, claim: None, at: now_ms(), received: false, attempts: 1, note, bound: None, restored: false });
-        self.wake_in(DIRECT_SWEEP);
+        self.direct.push(Direct { item: fact, row: row.id.clone(), id, claim: None, at: now_ms(), received: false, attempts: 1, note, bound: None, restored: false, told: false, seen_at: None, looks: 0 });
+        // The session's record is looked at 1, 3 and 10 s after the write, then every 30 s.
+        self.wake_in(Duration::from_millis(1050));
         self.claim_later(row.id);
     }
 
@@ -1735,10 +1661,15 @@ impl Agent {
         let Some(member) = self.deps.member.clone() else { return };
         let me = self.tx.clone();
         tokio::spawn(async move {
-            let mut wait = 1;
-            for _ in 0..40 {
+            let (mut wait, mut tries) = (1, 0u32);
+            loop {
                 if let Some(t) = member.take(std::slice::from_ref(&row), Duration::from_secs(5)).await.pop() {
                     let _ = me.send(Msg::Claimed(row, t.claim)).await;
+                    return;
+                }
+                tries += 1;
+                // Never given up while Onsen has the row: only a row Onsen no longer knows ends it (asked now and then).
+                if me.is_closed() || (tries % 20 == 0 && matches!(member.get(&format!("/v1/items/{}", crate::onsen::encode(&row)), Duration::from_secs(5)).await, Ok((404, _)))) {
                     return;
                 }
                 tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -1749,6 +1680,7 @@ impl Agent {
 
     async fn bind(&mut self, items: Vec<Item>) {
         let ids = items.iter().map(|i| i.id).collect();
+        self.record_bindings(&items).await; // [p7] S19
         self.delivered += items.len() as u64;
         for item in &items {
             if let Some(claim) = &item.claim {
@@ -1840,6 +1772,7 @@ impl Agent {
             "proposals": [],
             "curator": false,
         });
+        crate::lg2_ledger::memory::stop_facts(&mut out, &self.memory_facts.borrow()); // [g2] A27
         if let Some(text) = block {
             out["block"] = json!(text);
         }
@@ -1875,6 +1808,7 @@ impl Agent {
 
     /// The turn that held these is gone. Local items wait here again; Onsen's rows go back to Onsen with the reason.
     async fn give_back(&mut self, why: &'static str) {
+        self.end_receipts(why, json!({})).await; // [p7] S12
         let mut ids = Vec::new();
         let bound: Vec<Item> = std::mem::take(&mut self.bound);
         let offered: Vec<Item> = std::mem::take(&mut self.offered);
@@ -1882,8 +1816,8 @@ impl Agent {
             match &item.claim {
                 Some(claim) => {
                     let (outcome, extra) = match (was_bound, why) {
+                        (_, "usage_limit") => self.limit_report(&claim.item), // [p7] S15
                         (false, _) => ("not_taken", json!({})),
-                        (true, "usage_limit") => ("usage_limit", json!({ "retry_after": null })),
                         (true, _) => ("cut", json!({ "half_done": self.turn_worked })),
                     };
                     self.report(claim, outcome, extra).await;
@@ -1911,18 +1845,13 @@ impl Agent {
         let mut at = 0;
         while at < self.waiting.len() {
             let w = &self.waiting[at];
-            let person = w.r.from_owner || w.row.kind == "message";
+            let person = pf7_pull::person(&w.row); // [p7] S13
             if !person || self.wall_refused.contains(&w.row.id) || self.direct.iter().any(|d| d.row == w.row.id) {
                 at += 1;
                 continue;
             }
-            if w.fetching {
-                // Its pictures are still being taken (the daemon, too, hands a message on once its picture is in): it
-                // and what was written after it go the moment they are.
-                return;
-            }
-            let Waiting { row, mut r, .. } = self.waiting.remove(at);
-            self.fetch_pictures(&mut r).await;
+            if let Some(sent) = self.push_group(at).await { if sent { continue; } return; } // [p7] S20
+            let Waiting { row, r, .. } = self.waiting.remove(at); // [p7] S13
             let key = format!("o{}", row.id);
             let mut meta = r.meta.as_object().cloned().unwrap_or_default();
             meta.insert("did".into(), json!(key));
@@ -1930,11 +1859,12 @@ impl Agent {
             // The stream is looked up at the moment of each write: it may have closed, or turned out to be another process's, while a picture was fetched.
             if !self.ready("tg").is_some_and(|stream| stream.try_send(note).is_ok()) {
                 // No stream of the main's to write to at this moment (closed, or full): the row stays, and is tried again shortly.
-                self.waiting.insert(at, Waiting { row, r, fetching: false });
-                self.wake_in(Duration::from_millis(500));
+                self.waiting.insert(at, Waiting { row, r });
+                self.watch_capacity("tg"); // [p7] S16
                 return;
             }
             let in_turn = self.phase == Phase::Turn;
+            pf7_delivery::sent_to_main(&self.name, &row, &r.meta); // [p7] S13
             self.adopt_direct(row, r, in_turn).await;
         }
     }
@@ -2089,7 +2019,7 @@ impl Agent {
         let mut ids = Vec::new();
         for d in std::mem::take(&mut self.direct) {
             if let Some(claim) = &d.claim {
-                let extra = if why == "usage_limit" { json!({ "retry_after": null }) } else { json!({ "half_done": self.turn_worked }) };
+                let extra = if why == "usage_limit" { self.retry_after() } else { json!({ "half_done": self.turn_worked }) };
                 self.report(&Claim { item: d.row.clone(), claim: claim.clone() }, why, extra).await;
             }
             ids.push(d.id);
@@ -2102,134 +2032,72 @@ impl Agent {
     /// very process already refused waits for another process or for the wall's end. Anything else that is fresh may
     /// measure the account once a minute.
     fn wall_allows(&self, person: bool, onsen_item: Option<&str>) -> bool {
-        wall_allows(self.wall_since.is_some(), onsen_item.is_some_and(|id| self.wall_refused.contains(id)), person, now_ms() - self.wall_refused_at)
-    }
-
-    /// The keeper (`usage_wall.py`) decides whether the account is inside a usage wall and writes it to
-    /// `~/.claude/usage-wall/<key>.json`; this reads it as the per-agent daemon does (usage-wall.ts `readWallState`): only a
-    /// file with an episode, updated under 180 s ago (and not from the future), while `<dir>/OFF` is absent; the file
-    /// named after the tmux session first, else the freshest one that names this agent. Read at most every 5 s.
-    fn keeper_state(&mut self) -> Option<Keeper> {
-        let now = now_ms();
-        if now - self.keeper_read_at < 5_000 {
-            return self.keeper.clone();
-        }
-        self.keeper_read_at = now;
-        self.keeper = (|| {
-            let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/usage-wall");
-            if dir.join("OFF").exists() {
-                return None;
-            }
-            let at = |row: &Value, field: &str| row[field].as_str().and_then(crate::render::parse_iso);
-            let read = |path: &std::path::Path| -> Option<(i64, Value)> {
-                let row: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-                let updated = at(&row, "updated_at")?;
-                let fresh = now - updated < WALL_FILE_FRESH_MS && updated - now < WALL_FILE_FRESH_MS;
-                (fresh && row["episode"].as_str().is_some_and(|e| !e.is_empty())).then_some((updated, row))
-            };
-            let mut found: Option<(i64, Value)> = None;
-            if let Some(tmux) = &self.deps.tmux {
-                let key: String = tmux.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
-                found = read(&dir.join(format!("{key}.json"))).filter(|(_, row)| row["tmux"].as_str() == Some(tmux.as_str()));
-            }
-            if found.is_none() {
-                for entry in std::fs::read_dir(&dir).ok()?.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if !name.ends_with(".json") || name.starts_with('.') || name.contains(".held-") {
-                        continue;
-                    }
-                    if let Some((updated, row)) = read(&entry.path()) {
-                        if row["agent"].as_str() == Some(self.name.as_str()) && found.as_ref().is_none_or(|(best, _)| updated > *best) {
-                            found = Some((updated, row));
-                        }
-                    }
-                }
-            }
-            let (_, row) = found?;
-            let in_wall = row["in_wall"] == true;
-            let (transcript, hook) = (at(&row, "last_transcript_wall"), at(&row, "last_wall_at"));
-            let last_wall = match (in_wall, transcript, hook) {
-                (true, Some(t), Some(h)) => Some(t.max(h)),
-                _ => transcript.or(hook),
-            };
-            Some(Keeper { in_wall, cleared: at(&row, "cleared_at"), last_wall })
-        })();
-        self.keeper.clone()
+        self.allowed(person, onsen_item) // [p7] S14
     }
 
     /// The connection an item belongs on: the conversation's, or the one for colleagues and programs when the agent has it.
     fn side(&self, meta: &Value) -> &'static str {
+        if pf7_delivery::withdrawn(meta) { return "tg"; } // [p7] S21
         if meta["via"] == "local-inject" && self.deps.inbox { "inbox" } else { "tg" }
     }
 
-    /// The newest event stream of a connection, once Claude Code has had the time to put its handler on it.
     fn ready(&self, side: &str) -> Option<mpsc::Sender<Value>> {
-        let now = now_ms();
-        // Only the main's own stream is pushed to. Another Claude Code in the same folder (a headless run the agent started,
-        // a second window) connects to the same ports; what is pushed to it is lost to the main. A stream whose opener is
-        // not known yet, or while the main's process is not known, counts (lanes-proc: an unknown peer still counts).
-        let mains = |key: &String, no: u64| match (self.main_pid, self.stream_peers.get(key)) {
-            (Some(main), Some((n, pid))) if *n == no => *pid == main,
-            _ => true,
-        };
-        self.streams
-            .iter()
-            .filter(|(key, (no, opened, role, _))| (*role == side || *role == "all") && now - *opened >= STREAM_READY.as_millis() as i64 && mains(key, *no))
-            .max_by_key(|(_, (no, ..))| *no)
-            .map(|(_, (.., stream))| stream.clone())
+        self.ready_at(side, now_ms()) // [p7] S1
     }
 
     /// Idle with something waiting: start a turn with the oldest item. The rest follows at the turn's first boundary.
     async fn pump(&mut self) {
+        self.promote_ready(); // [p7] S1
+        self.refresh_wall().await; // [p7] S14: before anything is pushed (01e997a)
+        // The keeper's clear lets in again what a person wrote and this process refused (01e997a; Joey TG 10508).
+        if !self.wall_refused.is_empty() && self.keeper.as_ref().is_some_and(|k| !k.in_wall && k.cleared.is_some_and(|at| at / 1000 >= self.wall_refused_at / 1000)) {
+            let persons: Vec<String> = self.waiting.iter().filter(|w| pf7_pull::person(&w.row)).map(|w| w.row.id.clone()).collect();
+            self.wall_refused.retain(|id| !persons.contains(id));
+        }
+        // While a wall stands, the keeper's file is read again every few seconds: its clear must not wait for the next event.
+        if self.wall_since.is_some() && now_ms() - self.wall_looked_at >= 4000 {
+            self.wall_looked_at = now_ms();
+            self.wake_in(Duration::from_secs(5));
+        }
+        self.push_persons().await; // [p7] S13
+        self.observe_ready(); // [p7] S17
         self.settle().await;
-        self.push_persons().await;
-        if !self.direct.is_empty() && now_ms() - self.direct_swept_at >= DIRECT_SWEEP.as_millis() as i64 {
+        self.retry_receipts().await; // [p7] S12
+        if self.next_look(now_ms()).is_some_and(|after| after <= 0) {
             self.sweep_direct(json!({ "session_id": "main" }), false).await;
         }
-        if self.phase == Phase::Unknown && !self.probed && !self.streams.is_empty() {
-            self.probed = true;
-            self.learn_phase().await;
-        }
+        // [p7] S4. Only a verified registry entry or main hook establishes a live registration.
+        if self.claiming { return; } // [p7] S16
+        if now_ms() < self.auth.hold_until { return; } // [p7] S5
+        if self.cmd2_offers.held() || self.cmd2_controls.starts.quiet() { return; } // [c2] A22 A50
         if self.phase != Phase::Idle || self.stalled || !self.offered.is_empty() {
             return;
         }
         // Each item goes on its own connection and on no other. The tag the model sees names the connection: a message
         // of the person's pushed on the colleagues' connection would arrive as a colleague's. One whose connection is
         // not there stays where it is; it goes in at the next turn's boundary, or here when the connection is back.
-        // The keeper's word counts both ways (lanes-main.ts `wallDelivery`): a wall it reports is a wall here even before
-        // this process is refused, and its clear after this process's last refusal ends the wall here.
-        if let Some(k) = self.keeper_state() {
-            if k.in_wall {
-                if self.wall_since.is_none() {
-                    self.wall_since = Some(now_ms());
-                    tracing::warn!("{}: inside a usage wall (the keeper says so)", self.name);
-                }
-                self.wall_refused_at = self.wall_refused_at.max(k.last_wall.unwrap_or(0));
-            } else if self.wall_since.is_some() && k.cleared.is_some_and(|at| at / 1000 >= self.wall_refused_at / 1000) {
-                self.wall_since = None;
-                self.wall_refused.clear();
-                tracing::info!("{}: the usage wall is over (the keeper says so)", self.name);
-            }
-        }
-        let item = self.queued.iter().position(|i| self.ready(self.side(&i.meta)).is_some() && self.wall_allows(i.from_owner, i.claim.as_ref().map(|c| c.item.as_str()))).and_then(|at| self.queued.remove(at));
+        // [p7] S14. A clear is saved across replacement and spent by a successful offer only.
+        let item = self.queued.iter().position(|i| self.ordinary(i)).and_then(|at| self.queued.remove(at)); // [p7] S16
         let Some(item) = item else {
             // Nothing of our own to start a turn with: the next row is asked of Onsen, off the agent's queue, one request at a time.
             if !self.claiming && self.may_take(false).await {
                 let ids = self.pick(false, usize::MAX, 1);
                 if let (false, Some(member)) = (ids.is_empty(), self.deps.member.clone()) {
+                    self.record_take(&ids); // [p7] S16
+                    let groups = self.groups.batches(&ids); // [p7] S20
                     self.waiting.retain(|w| !ids.contains(&w.row.id));
                     self.claiming = true;
                     let (files, owner, me) = (self.deps.files.clone(), self.look(), self.tx.clone());
                     tokio::spawn(async move {
-                        let got = fetch_taken(member, files, owner, ids, Duration::from_secs(5), Duration::from_secs(10)).await;
-                        let _ = me.send(Msg::Taken(got)).await;
+                        let got = fetch_taken(member, files, owner, groups, false, me.clone(), Duration::from_secs(10)).await; // [p7] S20
+                        let _ = me.send(Msg::Taken(ids, got)).await;
                     });
                     return;
                 }
             }
-            if self.wall_since.is_some() && (!self.queued.is_empty() || !self.waiting.is_empty()) {
+            if self.active_wall() && (!self.queued.is_empty() || !self.waiting.is_empty()) { // [p7] S14
                 // Something waits for the wall's pace or for its end: look again when the pace allows, and at the keeper's file meanwhile.
-                let pace = (self.wall_refused_at + WALL_PACE.as_millis() as i64 - now_ms()).clamp(1_000, 5_000);
+                let pace = (self.next_wall() - now_ms()).clamp(1_000, 5_000);
                 self.wake_in(Duration::from_millis(pace as u64));
             }
             // Something waits for a later time: come back then.
@@ -2245,11 +2113,13 @@ impl Agent {
     async fn offer(&mut self, item: Item) {
         let mut meta = item.meta.as_object().cloned().unwrap_or_default();
         meta.insert("did".into(), json!(item.key));
-        let note = json!({ "jsonrpc": "2.0", "method": "notifications/claude/channel", "params": { "content": item.body, "meta": meta } });
+        let note = json!({ "jsonrpc": "2.0", "method": "notifications/claude/channel", "params": { "content": self.supplied(&item).unwrap_or(&item.body), "meta": meta } }); // [p7] S7
         let sent = self.ready(self.side(&item.meta)).is_some_and(|stream| stream.try_send(note).is_ok());
         if !sent {
+            self.watch_capacity(self.side(&item.meta)); // [p7] S16
             match &item.claim {
                 Some(claim) => {
+                    self.remember_back(&claim.item); // [p7] S20
                     self.report(claim, "not_taken", json!({})).await;
                     self.forget(item.id).await;
                 }
@@ -2257,14 +2127,12 @@ impl Agent {
             }
             return;
         }
+        self.spend_probe(&item).await; // [p7] S14
         self.offer_no += 1;
-        let (no, me, id, wait) = (self.offer_no, self.tx.clone(), item.id, if item.claim.is_some() { CLAIM_WAIT } else { OFFER_WAIT });
+        self.start_lease(item.claim.is_some()); // [p7] S17
+        let id = item.id;
         self.offered.push(item);
         self.mark(vec![id], "offered").await;
-        tokio::spawn(async move {
-            tokio::time::sleep(wait).await;
-            let _ = me.send(Msg::OfferExpired(no)).await;
-        });
     }
 
     async fn report(&self, claim: &Claim, outcome: &str, extra: Value) {
@@ -2314,7 +2182,7 @@ fn turn_item(key: &str, body: &str, meta: &Value, row: Option<String>, from_owne
     let system = user == "lanes" || user == "onsen-node" || user.is_empty();
     let kind = if !text("message_id").is_empty() && !mesh { "tg" } else if !text("btcc_msg_id").is_empty() || mesh { "mesh" } else { "sys" };
     let person = from_owner || kind == "tg";
-    let asks = mesh && !no_reply && !system && meta["verified"] != "false" && crate::render::known_agent(&user);
+    let asks = !pf7_delivery::withdrawn(meta) && mesh && !no_reply && !system && meta["verified"] != "false" && crate::render::known_agent(&user);
     let mid = [text("message_id"), text("btcc_msg_id")].into_iter().find(|m| !m.is_empty()).unwrap_or_else(|| key.to_string());
     TurnItem {
         key: key.to_string(), mid, kind, user: user.clone(), no_reply, system, body: clip(body).to_string(), row,
@@ -2334,20 +2202,7 @@ fn cut_strings(v: &Value, max: usize) -> Value {
     }
 }
 
-/// The process at the other end of a loopback connection, by the port it connected from. `ss` on Linux, `lsof` on macOS
-/// (the per-agent daemon does the same, once a stream). This process itself holds the other end and is left out.
-fn peer_pid(port: u16) -> Option<i64> {
-    let me = std::process::id() as i64;
-    let pids: Vec<i64> = if cfg!(target_os = "macos") {
-        let out = std::process::Command::new("/usr/sbin/lsof").args(["-nP", &format!("-iTCP:{port}"), "-sTCP:ESTABLISHED", "-Fp"]).output().ok()?;
-        String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.strip_prefix('p')?.parse().ok()).collect()
-    } else {
-        let out = std::process::Command::new("ss").args(["-H", "-tnp", &format!("sport = :{port}")]).output().ok()?;
-        String::from_utf8_lossy(&out.stdout).split("pid=").skip(1).filter_map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).collect()
-    };
-    pids.into_iter().find(|pid| *pid != me)
-}
-
+/// [p7] S1. Socket identity is resolved per connection by pf7_proc.
 fn wall_allows(walled: bool, refused_by_this_process: bool, person: bool, since_last_refusal_ms: i64) -> bool {
     if !walled {
         return true;
@@ -2361,7 +2216,7 @@ fn wall_allows(walled: bool, refused_by_this_process: bool, person: bool, since_
 /// What the main's own record shows of messages written into the session: which of their tags (`did="<key>"`) appear in
 /// it (the last 4 MiB), and when the model last wrote (a genuine assistant record in the last 64 KiB: not an API error's
 /// stand-in, not a synthetic one), in milliseconds, 0 for never. None: the record cannot be read.
-fn transcript_evidence(path: &std::path::Path, keys: &[String], back: u64) -> Option<(std::collections::HashSet<String>, i64)> {
+fn transcript_evidence(path: &std::path::Path, keys: &[String], back: u64) -> Option<(HashMap<String, i64>, i64)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
@@ -2369,7 +2224,8 @@ fn transcript_evidence(path: &std::path::Path, keys: &[String], back: u64) -> Op
     // overlapping the one before by the longest tag, so that the look-back costs no more memory than one piece.
     let needles: Vec<(String, Vec<u8>)> = keys.iter().map(|key| (key.clone(), format!("did=\\\"{key}\\\"").into_bytes())).collect();
     let overlap = needles.iter().map(|(_, n)| n.len()).max().unwrap_or(0);
-    let mut seen = std::collections::HashSet::new();
+    // Each tag found, with the time of the record that carries it (0: the record's line was not whole in the piece read).
+    let mut seen: HashMap<String, i64> = HashMap::new();
     if !needles.is_empty() {
         file.seek(SeekFrom::Start(len.saturating_sub(back))).ok()?;
         let mut piece = vec![0u8; 1024 * 1024 + overlap];
@@ -2381,8 +2237,17 @@ fn transcript_evidence(path: &std::path::Path, keys: &[String], back: u64) -> Op
             }
             let filled = kept + read;
             for (key, needle) in &needles {
-                if !seen.contains(key) && piece[..filled].windows(needle.len()).any(|w| w == needle.as_slice()) {
-                    seen.insert(key.clone());
+                if seen.contains_key(key) {
+                    continue;
+                }
+                if let Some(at) = piece[..filled].windows(needle.len()).position(|w| w == needle.as_slice()) {
+                    let from = piece[..at].iter().rposition(|b| *b == b'\n').map(|i| i + 1);
+                    let to = piece[at..filled].iter().position(|b| *b == b'\n').map(|i| at + i);
+                    let time = match (from, to) {
+                        (Some(from), Some(to)) => serde_json::from_slice::<Value>(&piece[from..to]).ok().and_then(|row| row["timestamp"].as_str().and_then(crate::render::parse_iso)),
+                        _ => None,
+                    };
+                    seen.insert(key.clone(), time.unwrap_or(0));
                 }
             }
             kept = overlap.min(filled);
@@ -2413,11 +2278,14 @@ fn transcript_evidence(path: &std::path::Path, keys: &[String], back: u64) -> Op
 fn main_tool_use(path: &std::path::Path, session: Option<&str>, prompt: Option<&str>, id: &str) -> &'static str {
     use std::io::{Read, Seek, SeekFrom};
     const RANGE: u64 = 1024 * 1024;
-    let Ok(mut file) = std::fs::File::open(path) else { return "unreadable" };
+    use std::os::unix::fs::OpenOptionsExt; // [p7] S9
+    if id.trim().is_empty() { return "missing_id"; } // [p7] S9
+    let Ok(mut file) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path) else { return "unreadable" }; // [p7] S9
+    if !file.metadata().is_ok_and(|m| m.is_file()) { return "unreadable"; } // [p7] S9
     let Ok(len) = file.metadata().map(|m| m.len()) else { return "unreadable" };
     let start = len.saturating_sub(RANGE);
-    let mut bytes = Vec::new();
-    if file.seek(SeekFrom::Start(start)).is_err() || file.read_to_end(&mut bytes).is_err() {
+    let mut bytes = vec![0; (len - start) as usize]; // [p7] S9
+    if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut bytes).is_err() {
         return "unreadable";
     }
     let whole = bytes.ends_with(b"\n");
@@ -2433,46 +2301,12 @@ fn main_tool_use(path: &std::path::Path, session: Option<&str>, prompt: Option<&
             continue;
         }
         let Ok(row) = serde_json::from_slice::<Value>(line) else { continue };
-        if row["type"] != "assistant" || row["isSidechain"] == true || !row["agentId"].is_null() || !row["agent_id"].is_null() {
-            continue;
-        }
-        if session.is_some_and(|s| row["sessionId"].as_str().is_some_and(|other| other != s)) || prompt.is_some_and(|p| row["promptId"].as_str().is_some_and(|other| other != p)) {
-            continue;
-        }
+        if !pf7_pull::proof(&row, session, prompt) || !line.windows(id.len()).any(|s| s == id.as_bytes()) { continue; } // [p7] S9
         if row["message"]["content"].as_array().is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_use" && b["id"] == id)) {
             return "main";
         }
     }
     "not_found"
-}
-
-/// The interactive Claude Code session running in this workspace, when its own registry entry says it is idle.
-/// `~/.claude/sessions/<pid>.json` is written by Claude Code: `cwd`, `kind`, `sessionId`, `status`. With `want`, only that session.
-fn registered_idle(workspace: &std::path::Path, want: Option<&str>) -> Option<(String, i64)> {
-    let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/sessions");
-    let mut idle = Vec::new();
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Some(row) = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { continue };
-        let pid = row["pid"].as_i64().or_else(|| row["pid"].as_str().and_then(|p| p.parse().ok())).unwrap_or(0);
-        let here = row["cwd"].as_str().is_some_and(|cwd| std::path::Path::new(cwd) == workspace);
-        if !here || row["kind"] != "interactive" || pid <= 1 || unsafe { libc::kill(pid as i32, 0) } != 0 {
-            continue;
-        }
-        let Some(session) = row["sessionId"].as_str() else { continue };
-        if want.is_some_and(|w| w != session) {
-            continue;
-        }
-        // Any live interactive session here that is not idle settles it: nothing is started on a guess.
-        if row["status"] != "idle" {
-            return None;
-        }
-        idle.push((session.to_string(), pid));
-    }
-    if idle.len() == 1 { idle.pop() } else { None }
 }
 
 async fn write_state(store: &Store, ids: Vec<i64>, state: &'static str) {
@@ -2527,7 +2361,7 @@ fn turn_closed(path: &std::path::Path) -> bool {
 
 /// The ids of our own messages inside a prompt: every `did="…"` attribute.
 fn dids(prompt: &str) -> Vec<&str> {
-    prompt.split("did=\"").skip(1).filter_map(|rest| rest.split('"').next()).collect()
+    pf7_prompt::attributes(prompt) // [p7] S11
 }
 
 /// At most BODY_MAX characters, cut between characters, never inside one.
@@ -2540,29 +2374,7 @@ fn clip(body: &str) -> &str {
     }
 }
 
-fn tag(item: &Item) -> String {
-    tag_of(&item.key, &item.body, &item.meta, item.from_owner)
-}
-
-fn tag_of(key: &str, body: &str, meta: &Value, from_owner: bool) -> String {
-    let mut attrs = String::new();
-    if let Some(meta) = meta.as_object() {
-        for (k, v) in meta {
-            let v = match v {
-                Value::String(s) => s.clone(),
-                Value::Null => continue,
-                other => other.to_string(),
-            };
-            if !v.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                attrs.push_str(&format!(" {k}=\"{}\"", v.replace('"', "&quot;")));
-            }
-        }
-    }
-    let owner = if from_owner { format!("\n{OWNER_LINE}") } else { String::new() };
-    // The model tells who speaks by this name: the conversation, or the colleagues' and programs' connection.
-    let source = if meta["via"] == "local-inject" { "agent-inbox" } else { "telegram" };
-    format!("<channel source=\"{source}\"{attrs} did=\"{}\">\n{}\n</channel>{owner}", key, clip(body))
-}
+// [p7] S10. Hook contexts are rendered by Agent::render_pull.
 
 #[cfg(test)]
 mod tests {
@@ -2599,7 +2411,7 @@ mod tests {
         let keys = vec!["o81".to_string(), "o82".to_string()];
         std::fs::write(&path, format!("{queued}\n{}\n", model("2026-12-26T12:00:05.000Z", ""))).unwrap();
         let (seen, newest) = transcript_evidence(&path, &keys, 4 * 1024 * 1024).unwrap();
-        assert!(seen.contains("o81") && !seen.contains("o82"));
+        assert!(seen.contains_key("o81") && !seen.contains_key("o82"));
         assert_eq!(Some(newest), crate::render::parse_iso("2026-12-26T12:00:05.000Z"));
         // An API error's stand-in and a synthetic record are not the model writing.
         std::fs::write(&path, format!("{queued}\n{}\n{}\n", model("2026-12-26T12:00:06.000Z", r#","isApiErrorMessage":true"#), r#"{"type":"assistant","timestamp":"2026-12-26T12:00:07.000Z","message":{"model":"<synthetic>","content":[]}}"#)).unwrap();
@@ -2663,3 +2475,6 @@ mod tests {
         assert_eq!(dids("<channel source=\"onsen\" did=\"m-1\">a</channel>\n<channel did=\"m-2\">"), ["m-1", "m-2"]);
     }
 }
+
+#[cfg(test)]
+#[path = "pf7_tests.rs"] mod pf7_tests;

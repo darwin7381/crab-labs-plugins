@@ -97,7 +97,7 @@ pub struct Verdict {
 }
 
 fn lc(s: &str) -> String {
-    s.to_lowercase()
+    s.trim().to_lowercase() // [r1] A9
 }
 
 fn owner_matches(want: &Value, owner: Option<&str>) -> bool {
@@ -132,7 +132,7 @@ pub fn rule_matches(r: &Rule, item: &Item, state: &State, urgency: &str) -> bool
         return false;
     }
     if let Some(gate) = &w.gate {
-        let Some(set) = &state.gate else { return false };
+        let Some(set) = state.gate.as_ref().filter(|s| !s.is_empty()) else { return false }; // [r1] A9
         if let Value::Array(list) = gate {
             if !list.iter().filter_map(Value::as_str).any(|g| g == set) {
                 return false;
@@ -154,7 +154,7 @@ pub fn rule_matches(r: &Rule, item: &Item, state: &State, urgency: &str) -> bool
 fn cell(map: Option<&Value>, key: &str) -> Option<(String, Option<String>)> {
     match map?.get(key)? {
         Value::String(target) => Some((target.clone(), None)),
-        Value::Object(o) => Some((o.get("target")?.as_str()?.to_string(), o.get("tell").and_then(Value::as_str).map(str::to_string))),
+        Value::Object(o) => Some((o.get("target")?.as_str()?.to_string(), o.get("tell").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string))), // [r1] A9
         _ => None,
     }
 }
@@ -186,7 +186,7 @@ pub fn decide(item: &Item, state: &State, table: &Table, agent_rules: &[Rule]) -
         .or_else(|| table.urgency_default.get(&item.kind).and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| "ordered".into());
     if state.member == "walled" {
-        if let Some(target) = &state.person_target {
+        if let Some(target) = state.person_target.as_ref().filter(|s| !s.is_empty()) { // [r1] A9
             let then = target.starts_with("held:").then(|| "main".to_string());
             return Verdict { target: target.clone(), then, urgency, rule: "person-wall".into(), origin: "fleet".into(), ..Default::default() };
         }
@@ -205,14 +205,14 @@ pub fn decide(item: &Item, state: &State, table: &Table, agent_rules: &[Rule]) -
         let map = if dest.starts_with("lane:") {
             Some("lane")
         } else if dest == "main" {
-            Some(r.map.as_deref().filter(|m| *m != "lane").unwrap_or("main"))
+            Some(r.map.as_deref().filter(|m| !m.is_empty() && *m != "lane").unwrap_or("main")) // [r1] A9
         } else {
             None
         };
         let (target, then, tell) = resolve(&dest, map, state, table);
         let wait = (target.starts_with("lane:") && state.lane_free == Some(false)).then_some("lane_slot");
         let wake_at = match (map, item.kind.as_str(), &item.deadline) {
-            (Some("batch"), "peer_mail", Some(deadline)) => crate::render::parse_iso(deadline).map(|due| due - WITHIN_MS),
+            (Some("batch"), "peer_mail", Some(deadline)) => crate::lr1_routing::timing::date(deadline).map(|due| due - WITHIN_MS), // [r1] A9
             _ => None,
         };
         return Verdict { target, then, urgency, rule: r.id.clone(), origin: r.origin.clone().unwrap_or_else(|| "fleet".into()), wait, wake_at, tell };

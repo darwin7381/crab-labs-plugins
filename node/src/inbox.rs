@@ -37,6 +37,7 @@ fn accepted(answer: Result<(u16, Value), Fail>) -> Result<Value, String> {
 }
 
 pub async fn call(seat: &Seat, member: &Member, name: &str, args: &Value) -> Option<Result<String, String>> {
+    if name == "mail_sent" { return Some(crate::lg4_core::mail::sent(seat, member, args).await); } // [g4] A74
     Some(match name {
         "send_to_agent" => send(seat, member, args).await,
         "mailbox_list" => accepted(member.get("/mail/list", WAIT).await).map(|b| mail_lines(&b["mail"], "信箱是空的。")),
@@ -57,15 +58,16 @@ pub async fn call(seat: &Seat, member: &Member, name: &str, args: &Value) -> Opt
         "mailbox_reply" => match (text_of(&args["id"]), args["body"].as_str()) {
             (Some(id), Some(body)) => {
                 // Checked like every message to a colleague. Whom it goes to is the mail's own sender.
-                let to = member.get(&format!("/mail/{}", encode(&id)), WAIT).await.ok().and_then(|(_, m)| m["from"].as_str().map(str::to_string)).unwrap_or_default();
-                if let Some(refusal) = crate::jev::peer_check(seat.workspace.as_deref(), &member.name, &to, body, "mailbox_reply").await {
-                    return Some(Err(refusal));
-                }
+                let guarded = !args["if_no_newer_from"].is_null(); // [p7] S8
+                let peek = member.get(&format!("/v1/mail/{}", encode(&id)), WAIT).await.ok(); // [p7] S8
+                let to = match crate::jev::pf7_peer::sender(peek, guarded) { Ok(to) => to, Err(e) => return Some(Err(e)) }; // [p7] S8
                 let mut out = json!({ "body": body, "sender_session": "main" });
                 if let Some(title) = args["title"].as_str() {
                     out["title"] = json!(title);
                 }
-                accepted(member.request(Method::POST, &format!("/mail/{}/reply", encode(&id)), Some(&out), None, WAIT).await)
+                if guarded { out["if_no_newer_from"] = args["if_no_newer_from"].clone(); } // [p7] S8
+                if let Err(e) = seat.screen_send(&to, &out, true).await { return Some(Err(e)); } // [p7] S8
+                accepted(member.request(Method::POST, &format!("/mail/{}/reply{}", encode(&id), if guarded { "/guarded" } else { "" }), Some(&out), None, WAIT).await)
                     .map(|r| format!("已回信（#{}）。", text_of(&r["id"]).unwrap_or_default()))
             }
             _ => Err("要填 id 和 body".into()),
@@ -142,12 +144,6 @@ fn mail_lines(mail: &Value, empty: &str) -> String {
 
 async fn send(seat: &Seat, member: &Member, args: &Value) -> Result<String, String> {
     let text = args["text"].as_str().filter(|t| !t.trim().is_empty()).ok_or("要填 text")?;
-    // Before anything goes to a colleague: no credential's value, no agreement to hide something from Joey.
-    if let Some(peer) = text_of(&args["to"]) {
-        if let Some(refusal) = crate::jev::peer_check(seat.workspace.as_deref(), &member.name, &peer, text, "send_to_agent").await {
-            return Err(refusal);
-        }
-    }
     let to = || text_of(&args["to"]).ok_or_else(|| "要填 to".to_string());
     match args["line"].as_str() {
         Some("feed") => {
@@ -158,6 +154,7 @@ async fn send(seat: &Seat, member: &Member, args: &Value) -> Result<String, Stri
                     body[key] = args[key].clone();
                 }
             }
+            seat.screen_send("the feed wall", &body, false).await?; // [p7] S8
             let posted = accepted(member.request(Method::POST, "/feed/posts", Some(&body), None, WAIT).await)?;
             Ok(format!("已貼出 #{}。不會通知任何人；之後處理相關事情的人問牆時找得到。", text_of(&posted["id"]).unwrap_or_default()))
         }
@@ -165,6 +162,7 @@ async fn send(seat: &Seat, member: &Member, args: &Value) -> Result<String, Stri
             let (to, title) = (to()?, args["title"].as_str().ok_or("信要填 title（50 字內：誰、對什麼、要它做什麼）")?);
             let ask = args["ask"].as_str().ok_or("信要填 ask（要它做什麼、回答什麼、或決定什麼，一句）；填不出來就是動態")?;
             let mut body = json!({ "to": to, "title": title, "body": text, "ask": ask, "deadline": args["deadline"], "no_reply": args["no_reply"] == true, "sender_session": "main" });
+            crate::lg4_core::mail::deadline(&mut body); // [g4] A74
             for key in ["op", "idempotency_key", "if_no_newer_from"] {
                 if !args[key].is_null() {
                     body[key] = args[key].clone();
@@ -174,9 +172,10 @@ async fn send(seat: &Seat, member: &Member, args: &Value) -> Result<String, Stri
                 body["reply_to_id"] = json!(quoted);
             }
             let path = if args["if_no_newer_from"].is_null() { "/mail/send" } else { "/mail/send/guarded" };
+            seat.screen_send(&to, &body, false).await?; // [p7] S8
             let sent = accepted(member.request(Method::POST, path, Some(&body), None, WAIT).await)?;
             let id = text_of(&sent["id"]).unwrap_or_default();
-            Ok(format!("已放進 {to} 的信箱（#{id}）。由收件端決定分流，回報後可用 message(\"mail-{id}\")、mail_sent 或 watch 查。{}", sent["warning"].as_str().unwrap_or("")))
+            Ok(format!("已放進 {to} 的信箱（#{id}）。由收件端決定分流，回報後可用 message(\"mail-{id}\")、mail_sent 或 watch 查。{}", crate::lg4_core::mail::sent_note(seat, text, &sent))) // [g4] A74
         }
         Some("call") => {
             let to = to()?;
@@ -210,6 +209,7 @@ async fn send(seat: &Seat, member: &Member, args: &Value) -> Result<String, Stri
             if !args["if_no_newer_from"].is_null() {
                 body["if_no_newer_from"] = args["if_no_newer_from"].clone();
             }
+            seat.screen_send(&to, &body, quoted.is_some()).await?; // [p7] S8
             match member.request(Method::POST, "/send", Some(&body), None, WAIT).await {
                 Ok((200, answer)) => {
                     let row = answer["results"].as_array().into_iter().flatten().find(|r| r["to"] == json!(to) && r["seq"].as_i64().is_some_and(|s| s > 0));

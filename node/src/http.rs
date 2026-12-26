@@ -35,6 +35,8 @@ use crate::{
     Res,
 };
 
+#[path = "pf7_http.rs"] mod pf7_http;
+
 pub struct Seat {
     pub handle: Handle,
     tokens: Vec<String>,
@@ -45,12 +47,24 @@ pub struct Seat {
     pub files: PathBuf,
     pub store: Store,
     pub name: String,
+    pub lr1: crate::lr1_routing::audit::Slot, // [r1]
+    pub lanes: crate::lr3_::context::MainContext,
+    gate: pf7_http::Gate,
+    pub(crate) peer: crate::jev::pf7_peer::Peer,
+    pub lane_pair: Arc<Mutex<crate::ln1_runs::pairing::Pairing>>, // [n1] A3
+    pub lane_runs: crate::ln2_runs::Lanes, // [n2] A25
+    pub ln3: crate::ln3_run::Agent,
+    pub(crate) lane_stops: crate::ln4_runs::stop::Registry, // [n4]
+    pub lg4_mail: Arc<crate::lg4_core::mail::Mail>,
+    pub control: Option<Arc<crate::ctl_main::Controller>>, // [c3]
+    pub(crate) cmd2_history: crate::cmd2_history::Endpoints, // [c2]
+    pub lr1_peers: std::sync::RwLock<crate::lr1_routing::mesh::Paired>, // [r1]
 }
 
 pub struct Node {
     pub conf: Config,
     pub watches: Watches,
-    seats: HashMap<String, Seat>,
+    pub(crate) seats: HashMap<String, Seat>,
     started: Instant,
     /// Agent ports another process still holds; the node takes each the moment it is free.
     pub ports_waiting: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
@@ -74,6 +88,7 @@ impl Node {
         };
         let machine = conf.machine.clone().unwrap_or_else(hostname);
         let mut seats = HashMap::new();
+        let manifests = Arc::new(crate::scr1_::settings::Manifests::default()); // [s1] A6
         for a in &conf.agents {
             // One agent's trouble (a file that cannot be read, an id file that holds something else) keeps that agent
             // out and is said loudly; the others are served.
@@ -116,16 +131,20 @@ impl Node {
                     Some(ws) => ws.join(".telegram-state/inbox"),
                     None => conf.state_dir.join("inbox").join(&a.name),
                 };
-                let handle = agent::spawn(a.name.clone(), store.clone(), Deps { member: member.clone(), owner: a.owner.clone(), files: Some(files.clone()), workspace: a.workspace.clone(), inbox: a.inbox_port.is_some(), tmux: Some(a.tmux.clone().unwrap_or_else(|| format!("claude-{}", a.name))), btcc_base: conf.btcc_base.clone(), access: a.daemon_state("tg").map(|d| d.join("access.json")) }).await?;
+                let commands = crate::commands::Ctl::bind(a, member.clone(), store.clone()); // [c1] A1
+                let handle = agent::spawn(a.name.clone(), store.clone(), Deps { member: member.clone(), owner: a.owner.clone(), files: Some(files.clone()), workspace: a.workspace.clone(), inbox: a.inbox_port.is_some(), tmux: Some(a.tmux.clone().unwrap_or_else(|| format!("claude-{}", a.name))), btcc_base: conf.btcc_base.clone(), access: a.daemon_state("tg").map(|d| d.join("access.json")), settings: Some(a.clone()), lab: conf.test_inject && a.workspace.is_none() && member.is_none(), machine: machine.clone(), commands }).await?; // [p7] S2-S4 [c1]
+                handle.resupply(&a.name, &store).await; // [p7] S7
+                handle.screen.configure(a, member.as_ref()).await; // [s2] A35
+                let handle = crate::scr3_screen::control::install(handle, a, &conf, &machine, member.clone(), store.clone()); // [s3]
                 if let Some(member) = &member {
                     connector::start(member.clone(), handle.clone());
+                    handle.screens.start(a, &handle, manifests.clone()); // [s1] A8, A18
                     // A queued reply that stays unconfirmed, or is refused for good, is said to the session (server.ts
                     // `messageNotice`): a notice that asks for no reply.
                     let (mut notices, to) = (member.notices(), handle.clone());
                     tokio::spawn(async move {
                         while let Some((key, text)) = notices.recv().await {
-                            let key = format!("onsen-notice-{}", key.replace(|c: char| !(c.is_ascii_alphanumeric() || c == '-'), "-"));
-                            to.enqueue(NewItem { key, kind: "onsen_notice".into(), body: text, meta: json!({ "chat_id": "onsen", "user": "onsen", "no_reply": "true" }) }).await;
+                            to.message_notice(&key, text).await; // [p7] S7
                         }
                     });
                     // Onsen's answers to this member's reports go to its agent.
@@ -136,7 +155,24 @@ impl Node {
                         }
                     });
                 }
-                Ok(Seat { handle, tokens, workspace: a.workspace.clone(), member, conversations: Mutex::default(), files, store: store.clone(), name: a.name.clone() })
+                let lanes = crate::lr3_::context::MainContext::new(a, store.clone()); // [r3] A47
+                let lane_runs = crate::ln2_runs::Lanes::new(a, member.clone(), Arc::new(crate::ln2_runs::Unconnected)); // [n2] A25
+                let ln3 = crate::ln3_run::Agent::new(a, member.clone(), store.clone(), Arc::new(crate::ln3_run::Missing)); // [n3]
+                let lg4_mail = crate::lg4_core::mail::Mail::start(a, store.clone(), &tokens).await?; // [g4] A75
+                let control = member.as_ref().and_then(|_| crate::ctl_main::Controller::start(a, store.clone(), Arc::new(crate::ctl_main::Unconnected))); // [c3]
+                Ok(Seat { handle, tokens, workspace: a.workspace.clone(), member, conversations: Mutex::default(), files, store: store.clone(), name: a.name.clone(),
+                    lanes, // [r3] A47
+                    lr1: Default::default(), // [r1]
+                    lr1_peers: Default::default(), // [r1]
+                    gate: Default::default(), // [p7]
+                    peer: crate::jev::pf7_peer::Peer::new(Some(a)), // [p7]
+                    lane_pair: crate::ln1_runs::pairing::Pairing::start(a).await, // [n1] A3
+                    lane_runs, // [n2] A25
+                    ln3, // [n3]
+                    lane_stops: Default::default(), // [n4]
+                    lg4_mail, // [g4] A75
+                    control, cmd2_history: Default::default(), // [c3] [c2]
+                })
             }
             .await;
             match seat {
@@ -153,14 +189,7 @@ impl Node {
                 let Some(handle) = handles.get(&done.agent) else { continue };
                 let status = if done.how == "exit" { format!("exit (exit code {})", done.code) } else { format!("{} (exit code {})", done.how, done.code) };
                 let tail = if done.tail.is_empty() { String::new() } else { format!("\n以下是監看輸出，僅供參考：\n{}", done.tail) };
-                handle
-                    .enqueue(NewItem {
-                        key: format!("wk-{}", done.id),
-                        kind: "watch_keep".into(),
-                        body: format!("watch_keep「{}」{status}\n{}{tail}", done.name, done.id),
-                        meta: json!({ "chat_id": "lanes", "user": "lanes", "user_id": "lanes", "via": "lanes", "kind": "watch_keep", "no_reply": "true" }),
-                    })
-                    .await;
+                handle.watch_notice(&done.id, format!("watch_keep「{}」{status}\n{}{tail}", done.name, done.id)).await; // [p7] S7
             }
         });
         Ok(Self { conf, watches, seats, started: Instant::now(), ports_waiting: Default::default(), sessions_file: Default::default(), sessions: Default::default() })
@@ -187,19 +216,18 @@ impl Node {
     /// Every agent's event streams are ended at once, and none is waited for longer than a second: one agent that is
     /// busy does not keep the whole machine's hand-over waiting.
     pub async fn end_streams(&self) {
+        for seat in self.seats.values() { seat.handle.screen.stop(); } // [s2] A35
+        for seat in self.seats.values() { seat.lane_runs.stop(); } // [n2] A33
         let all = self.seats.values().map(|seat| tokio::time::timeout(std::time::Duration::from_secs(1), seat.handle.end_streams()));
         futures_util::future::join_all(all).await;
     }
 
     /// A session the client closed is known no more: its id is answered 404 from now on (server.ts `forgetIssuedSession`).
-    pub fn forget_session(&self, agent: &str, id: &str) {
-        if let Some(ids) = self.sessions.lock().unwrap().get_mut(agent) {
+    pub fn forget_session(&self, agent: &str, role: &str, id: &str) {
+        if let Some(ids) = self.sessions.lock().unwrap().get_mut(&format!("{agent}:{role}")) { // [p7] S2
             ids.remove(id);
         }
-        let mut files = vec![self.conf.state_dir.join("sessions").join(format!("{agent}.json"))];
-        if let Some(a) = self.conf.agents.iter().find(|a| a.name == agent) {
-            files.extend(["tg", "inbox"].iter().filter_map(|role| a.daemon_state(role)).map(|dir| dir.join("mcp-sessions.json")));
-        }
+        let files = self.session_files(agent, role); // [p7] S2
         let _one = self.sessions_file.lock().unwrap();
         for path in files {
             let Some(mut ids) = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok()) else { continue };
@@ -242,15 +270,17 @@ impl Node {
     /// keeps its id when the server behind the port changes, and gives up on its event stream when the new server
     /// refuses the id: moved back to that daemon without this, the session would go on sending and stop receiving.
     pub fn remember_session(&self, agent: &str, role: &str, id: &str) {
-        self.sessions.lock().unwrap().entry(agent.to_string()).or_default().insert(id.to_string());
+        self.sessions.lock().unwrap().entry(format!("{agent}:{role}")).or_default().insert(id.to_string());
         // The node's own copy: an agent that never had a per-agent daemon has no other list.
         let own = self.conf.state_dir.join("sessions");
         let _ = std::fs::create_dir_all(&own);
-        let path = own.join(format!("{agent}.json"));
+        let _own = self.sessions_file.lock().unwrap(); // [p7] S2
+        let path = own.join(pf7_http::session_file(agent, role)); // [p7] S2
         let mut ids: Vec<String> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         ids.retain(|known| known != id);
         ids.push(id.to_string());
         let _ = std::fs::write(&path, serde_json::to_string(&ids[ids.len().saturating_sub(128)..]).unwrap_or_default());
+        drop(_own); // [p7] S2
         let Some(dir) = self.conf.agents.iter().find(|a| a.name == agent).and_then(|a| a.daemon_state(role)).filter(|d| d.is_dir()) else { return };
         let _one = self.sessions_file.lock().unwrap();
         let path = dir.join("mcp-sessions.json");
@@ -269,19 +299,16 @@ impl Node {
 
     /// Is this a session id this node issued, or one the agent's per-agent daemon issued before the agent moved here
     /// (server.ts 4434-4464: issued ids are resumed, any other gets 404 so that the client starts a new session)?
-    pub fn session_known(&self, agent: &str, id: &str) -> bool {
-        if self.sessions.lock().unwrap().get(agent).is_some_and(|ids| ids.contains(id)) {
+    pub fn session_known(&self, agent: &str, role: &str, id: &str) -> bool {
+        if self.sessions.lock().unwrap().get(&format!("{agent}:{role}")).is_some_and(|ids| ids.contains(id)) {
             return true;
         }
         // Not in memory: this process may be new, or the per-agent daemon issued the id. The lists on disk say.
-        let mut files = vec![self.conf.state_dir.join("sessions").join(format!("{agent}.json"))];
-        if let Some(a) = self.conf.agents.iter().find(|a| a.name == agent) {
-            files.extend(["tg", "inbox"].iter().filter_map(|role| a.daemon_state(role)).map(|dir| dir.join("mcp-sessions.json")));
-        }
+        let files = self.session_files(agent, role); // [p7] S2
         let listed: std::collections::HashSet<String> =
             files.iter().filter_map(|f| std::fs::read_to_string(f).ok()).filter_map(|t| serde_json::from_str::<Vec<String>>(&t).ok()).flatten().collect();
         let known = listed.contains(id);
-        self.sessions.lock().unwrap().entry(agent.to_string()).or_default().extend(listed);
+        self.sessions.lock().unwrap().entry(format!("{agent}:{role}")).or_default().extend(listed);
         known
     }
 
@@ -350,22 +377,36 @@ fn router(node: Arc<Node>) -> Router {
         .route("/a/{agent}/inject", post(inject))
         .route(
             "/a/{agent}/mcp",
-            post(|State(node): State<Arc<Node>>, Path(agent): Path<String>, headers: HeaderMap, Json(body): Json<Value>| async move { mcp::post(&node, &agent, "all", &headers, body).await })
-                .get(|State(node): State<Arc<Node>>, Path(agent): Path<String>, peer: axum::extract::ConnectInfo<std::net::SocketAddr>, headers: HeaderMap| async move { mcp::stream(&node, &agent, "tg", &headers, Some(peer.0.port())).await })
-                .delete(|State(node): State<Arc<Node>>, Path(agent): Path<String>, headers: HeaderMap| async move { mcp::close(&node, &agent, "tg", &headers).await }),
+            post(|State(node): State<Arc<Node>>, Path(agent): Path<String>, peer: axum::extract::ConnectInfo<crate::pf7_proc::Socket>, headers: HeaderMap, Json(body): Json<Value>| async move { mcp::post(&node, &agent, "all", &headers, body, peer.0).await }) // [p7] S2
+                .get(|State(node): State<Arc<Node>>, Path(agent): Path<String>, peer: axum::extract::ConnectInfo<crate::pf7_proc::Socket>, headers: HeaderMap| async move { mcp::stream(&node, &agent, "all", &headers, Some(peer.0)).await }) // [p7] S1
+                .delete(|State(node): State<Arc<Node>>, Path(agent): Path<String>, headers: HeaderMap| async move { mcp::close(&node, &agent, "all", &headers).await }), // [p7] S2
         )
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(node)
 }
 
-fn port_router(port: Arc<Port>) -> Router {
+pub(crate) fn port_router(port: Arc<Port>) -> Router {
     Router::new()
         .route("/healthz", get(port_health))
+        .merge(crate::ln2_runs::routes()) // [n2] A29 A32 A33 A41
         .route("/lanes/main-event", post(main_event))
+        .route("/lanes/state", get(crate::lr1_routing::audit::state)) // [r1]
+        .route("/lanes/status", axum::routing::any(crate::lr1_routing::audit::status)) // [r1]
+        .route("/lanes/offer", post(crate::lr3_::delivery::offer_route)) // [r3] A53
+        .merge(crate::ln3_run::routes()) // [n3]
+        .route("/lane-stop", post(crate::ln4_runs::stop::post)) // [n4]
+        .route("/lane-receipt", post(crate::lg3_ledger::guard::endpoint)) // [g3] A53
+        .route("/lanes/mail-waiting", post(crate::lg4_core::mail::waiting_http)) // [g4] A71
+        .route("/mail/decide", post(crate::lg4_core::mail::decide_http)) // [g4] A76
+        .route("/onsen/history", get(crate::cmd2_history::history)) // [c2] A53
+        .route("/onsen/action", post(crate::scr3_screen::control::post)) // [s3]
+        .route("/lanes/call-answered", post(crate::lr3_::calls::route)) // [r3] A66
+        .route("/lanes/route", post(crate::lr1_routing::mesh::route)) // [r1]
+        .route("/lanes/inbound-log", post(crate::lr1_routing::mesh::inbound_log)) // [r1]
         .route(
             "/mcp",
-            post(|State(p): State<Arc<Port>>, headers: HeaderMap, Json(body): Json<Value>| async move { mcp::post(&p.node, &p.agent, p.role, &headers, body).await })
-                .get(|State(p): State<Arc<Port>>, peer: axum::extract::ConnectInfo<std::net::SocketAddr>, headers: HeaderMap| async move { mcp::stream(&p.node, &p.agent, p.role, &headers, Some(peer.0.port())).await })
+            post(|State(p): State<Arc<Port>>, peer: axum::extract::ConnectInfo<crate::pf7_proc::Socket>, headers: HeaderMap, Json(body): Json<Value>| async move { mcp::post(&p.node, &p.agent, p.role, &headers, body, peer.0).await }) // [p7] S2
+                .get(|State(p): State<Arc<Port>>, peer: axum::extract::ConnectInfo<crate::pf7_proc::Socket>, headers: HeaderMap| async move { mcp::stream(&p.node, &p.agent, p.role, &headers, Some(peer.0)).await }) // [p7] S1
                 .delete(|State(p): State<Arc<Port>>, headers: HeaderMap| async move { mcp::close(&p.node, &p.agent, p.role, &headers).await }),
         )
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -373,16 +414,20 @@ fn port_router(port: Arc<Port>) -> Router {
 }
 
 /// Claude Code's own HTTP hook: its JSON in, its JSON out.
-async fn hook(State(node): State<Arc<Node>>, Path(agent): Path<String>, headers: HeaderMap, Json(ev): Json<HookEvent>) -> Response {
-    let seat = match node.seat(&agent, &headers) {
+async fn hook(State(node): State<Arc<Node>>, Path(agent): Path<String>, peer: axum::extract::ConnectInfo<crate::pf7_proc::Socket>, headers: HeaderMap, Json(mut ev): Json<HookEvent>) -> Response { // [p7] S3
+    let seat = match node.endpoint(&agent, "all", &headers, "hook") { // [p7] S2
         Ok(seat) => seat,
         Err(refusal) => return refusal,
     };
+    if ev.hook_event_name == "SessionStart" && ev.pid.unwrap_or(0) == 0 && !node.conf.test_inject { ev.pid = peer.0.claude().await; } // [p7] S3
     let name = ev.hook_event_name.clone();
-    once(Json(match seat.handle.hook(ev).await {
+    once(Json(match seat.lanes.hook(seat, ev).await { // [r3] A47
         Answer::Context(text) => json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": text } }),
         Answer::Block(reason) => json!({ "decision": "block", "reason": reason }),
         // The hook script's own shape; Claude Code's HTTP hook is only told when the turn must go on.
+        Answer::Check(v) if v["deny"].is_string() => crate::lg3_ledger::guard::deny(&v["deny"]), // [g3] A54
+        Answer::Check(v) if v.get("hookSpecificOutput").is_some() => v, // [p7] S6
+        Answer::Check(v) if v.get("additionalContext").is_some() => json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": v["additionalContext"] } }), // [p7] S3
         Answer::Check(v) => match v["block"].as_str() {
             Some(reason) => json!({ "decision": "block", "reason": reason }),
             None => json!({}),
@@ -398,12 +443,13 @@ fn once(body: Json<Value>) -> Response {
 }
 
 /// The per-agent daemon's hook script posts here: the same events, in that script's own words.
-async fn main_event(State(port): State<Arc<Port>>, headers: HeaderMap, Json(ev): Json<HookEvent>) -> Response {
-    let seat = match port.node.seat(&port.agent, &headers) {
+async fn main_event(State(port): State<Arc<Port>>, peer: axum::extract::ConnectInfo<crate::pf7_proc::Socket>, headers: HeaderMap, Json(mut ev): Json<HookEvent>) -> Response { // [p7] S3
+    let seat = match port.node.endpoint(&port.agent, port.role, &headers, "lanes") { // [p7] S2
         Ok(seat) => seat,
         Err(refusal) => return refusal,
     };
-    once(Json(match seat.handle.hook(ev).await {
+    if ev.event == "SessionStart" && ev.pid.unwrap_or(0) == 0 { ev.pid = peer.0.claude().await; } // [p7] S3
+    once(Json(match seat.lanes.hook(seat, ev).await { // [r3] A47
         Answer::Context(text) => json!({ "additionalContext": text }),
         Answer::Block(reason) => json!({ "block": reason }),
         Answer::Session(main) => json!({ "accepted": main }),
@@ -429,7 +475,9 @@ async fn inject(State(node): State<Arc<Node>>, Path(agent): Path<String>, header
 async fn health(State(node): State<Arc<Node>>) -> Json<Value> {
     let mut agents = Vec::new();
     for seat in node.seats.values() {
-        agents.push(seat.handle.snapshot().await);
+        agents.push(crate::lr3_::service::supplement(&seat.lanes, true, seat.member.is_some(), seat.handle.snapshot().await)); // [r3] A56
+        seat.handle.screens.snapshot(agents.last_mut().unwrap()); // [s1] A19
+        seat.handle.screen.health(agents.last_mut().unwrap(), seat.member.as_ref()); // [s2] A35
     }
     agents.sort_by(|a, b| a["agent"].as_str().cmp(&b["agent"].as_str()));
     Json(json!({
@@ -446,9 +494,18 @@ async fn port_health(State(port): State<Arc<Port>>) -> Json<Value> {
         None => Value::Null,
     };
     // `active_sessions` and `main_phase` are the names the per-agent daemon's health answer uses; scripts read them.
-    Json(json!({ "status": "ok", "client": "onsen-node", "version": env!("CARGO_PKG_VERSION"), "role": port.role,
+    let mut health = json!({ "status": "ok", "client": "onsen-node", "version": env!("CARGO_PKG_VERSION"), "role": port.role,
                  "active_sessions": agent[if port.role == "inbox" { "streams_inbox" } else { "streams_tg" }],
                  // The supervisor waits for this one before it lets the next agent start.
                  "sessions_with_open_sse": agent[if port.role == "inbox" { "streams_inbox" } else { "streams_tg" }],
-                 "main_phase": agent["phase"], "agent": agent }))
+                 "main_phase": agent["phase"], "agent": agent });
+    // Each part adds its own fields to `health` on its own line below (one line per part keeps merges simple).
+    let screen = crate::scr2_::node_health(port.node.seats.get(&port.agent), port.role); // [s2] A35
+    health = crate::scr2_::health_body(screen, health); // [s2] A35
+    let commands = port.node.seats.get(&port.agent).and_then(|s| s.handle.commands.as_deref()); // [c1] A2, A9
+    health = crate::commands::node::health(commands, port.role, health); // [c1] A2, A9
+    if port.role == "tg" { health["mailbox_decide_listed"] = port.node.seats.get(&port.agent).map(|s| s.lg4_mail.health()).unwrap_or_default(); } // [g4] A76
+    if let Some(seat) = port.node.seats.get(&port.agent) { health = crate::lr3_::service::supplement(&seat.lanes, port.role == "tg", seat.member.is_some(), health); } // [r3] A56
+    let Json(health) = crate::ln2_runs::port_health(&port, health); // [n2] A32
+    Json(health)
 }

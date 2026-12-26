@@ -75,6 +75,250 @@ pub struct AgentConf {
     /// That person's chat id: the default chat of chat_history.
     #[serde(default)]
     pub owner_chat: Option<String>,
+    #[serde(default)]
+    pub lanes_agent: Option<String>,
+    #[serde(default)]
+    pub lanes_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub lanes_python: Option<String>,
+    #[serde(default)]
+    pub claude_config_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub lanes_tg_state_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub lanes_tg_port: Option<u16>,
+    #[serde(default)]
+    pub lanes_archive_days: Option<f64>,
+    #[serde(default)]
+    pub lanes_state_retention_days: Option<f64>,
+    #[serde(default)]
+    pub lanes_journal_max_bytes: Option<i64>,
+    #[serde(default)]
+    pub genesis_logos_url: Option<String>,
+    #[serde(default)]
+    pub lanes_router: Option<PathBuf>,
+    #[serde(default)]
+    pub lanes_wake_decide: Option<String>,
+    #[serde(default)]
+    pub lanes_tz: Option<String>,
+    #[serde(default)]
+    pub onsen_stuck_s: Option<f64>,
+    #[serde(default)]
+    pub lanes_max: Option<i64>,
+    #[serde(default)]
+    pub lanes_notify_profile: Option<String>,
+    #[serde(default)]
+    pub lanes_handoff_fallback_ms: Option<i64>,
+    #[serde(default)]
+    pub lanes_handoff_reply_min: Option<i64>,
+    #[serde(default)]
+    pub lanes_countdown: Option<String>,
+    #[serde(default)]
+    pub lanes_defer_max_wait_s: Option<f64>,
+    #[serde(default)]
+    pub lanes_hop_limit: Option<i64>,
+    #[serde(default)]
+    pub lanes_thread_budget: Option<i64>,
+    #[serde(default)]
+    pub lanes_resume_max_age_ms: Option<i64>,
+    #[serde(default)]
+    pub lanes_critical_deadline_ms: Option<i64>,
+    #[serde(default)]
+    pub lanes_quota_max_age_min: Option<i64>,
+    #[serde(default)]
+    pub lanes_session_busy_retry_ms: Option<i64>,
+    #[serde(default)]
+    pub lanes_mail_rotate_tokens: Option<i64>,
+    #[serde(default)]
+    pub lanes_mail_rotate_fresh: Option<i64>,
+    #[serde(default)]
+    pub lanes_alert_repeat_minutes: Option<i64>,
+    #[serde(default)]
+    pub lanes_alert_rerun_gap_s: Option<i64>,
+    #[serde(default)]
+    pub lanes_incident_window_s: Option<i64>,
+    #[serde(default)]
+    pub lanes_close_grace_ms: Option<i64>,
+    #[serde(default)]
+    pub lanes_quota_one_slot_at: Option<f64>,
+    #[serde(default)]
+    pub lanes_quota_half_at: Option<f64>,
+    #[serde(default)]
+    pub lanes_alert_worse_frac: Option<f64>,
+    #[serde(default)]
+    pub lanes_model: Option<String>,
+    #[serde(default)]
+    pub lanes_model_worker: Option<String>,
+    #[serde(default)]
+    pub lanes_worker_topics: Option<String>,
+    #[serde(default)]
+    pub lanes_quota_file: Option<PathBuf>,
+    #[serde(default)]
+    pub lanes_quota_used: Option<serde_json::Value>,
+    #[serde(default)]
+    pub lanes_mailbox_read_ms: Option<u64>,
+    #[serde(default)]
+    pub lanes_mention_cards: Option<String>,
+    #[serde(default)]
+    pub lanes_mention_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub mcp_require_token: Option<bool>,
+    #[serde(default)]
+    pub onsen_sessions_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub lanes_peer_disclosure_check: Option<bool>,
+    #[serde(default)]
+    pub lanes_peer_disclosure_p: Option<f64>,
+    #[serde(default)]
+    pub lanes_peer_disclosure_window_s: Option<f64>,
+    #[serde(default)]
+    pub lanes_triage_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub usage_wall_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub usage_wall_read: Option<String>,
+    #[serde(default)]
+    pub usage_wall_cache_ms: Option<i64>,
+    #[serde(default)]
+    pub lanes_tz_label: Option<String>,
+    #[serde(default)]
+    pub onsen_wake_log: Option<String>,
+    #[serde(default)]
+    pub lanes_claude_bin: Option<PathBuf>,
+    #[serde(default)]
+    pub lanes_retry_backoff_ms: Option<u64>,
+    #[serde(default)]
+    pub lanes_max_run_ms: Option<u64>,
+    #[serde(default)]
+    pub lanes_main_stuck_ms: Option<i64>,
+    #[serde(default)]
+    pub lanes_budget_warn_frac: Option<f64>,
+    #[serde(default)]
+    pub bash_default_timeout_ms: Option<f64>,
+    #[serde(default)]
+    pub mcp_tool_timeout: Option<f64>,
+    #[serde(default)]
+    pub lanes_main_same_matter_p: Option<f64>,
+    #[serde(default)]
+    pub lanes_main_commit_p: Option<f64>,
+    #[serde(default)]
+    pub lanes_main_commit_deadline_p: Option<f64>,
+    #[serde(default)]
+    pub lanes_line_news_p: Option<f64>,
+    #[serde(default)]
+    pub lanes_svc_allow: Option<String>,
+    #[serde(default)]
+    pub lanes_topic_sweep_ms: Option<u64>,
+    #[serde(default)]
+    pub channel_bot_wrapper_label: Option<String>,
+    #[serde(default)]
+    pub channel_bot_service_manager: Option<String>,
+    #[serde(default)]
+    pub channel_bot_projects_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub channel_bot_resume_chain_file: Option<PathBuf>,
+    #[serde(default)]
+    pub channel_bot_control_wait_ms: Option<u64>,
+    #[serde(default)]
+    pub channel_bot_model_scope: Option<String>,
+    #[serde(default)]
+    pub channel_bot_model_choices: Option<String>,
+    #[serde(default)]
+    pub onsen_record: Option<String>,
+    #[serde(default)]
+    pub onsen_agents: Option<String>,
+    #[serde(default)]
+    pub onsen_registry_cli: Option<String>,
+    #[serde(default)]
+    pub onsen_claude_bin: Option<String>,
+    #[serde(default)]
+    pub onsen_shared_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub onsen_peer_lookup: Option<String>,
+    #[serde(default)]
+    pub onsen_registry_first_check_ms: Option<i64>,
+    #[serde(default)]
+    pub onsen_call_state: Option<String>,
+    #[serde(default)]
+    pub crab_labs_plugins_env: Option<PathBuf>,
+    #[serde(default)]
+    pub lanes_log_root: Option<String>,
+    #[serde(default)]
+    pub jev_screen_questions: Option<PathBuf>,
+    #[serde(default)]
+    pub typesafe_key_file: Option<PathBuf>,
+    #[serde(default)]
+    pub typesafe_api_key: Option<String>,
+    #[serde(default)]
+    pub typesafe_base_url: Option<String>,
+    #[serde(default)]
+    pub typesafe_default_model: Option<String>,
+    #[serde(default)]
+    pub jev_screen_poll_ms: Option<f64>,
+    #[serde(default)]
+    pub jev_screen_timeout_ms: Option<f64>,
+    #[serde(default)]
+    pub jev_screen_max_per_min: Option<f64>,
+    #[serde(default)]
+    pub jev_screen: Option<String>,
+    #[serde(default)]
+    pub screen_judge: Option<String>,
+    #[serde(default)]
+    pub onsen_observation: Option<String>,
+    #[serde(default)]
+    pub onsen_inbound: Option<String>,
+    #[serde(default)]
+    pub onsen_agent_rows: Option<String>,
+    #[serde(default)]
+    pub onsen_verdict: Option<String>,
+    #[serde(default)]
+    pub onsen_work: Option<String>,
+    #[serde(default)]
+    pub onsen_job_rows: Option<String>,
+    #[serde(default)]
+    pub screen_registry_grace_ms: Option<f64>,
+    #[serde(default)] pub watch_menu_s: Option<f64>, // [s2]
+    #[serde(default)] pub watch_sleep_s: Option<f64>, // [s2]
+    #[serde(default)] pub watch_idle_work_s: Option<f64>, // [s2]
+    #[serde(default)] pub watch_quiet_warn_s: Option<f64>, // [s2]
+    #[serde(default)] pub watch_quiet_red_s: Option<f64>, // [s2]
+    #[serde(default)] pub onsen_status_heartbeat_s: Option<f64>, // [s2]
+    #[serde(default)] pub onsen_status_throttle_ms: Option<i64>, // [s2]
+    #[serde(default)] pub onsen_status_fast: Option<String>, // [s2]
+    #[serde(default)] pub onsen_owner: Option<String>, // [s2]
+    #[serde(default)] pub onsen_perm_restart_grace_ms: Option<i64>, // [s2]
+    #[serde(default)]
+    pub duty_officer_claude: Option<PathBuf>,
+    #[serde(default)]
+    pub duty_officer_rulings_to: Option<String>,
+    #[serde(default)]
+    pub fleet_core_base: Option<String>,
+    #[serde(default)]
+    pub channel_inject_token: Option<String>,
+    #[serde(default)]
+    pub fleet_launch_tmux: Option<PathBuf>,
+    #[serde(default)]
+    pub agent_inbox_self: Option<String>,
+    #[serde(default)]
+    pub agent_inbox_registry: Option<PathBuf>,
+    #[serde(default)]
+    pub lanes_block_facts: Option<String>,
+    #[serde(default)]
+    pub startup_picker_poll_ms: Option<i64>,
+    #[serde(default)]
+    pub startup_picker_fast_ms: Option<i64>,
+    #[serde(default)]
+    pub onsen_picker_perm_grace_ms: Option<i64>,
+    #[serde(default)]
+    pub lanes_main_idle_confirm_ms: Option<i64>,
+    #[serde(default)]
+    pub lanes_main_doing_newest_min: Option<f64>,
+    #[serde(default)]
+    pub quota_text_agents: Option<String>,
+    #[serde(default)]
+    pub lanes_main_chat_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub lanes_offer_lease_ms: Option<i64>,
 }
 
 impl AgentConf {

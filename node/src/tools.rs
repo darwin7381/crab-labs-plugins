@@ -44,6 +44,8 @@ pub fn list(seat: &Seat, role: &str) -> Value {
         // The conversation's tools, as the per-agent daemon lists them: name, description and schema word for word.
         tools.extend(defs("tg")["tools"].as_array().into_iter().flatten().filter(|t| TG_TOOLS.contains(&t["name"].as_str().unwrap_or(""))).cloned());
     }
+    crate::lg4_core::mail::list(&mut tools); // [g4] A76
+    crate::lr1_routing::countdown::offer(seat, &mut tools); // [r1] A19
     tools.extend(inbox);
     Value::Array(tools)
 }
@@ -56,6 +58,7 @@ pub async fn call(node: &Node, agent: &str, seat: &Seat, name: &str, args: &Valu
         }
     }
     match name {
+        "receipt" => { let turn = seat.handle.status.borrow().turn.clone(); member()?.main_receipt(turn.as_deref(), args).await }, // [g3] A50
         "watch_keep" => watch_keep(node, agent, args).await,
         "reply" => reply(node, agent, seat, member()?, args).await,
         "react" => {
@@ -113,7 +116,7 @@ fn allowed_chat(node: &Node, agent: &str, chat: &str) -> Result<(), String> {
 }
 
 /// A chat id as the model knows it → Onsen's conversation id, as Onsen gave it (onsen-connector.ts `conversation`).
-async fn conversation(seat: &Seat, member: &Member, chat: &str) -> Result<Value, Fail> {
+pub(crate) async fn conversation(seat: &Seat, member: &Member, chat: &str) -> Result<Value, Fail> {
     if let Some(id) = chat.strip_prefix("onsen:") {
         return Ok(json!(id));
     }

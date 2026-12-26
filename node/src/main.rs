@@ -12,15 +12,54 @@
 //! in the database, so the next process simply goes on.
 
 mod agent;
+mod agent_keys;
 mod commands;
+mod cmd2_resume;
+mod cmd2_starts;
+mod cmd2_clear;
+mod cmd2_lines;
+mod cmd2_history;
+mod cmd2_self;
+mod cmd2_time;
+#[cfg(test)]
+mod cmd2_test;
+mod cmd4_commands;
 mod config;
 mod connector;
+mod ctl_main;
 mod http;
 mod inbox;
 mod jev;
+mod lr1_routing;
+mod lr2_;
+mod lr3_;
+mod ln1_runs;
+mod ln3_run;
+mod ln4_runs;
+mod lg1_;
+mod lg2_ledger;
+mod lg3_ledger;
+mod lg4_core;
+mod limits;
 mod mcp;
+mod ln2_runs;
 mod onsen;
+mod pf7_proc;
 mod render;
+mod scr1_;
+mod scr2_; // [s2]
+mod scr3_screen;
+mod scr4_attempt;
+mod scr4_commands;
+mod scr4_member;
+mod scr4_models;
+mod scr4_picker;
+mod scr4_proof;
+mod scr4_result;
+mod scr4_resume;
+mod scr4_scope;
+#[cfg(test)] mod scr4_bridge;
+#[cfg(test)] mod scr4_test;
 mod store;
 mod tools;
 mod wake;
@@ -83,7 +122,7 @@ fn serve(doors: &Arc<Doors>, address: String, listener: StdListener, router: axu
             let _ = stopped.wait_for(|s| *s).await;
         };
         // The peer's address goes with each request: an event stream is matched to the process that opened it.
-        if let Err(e) = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(until).await {
+        if let Err(e) = axum::serve(listener, router.into_make_service_with_connect_info::<pf7_proc::Socket>()).with_graceful_shutdown(until).await { // [p7] S1
             tracing::error!("a listener stopped: {e}");
         }
     }));
@@ -126,6 +165,13 @@ fn own_path() -> Res<PathBuf> {
 }
 
 fn main() -> Res<()> {
+    // `onsen-node --agent-keys`: the per-agent keys of node.toml this build reads. Nothing is started.
+    if std::env::args().nth(1).as_deref() == Some("--agent-keys") {
+        agent_keys::print();
+        return Ok(());
+    }
+    commands::node::origin(); // [c1] A1, A6
+    ctl_main::origin(); // [c3]
     // Read before any thread exists, and gone from the environment of everything this process starts.
     let left = inherited();
     unsafe { std::env::remove_var(INHERIT) };
@@ -136,9 +182,12 @@ fn main() -> Res<()> {
 
 async fn run(mut left: HashMap<String, StdListener>) -> Res<()> {
     tracing_subscriber::fmt().with_ansi(false).with_target(false).init();
+    if let Some(result) = ln1_runs::cli().await { return result; } // [n1] A2, A7
     // A self-test from the shell: `onsen-node --check-peer <workspace> <sender> <to>` reads a message from standard
     // input and prints what the check before a send to a colleague would answer.
     let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = scr3_screen::trust::internal(&args).await { std::process::exit(code); } // [s3]
+    if args.get(1).is_some_and(|s| s == "--lane-steer-hook") { ln2_runs::hook::entry(&args[1]).await; return Ok(()); } // [n2] A30
     if args.get(1).map(String::as_str) == Some("--check-peer") && args.len() == 5 {
         let mut text = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
@@ -148,6 +197,7 @@ async fn run(mut left: HashMap<String, StdListener>) -> Res<()> {
         }
         return Ok(());
     }
+    limits::raise_open_files();
     let exe = own_path()?;
     let path = std::env::args().nth(1).map(PathBuf::from).ok_or("usage: onsen-node <node.toml>")?;
     let conf = config::load(&path)?;

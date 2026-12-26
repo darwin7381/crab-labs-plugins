@@ -26,10 +26,8 @@ fn session_of(headers: &HeaderMap) -> Option<String> {
 }
 
 /// `role`: which of the agent's two connections this is ("tg" or "inbox"), or "all" on the node's own address.
-pub async fn post(node: &Node, agent: &str, role: &'static str, headers: &HeaderMap, body: Value) -> Response {
-    if let Err(refusal) = node.seat(agent, headers) {
-        return refusal;
-    }
+pub async fn post(node: &Node, agent: &str, role: &'static str, headers: &HeaderMap, body: Value, peer: crate::pf7_proc::Socket) -> Response { // [p7] S2
+    let seat = match node.endpoint(agent, role, headers, "POST") { Ok(s) => s, Err(r) => return r }; // [p7] S2
     let mut session = session_of(headers);
     let batch = body.is_array();
     let messages = match body {
@@ -40,7 +38,7 @@ pub async fn post(node: &Node, agent: &str, role: &'static str, headers: &Header
     // all, and not an initialize: 400 (server.ts 6349-6356).
     let starting = messages.iter().any(|m| m["method"] == "initialize");
     match &session {
-        Some(id) if !starting && !node.session_known(agent, id) => {
+        Some(id) if !node.transport(seat, role, id, false) => { // [p7] S2
             let body = json!({ "jsonrpc": "2.0", "error": { "code": -32001, "message": "Session not found" }, "id": null });
             return (StatusCode::NOT_FOUND, Json(body)).into_response();
         }
@@ -52,7 +50,7 @@ pub async fn post(node: &Node, agent: &str, role: &'static str, headers: &Header
     }
     // A session that calls tools and has had no event stream for a while is one whose Claude Code gave up on the
     // stream: it sends and no longer receives. A tool call answered 404 is what makes it start over.
-    if let (true, Some(id), Ok(seat)) = (role != "all" && messages.iter().any(|m| m["method"] == "tools/call"), &session, node.seat(agent, headers)) {
+    if let (true, Some(id)) = (role != "all" && messages.iter().any(|m| m["method"] == "tools/call"), &session) { // [p7] S2
         if seat.handle.deaf(role, id.clone()).await {
             tracing::warn!("{agent}: its {role} connection calls tools and has no event stream: answering 404 so that it starts over");
             let body = json!({ "jsonrpc": "2.0", "error": { "code": -32001, "message": "Session not found" }, "id": null });
@@ -61,13 +59,15 @@ pub async fn post(node: &Node, agent: &str, role: &'static str, headers: &Header
     }
     let mut answers = Vec::new();
     for msg in &messages {
-        if msg["method"] == "initialize" {
+        if session.is_none() && starting { // [p7] S2
             // The shape the per-agent daemon issues, so that its list can hold this one.
             let id = crate::onsen::uuid();
             node.remember_session(agent, role, &id);
+            node.transport(seat, role, &id, false); // [p7] S2
             session = Some(id);
         }
-        if let Some(answer) = handle(node, agent, role, headers, msg).await {
+        if crate::scr2_::permissions::request(node, agent, role, headers, session.as_deref(), msg) { continue; } // [s2] A38
+        if let Some(answer) = handle(node, agent, role, seat, session.as_deref().unwrap_or_default(), &peer, msg).await { // [p7] S2
             answers.push(answer);
         }
     }
@@ -83,7 +83,7 @@ pub async fn post(node: &Node, agent: &str, role: &'static str, headers: &Header
 }
 
 /// One JSON-RPC message in; its answer out, or nothing for a notification.
-async fn handle(node: &Node, agent: &str, role: &'static str, headers: &HeaderMap, msg: &Value) -> Option<Value> {
+async fn handle(node: &Node, agent: &str, role: &'static str, seat: &crate::http::Seat, sid: &str, peer: &crate::pf7_proc::Socket, msg: &Value) -> Option<Value> {
     let method = msg["method"].as_str().unwrap_or("");
     let params = &msg["params"];
     let result = match method {
@@ -91,7 +91,7 @@ async fn handle(node: &Node, agent: &str, role: &'static str, headers: &HeaderMa
             let asked = params["protocolVersion"].as_str().unwrap_or("");
             Ok(json!({
                 "protocolVersion": if VERSIONS.contains(&asked) { asked } else { VERSIONS[0] },
-                "capabilities": { "tools": { "listChanged": true }, "experimental": { "claude/channel": {} } },
+                "capabilities": { "tools": { "listChanged": true }, "experimental": crate::scr2_::permissions::capabilities(role) }, // [s2] A38
                 // Name, version and instructions as the per-agent daemon gives them: the model has read these words before.
                 "serverInfo": tools::defs(role)["serverInfo"],
                 "instructions": tools::defs(role)["instructions"],
@@ -99,27 +99,25 @@ async fn handle(node: &Node, agent: &str, role: &'static str, headers: &HeaderMa
         }
         "ping" => Ok(json!({})),
         "tools/list" => {
-            let seat = node.seat(agent, headers).ok()?;
-            // Another Claude Code in the agent's folder is not its main: it is shown no tool of the main's.
-            let main = match session_of(headers) {
-                Some(id) => seat.handle.is_main_caller(role, id).await,
-                None => true,
-            };
-            Ok(json!({ "tools": if main { tools::list(seat, role) } else { json!([]) } }))
+            let caller = seat.handle.authority(role, sid).await; // [p7] S2
+            let mut list = caller.tools(seat, role); // [p7] S2
+            if caller.positive && role != "inbox" { seat.lg4_mail.listed(Some(sid.to_string()).filter(|s| !s.is_empty())); } // [g4] A76
+            if let (Some(items), Some(own)) = (list.as_array_mut(), crate::cmd2_self::list(node, seat, role, Some(sid).filter(|s| !s.is_empty()), caller.positive)["tools"].as_array().and_then(|l| l.iter().find(|t| t["name"] == "self_control"))) { items.push(own.clone()); } // [c2] A54
+            Ok(json!({ "tools": list }))
         }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
-            let seat = node.seat(agent, headers).ok()?;
-            let main = match session_of(headers) {
-                Some(id) => seat.handle.is_main_caller(role, id).await,
-                None => true,
-            };
-            if !main {
-                // The per-agent daemon's own refusal (lanes.ts `notMainRefusal`).
-                let text = format!("refused: {name} is only available to {agent}'s registered main session. This claude process is not the main (a second session in the same folder never is); nothing was sent.");
+            if name == "self_control" { return crate::cmd2_self::mcp_call(node, seat, role, Some(sid.to_string()).filter(|s| !s.is_empty()), msg).await; } // [c2] A54
+            if role != "inbox" && name == "countdown" && !msg["id"].is_null() { // [r1] A19
+                if let Some(r) = crate::lr1_routing::countdown::handle(seat.lr1.clone(), Some(sid.to_string()).filter(|s| !s.is_empty()), params["arguments"].clone(), msg["id"].clone()).await { return Some(r); } // [r1] A19
+            } // [r1] A19
+            let holder = if name == "watch_keep" && !node.conf.test_inject { peer.holder().await } else { None }; // [p7] S2
+            let caller = seat.handle.authority(role, sid).await; // [p7] S2
+            if let Some(text) = caller.refusal(agent, role, name, holder) { // [p7] S2
                 return Some(json!({ "jsonrpc": "2.0", "id": msg.get("id").filter(|id| !id.is_null())?.clone(), "result": { "content": [{ "type": "text", "text": text }], "isError": true } }));
             }
-            Ok(match tools::call(node, agent, node.seat(agent, headers).ok()?, name, &params["arguments"]).await {
+            if name == "mailbox_decide" && role != "inbox" { return crate::lg4_core::mail::mcp_decide(seat, msg).await; } // [g4] A76
+            Ok(match tools::call(node, agent, seat, name, &params["arguments"]).await {
                 Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
                 Err(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": true }),
             })
@@ -133,14 +131,14 @@ async fn handle(node: &Node, agent: &str, role: &'static str, headers: &HeaderMa
     })
 }
 
-pub async fn stream(node: &Node, agent: &str, role: &'static str, headers: &HeaderMap, peer: Option<u16>) -> Response {
-    let seat = match node.seat(agent, headers) {
+pub async fn stream(node: &Node, agent: &str, role: &'static str, headers: &HeaderMap, peer: Option<crate::pf7_proc::Socket>) -> Response {
+    let seat = match node.endpoint(agent, role, headers, "GET") { // [p7] S2
         Ok(seat) => seat,
         Err(refusal) => return refusal,
     };
     // 404 for an id we do not know (the client then starts over), 400 when none was sent (server.ts 6366-6370).
     let Some(session) = session_of(headers) else { return (StatusCode::BAD_REQUEST, "missing session id\n").into_response() };
-    if !node.session_known(agent, &session) {
+    if !node.transport(seat, role, &session, false) { // [p7] S2
         return (StatusCode::NOT_FOUND, "session not found\n").into_response();
     }
     let Some(rx) = seat.handle.stream(role, session, peer).await else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
@@ -150,15 +148,15 @@ pub async fn stream(node: &Node, agent: &str, role: &'static str, headers: &Head
 
 /// DELETE: the client ends its session. Its event stream is closed and its id is known no more (server.ts 6366-6372).
 pub async fn close(node: &Node, agent: &str, role: &'static str, headers: &HeaderMap) -> Response {
-    let seat = match node.seat(agent, headers) {
+    let seat = match node.endpoint(agent, role, headers, "DELETE") { // [p7] S2
         Ok(seat) => seat,
         Err(refusal) => return refusal,
     };
     let Some(session) = session_of(headers) else { return (StatusCode::BAD_REQUEST, "missing session id\n").into_response() };
-    if !node.session_known(agent, &session) {
+    if !node.transport(seat, role, &session, true) { // [p7] S2
         return (StatusCode::NOT_FOUND, "session not found\n").into_response();
     }
     seat.handle.close_stream(role, session.clone()).await;
-    node.forget_session(agent, &session);
+    node.forget_session(agent, role, &session); // [p7] S2
     StatusCode::OK.into_response()
 }
