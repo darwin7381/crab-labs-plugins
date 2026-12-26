@@ -206,6 +206,13 @@ async fn run(mut left: HashMap<String, StdListener>) -> Res<()> {
             return Err(format!("could not start {}: {failed}", exe.display()).into());
         }
     }
+    // Stopping for good: no new request, the ones in flight finish, and what Onsen is still owed goes out, all within
+    // a bound. What cannot be sent in that time stays in the store and goes out at the next start.
     tracing::info!("stopping");
+    let _ = stop.send(true);
+    node.end_streams().await;
+    let tasks = std::mem::take(&mut *doors.tasks.lock().unwrap());
+    let _ = tokio::time::timeout(Duration::from_secs(3), async { for task in tasks { let _ = task.await; } }).await;
+    node.flush(Duration::from_secs(3)).await;
     Ok(())
 }

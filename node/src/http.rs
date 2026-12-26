@@ -168,6 +168,24 @@ impl Node {
     }
 
     /// Every socket the node listens on: its own, and the two ports of each agent that has them.
+    /// Waits, at most this long, until every report owed to Onsen has gone out.
+    pub async fn flush(&self, limit: std::time::Duration) {
+        let until = Instant::now() + limit;
+        while Instant::now() < until {
+            let mut pending = false;
+            for seat in self.seats.values() {
+                if let Some(member) = &seat.member {
+                    pending |= member.reports_pending().await;
+                }
+            }
+            if !pending {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        tracing::warn!("stopping with reports to Onsen still unsent: they are stored and go out at the next start");
+    }
+
     /// A session id this node issues is also put on the list the agent's per-agent daemon resumes from. Claude Code
     /// keeps its id when the server behind the port changes, and gives up on its event stream when the new server
     /// refuses the id: moved back to that daemon without this, the session would go on sending and stop receiving.
