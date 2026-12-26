@@ -36,7 +36,13 @@ def call(method, path, body=None, headers=None):
             local.c = c
             c.request(method, path, json.dumps(body) if body is not None else None, {"Content-Type": "application/json", **(headers or {})})
             r = c.getresponse(); data = r.read()
-            return r.status, (json.loads(data) if data else None), r.getheader("mcp-session-id"), attempt
+            try:
+                parsed = json.loads(data) if data else None
+            except ValueError:
+                # Said in full: a body that is not one JSON value is the server's fault, and must be seen to be fixed.
+                print(f"NOT JSON from {method} {path} (status {r.status}): {data[:600]!r}", flush=True)
+                raise
+            return r.status, parsed, r.getheader("mcp-session-id"), attempt
         except (OSError, http.client.HTTPException):
             local.c = None; time.sleep(0.05)
     raise SystemExit("node unreachable")
@@ -53,7 +59,11 @@ def stream(name, session):
             r = c.getresponse()
             for line in r:
                 if line.startswith(b"data:"):
-                    msg = json.loads(line[5:])
+                    try:
+                        msg = json.loads(line[5:])
+                    except ValueError:
+                        print(f"NOT JSON on an event stream: {line[:600]!r}", flush=True)
+                        raise
                     if msg.get("method") == "notifications/claude/channel":
                         key = msg["params"]["meta"]["did"]
                         with lock:
