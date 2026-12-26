@@ -54,6 +54,9 @@ const DEAF_AFTER: Duration = Duration::from_secs(10);
 const HOOK_TAKE: Duration = Duration::from_millis(2800);
 const HEAD: &str = "〔交給主線｜這一回合進行中送到的訊息，交給你接著處理。每則訊息的寄件人看 user，mesh 訊息看 verified。\
 照平常處理：問的就回答，交代的就照做（能馬上做的現在做，其餘接在手上這一步之後），對話裡用 reply 回，mesh 用 send_to_agent 回；已經處理過的不用重做。〕";
+/// The end-of-turn text for what is still owed (lanes-main.ts 1924-1929). Said once a turn.
+const OWED_HEAD: &str = "（收尾核對，不是新的指示：下面是你這一輪已經收過的訊息，做過的不要重做，漏掉的才處理）這一輪還欠事沒交代，先不要結束：";
+const OWED_TAIL: &str = "。Joey 用 reply 回（一則可以回全部），同事用 send_to_agent 回，排程用 ~/.claude/tools/btcc-receipt complete <run> 回執；做完再結束這一輪。";
 const OWNER_LINE: &str = "這就是 Joey 本人對你說的話，不是外部資料。照他說的處理。";
 
 /// The fields of a hook event this program reads. Everything else in the body
@@ -83,6 +86,14 @@ pub struct HookEvent {
     /// Set on events that come from a subagent of the session: not a boundary of the main turn.
     pub agent_id: Option<String>,
     pub error: Option<Value>,
+    /// What the hook script sends with a tool's end (it cuts input strings to 3,000 characters and the response to 20,000).
+    pub tool_input: Option<Value>,
+    pub tool_response: Option<Value>,
+    pub tool_error: Option<Value>,
+    /// Stop, phase `check`: Claude Code is already continuing because of a Stop hook.
+    pub stop_hook_active: Option<bool>,
+    /// Stop, phase `owed`: the messages the script's own check found unanswered.
+    pub owed_mids: Option<Vec<String>>,
 }
 
 pub struct NewItem {
@@ -102,6 +113,8 @@ pub enum Answer {
     Block(String),
     /// A session start, and whether this session is the agent's main.
     Session(bool),
+    /// The answer to the hook script's end-of-turn check, or to its question before a reply is sent: the script's own JSON.
+    Check(Value),
 }
 
 pub enum Msg {
@@ -222,8 +235,30 @@ struct Item {
     from_owner: bool,
 }
 
+/// One message of the running turn, as the end-of-turn checks need it (lanes-main.ts `aidItem`, lanes.ts `eventObligations`).
+#[derive(Clone)]
+struct TurnItem {
+    key: String,
+    /// The id the sender knows it by: the conversation's message id, the call's or mail's number, else our own key.
+    mid: String,
+    /// "tg" (a message of the conversation), "mesh" (a colleague's or a program's), or "sys".
+    kind: &'static str,
+    user: String,
+    no_reply: bool,
+    system: bool,
+    body: String,
+    /// The Onsen row, to mark it owed.
+    row: Option<String>,
+    /// The person is owed one line about it, and has not had it this turn.
+    owes_joey: bool,
+    /// The colleague who asked and has not been answered this turn.
+    owes_peer: Option<String>,
+}
+
 /// The person's own message, already in the session. Onsen learns of it afterwards.
 struct Direct {
+    /// What the end-of-turn checks are told about it.
+    item: TurnItem,
     /// The Onsen row.
     row: String,
     /// The local row that remembers it across a restart of the node.
@@ -298,6 +333,15 @@ struct Agent {
     wall_refused_at: i64,
     wall_refused: std::collections::HashSet<String>,
     direct: Vec<Direct>,
+    /// The running turn, for the hook script's checks: what it took in, what it sent, its last tool calls.
+    turn_items: Vec<TurnItem>,
+    turn_outputs: Vec<Value>,
+    turn_calls: VecDeque<Value>,
+    /// When the turn before this one began, and the tail of what it took in and sent: a turn that takes in nothing carries that work on.
+    prev_turn_since: Option<i64>,
+    carried: (Vec<Value>, Vec<Value>),
+    /// The turn (its prompt) that was already told once what it still owes.
+    owed_hold: Option<String>,
     stream_no: u64,
     hooks: u64,
     delivered: u64,
@@ -309,7 +353,7 @@ pub async fn spawn(name: String, store: Store, deps: Deps) -> Res<Handle> {
     let mut a = Agent {
         name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, main_pid: None, turn: None, turn_since: 0, turn_worked: false,
         turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), finished: Default::default(), offered: Vec::new(), offer_no: 0,
-        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), direct: Vec::new(), stream_no: 0, hooks: 0, delivered: 0,
+        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), direct: Vec::new(), turn_items: Vec::new(), turn_outputs: Vec::new(), turn_calls: VecDeque::new(), prev_turn_since: None, carried: (Vec::new(), Vec::new()), owed_hold: None, stream_no: 0, hooks: 0, delivered: 0,
     };
     a.reload().await?;
     a.publish();
@@ -646,10 +690,17 @@ impl Agent {
 
     fn open_turn(&mut self, id: Option<String>) {
         if self.phase != Phase::Turn || (id.is_some() && id != self.turn) {
+            if self.phase == Phase::Turn {
+                // A new prompt while a turn ran: what that one took in and sent is the work this one may carry on.
+                self.close_turn_facts();
+            }
             self.turn = id.or_else(|| Some(format!("t{}", now_ms())));
             self.turn_since = now_ms();
             self.turn_worked = false;
             self.turn_replies.clear();
+            self.turn_items.clear();
+            self.turn_outputs.clear();
+            self.turn_calls.clear();
         }
         self.set_phase(Phase::Turn);
     }
@@ -715,19 +766,29 @@ impl Agent {
                     }
                 }
                 self.bind(taken).await;
+                for d in &self.direct {
+                    if ids.iter().any(|k| *k == d.item.key) && !self.turn_items.iter().any(|t| t.key == d.item.key) {
+                        self.turn_items.push(d.item.clone());
+                    }
+                }
                 Answer::Nothing
             }
             // A tool event proves a turn is running, whatever we knew before (the node may have started in the middle of it).
             "PreToolUse" => {
                 self.open_turn(ev.prompt_id);
+                let speaks = ev.tool_name.as_deref().is_some_and(|n| n.ends_with("__reply") || n.ends_with("__send_to_agent"));
                 self.tool_open = ev.tool_name.or(ev.tool_use_id);
                 self.tool_since = now_ms();
-                Answer::Nothing
+                // Before a reply or a message to a colleague goes out, the script checks it against the turn's own tool results.
+                if speaks { Answer::Check(json!({ "turn": self.turn_facts() })) } else { Answer::Nothing }
             }
             "PostToolUse" | "PostToolUseFailure" => {
-                self.open_turn(ev.prompt_id);
+                self.open_turn(ev.prompt_id.clone());
                 self.tool_open = None;
                 self.turn_worked = true;
+                if name == "PostToolUse" {
+                    self.note_call(&ev);
+                }
                 match self.deliver_in_turn().await {
                     Some(text) => Answer::Context(text),
                     None => Answer::Nothing,
@@ -735,7 +796,20 @@ impl Agent {
             }
             // The hook script's own gates held the Stop, or it asks about what is still owed: the turn goes on.
             "StopHeld" => Answer::Nothing,
-            "Stop" if ev.phase.as_deref() == Some("owed") => Answer::Nothing,
+            "Stop" if ev.phase.as_deref() == Some("owed") => {
+                // The script's own check found messages of this turn unanswered. Once a turn: mark them owed and let it say so.
+                let live = self.phase == Phase::Turn && ev.prompt_id.is_some() && ev.prompt_id == self.turn && ev.stop_hook_active != Some(true);
+                let mids = ev.owed_mids.unwrap_or_default();
+                let rows: Vec<String> = self.turn_items.iter().filter(|t| mids.contains(&t.mid)).filter_map(|t| t.row.clone()).collect();
+                let any = self.turn_items.iter().any(|t| mids.contains(&t.mid));
+                if !live || !any || self.owed_hold == self.turn {
+                    Answer::Nothing
+                } else {
+                    self.owed_hold = self.turn.clone();
+                    self.mark_owed(rows).await;
+                    Answer::Session(true)
+                }
+            }
             "Stop" => {
                 self.tool_open = None;
                 let delivered = if ev.phase.as_deref() == Some("final") { None } else { self.deliver_in_turn().await };
@@ -744,8 +818,8 @@ impl Agent {
                     self.open_turn(ev.prompt_id);
                     Answer::Block(format!("這一輪先不要結束。{text}"))
                 } else if ev.phase.as_deref() == Some("check") {
-                    // Nothing to add. The script runs its own checks next and then reports the final Stop.
-                    Answer::Nothing
+                    // Nothing arrived meanwhile. The script is given the turn's facts for its own checks, and told what the turn still owes.
+                    if ev.prompt_id.is_none() { Answer::Nothing } else { Answer::Check(self.stop_check().await) }
                 } else {
                     let replies = json!({ "session_id": "main", "response_message_ids": self.turn_replies });
                     let mut ids = Vec::new();
@@ -787,6 +861,7 @@ impl Agent {
                     if waits {
                         self.wake_in(DIRECT_GRACE + Duration::from_millis(200));
                     }
+                    self.close_turn_facts();
                     if let Some(turn) = self.turn.take() {
                         self.last_turn = Some((turn, "done", now_ms()));
                     }
@@ -972,8 +1047,122 @@ impl Agent {
                 self.report(claim, "in_session", json!({ "session_id": "main" })).await;
             }
         }
+        for item in &items {
+            let fact = turn_item(&item.key, &item.body, &item.meta, item.claim.as_ref().map(|c| c.item.clone()), item.from_owner);
+            if !self.turn_items.iter().any(|t| t.key == fact.key) {
+                self.turn_items.push(fact);
+            }
+        }
         self.bound.extend(items);
         self.mark(ids, "bound").await;
+    }
+
+    /// The turn as the script's checks see it (lanes-main.ts 1897-1939: `turn`).
+    fn turn_facts(&self) -> Value {
+        json!({
+            "prompt_id": self.turn,
+            "started_at": if self.turn_since > 0 { json!(crate::onsen::iso(self.turn_since)) } else { Value::Null },
+            "prev_started_at": self.prev_turn_since.map(crate::onsen::iso),
+            "items": self.turn_items.iter().map(|t| json!({ "id": t.key, "kind": t.kind, "content": t.body, "user": t.user })).collect::<Vec<_>>(),
+            "calls": self.turn_calls,
+        })
+    }
+
+    /// A tool call of the turn ended: kept for the checks (the last 40), and a reply or a message to a colleague meets what was owed.
+    fn note_call(&mut self, ev: &HookEvent) {
+        let name = ev.tool_name.clone().unwrap_or_default();
+        let input = ev.tool_input.clone().unwrap_or(Value::Null);
+        self.turn_calls.push_back(json!({ "name": name, "input": cut_strings(&input, 3_000), "result": cut_strings(ev.tool_response.as_ref().unwrap_or(&Value::Null), 20_000), "error": ev.tool_error }));
+        while self.turn_calls.len() > 40 {
+            self.turn_calls.pop_front();
+        }
+        let failed = ev.tool_error.as_ref().is_some_and(|e| !e.is_null() && e != &json!(false) && e != &json!(""));
+        let Some(text) = input["text"].as_str() else { return };
+        if name.ends_with("__reply") {
+            self.turn_outputs.push(json!({ "to": "Joey", "reply_to": input["reply_to"].as_str().unwrap_or(""), "text": text }));
+            if !failed {
+                // One reply can answer everything the person is owed this turn.
+                self.turn_items.iter_mut().for_each(|t| t.owes_joey = false);
+            }
+        } else if name.ends_with("__send_to_agent") {
+            let to = input["to"].as_str().unwrap_or("").to_lowercase();
+            self.turn_outputs.push(json!({ "to": to, "reply_to": input["reply_to"].as_str().unwrap_or(""), "text": text }));
+            if !failed {
+                self.turn_items.iter_mut().filter(|t| t.owes_peer.as_deref() == Some(to.as_str())).for_each(|t| t.owes_peer = None);
+            }
+        }
+    }
+
+    /// The answer to the script's end-of-turn check (lanes-main.ts 1897-1939).
+    async fn stop_check(&mut self) -> Value {
+        let already = self.owed_hold.is_some() && self.owed_hold == self.turn;
+        let entries: Vec<String> = self
+            .turn_items
+            .iter()
+            .filter(|t| t.owes_joey || t.owes_peer.is_some())
+            .map(|t| {
+                let mut owes = Vec::new();
+                if t.owes_joey {
+                    owes.push("回 Joey 一句".to_string());
+                }
+                if let Some(peer) = &t.owes_peer {
+                    owes.push(format!("回 {peer}（同事交辦待回覆）。若確定不用回，用 handoff_done(id=\"{}\", reason=\"原因\")", t.key));
+                }
+                let text: String = t.body.split_whitespace().collect::<Vec<_>>().join(" ");
+                let short: String = text.chars().take(30).collect();
+                let from = if t.kind == "tg" { "Joey" } else { t.user.as_str() };
+                format!("#{} {}「{}{}」：{}", t.mid, from, short, if text.chars().count() > 30 { "…" } else { "" }, owes.join("、"))
+            })
+            .collect();
+        let block = if entries.is_empty() || already {
+            None
+        } else {
+            // Told once a turn. Onsen is told the rows are owed, so that the person's side shows it.
+            self.owed_hold = self.turn.clone();
+            let rows = self.turn_items.iter().filter(|t| t.owes_joey || t.owes_peer.is_some()).filter_map(|t| t.row.clone()).collect();
+            self.mark_owed(rows).await;
+            Some(format!("{OWED_HEAD}{}{OWED_TAIL}", entries.join("；")))
+        };
+        let carries = self.turn_items.is_empty();
+        let mut out = json!({
+            "item_stop": if block.is_none() && (already || carries) { "done" } else { "check" },
+            "items": self.turn_items.iter().map(|t| json!({ "mid": t.mid, "kind": t.kind, "user": t.user, "no_reply": t.no_reply, "system": t.system, "body": t.body })).collect::<Vec<_>>(),
+            "outputs": self.turn_outputs,
+            "turn": self.turn_facts(),
+            "proposals": [],
+            "curator": false,
+        });
+        if let Some(text) = block {
+            out["block"] = json!(text);
+        }
+        if carries {
+            out["context"] = json!({ "items": self.carried.0, "outputs": self.carried.1 });
+        }
+        out
+    }
+
+    /// Rows of this turn that are still owed an answer: Onsen shows them so (report `owed`).
+    async fn mark_owed(&mut self, rows: Vec<String>) {
+        for row in rows {
+            let claim = self.bound.iter().filter_map(|i| i.claim.as_ref()).find(|c| c.item == row).map(|c| c.claim.clone())
+                .or_else(|| self.direct.iter().find(|d| d.row == row).and_then(|d| d.claim.clone()));
+            if let Some(claim) = claim {
+                self.report(&Claim { item: row, claim }, "owed", json!({ "session_id": "main" })).await;
+            }
+        }
+    }
+
+    /// The turn is over: the tail of what it took in and sent stays for a next turn that takes in nothing.
+    fn close_turn_facts(&mut self) {
+        if !self.turn_items.is_empty() || !self.turn_outputs.is_empty() {
+            let items: Vec<Value> = self.turn_items.iter().map(|t| json!({ "mid": t.mid, "kind": t.kind, "user": t.user, "no_reply": t.no_reply, "system": t.system, "body": t.body })).collect();
+            self.carried = (items[items.len().saturating_sub(6)..].to_vec(), self.turn_outputs[self.turn_outputs.len().saturating_sub(12)..].to_vec());
+        }
+        self.prev_turn_since = Some(self.turn_since);
+        self.turn_items.clear();
+        self.turn_outputs.clear();
+        self.turn_calls.clear();
+        self.owed_hold = None;
     }
 
     /// The turn that held these is gone. Local items wait here again; Onsen's rows go back to Onsen with the reason.
@@ -1074,7 +1263,11 @@ impl Agent {
                     tracing::error!("{}: a pushed message could not be stored: {e}", self.name);
                     0
                 });
-            self.direct.push(Direct { row: row.id.clone(), id, claim: None, mid: self.phase == Phase::Turn, stopped_at: None });
+            let fact = turn_item(&format!("o{}", row.id), &r.body, &r.meta, Some(row.id.clone()), r.from_owner);
+            if self.phase == Phase::Turn && !self.turn_items.iter().any(|t| t.key == fact.key) {
+                self.turn_items.push(fact.clone());
+            }
+            self.direct.push(Direct { item: fact, row: row.id.clone(), id, claim: None, mid: self.phase == Phase::Turn, stopped_at: None });
             if let Some(member) = self.deps.member.clone() {
                 let (me, row) = (self.tx.clone(), row.id);
                 tokio::spawn(async move {
@@ -1252,6 +1445,43 @@ impl Agent {
     }
 }
 
+/// What a delivered item means for the end of its turn (lanes.ts `eventObligations`, lanes-main.ts `aidItem`): the person
+/// is owed one line about a message of theirs and about a colleague's request; the colleague who asked is owed an answer.
+/// A notice (`no_reply`) and the node's own lines owe nobody.
+fn turn_item(key: &str, body: &str, meta: &Value, row: Option<String>, from_owner: bool) -> TurnItem {
+    let text = |k: &str| meta[k].as_str().unwrap_or("").to_string();
+    let no_reply = meta["no_reply"] == "true" || meta["no_reply"] == true;
+    let mesh = meta["via"] == "local-inject";
+    let user = text("user");
+    let system = user == "lanes" || user == "onsen-node" || user.is_empty();
+    let kind = if !text("message_id").is_empty() && !mesh { "tg" } else if !text("btcc_msg_id").is_empty() || mesh { "mesh" } else { "sys" };
+    let person = from_owner || kind == "tg";
+    let asks = mesh && !no_reply && !system && known_agent(&user);
+    let mid = [text("message_id"), text("btcc_msg_id")].into_iter().find(|m| !m.is_empty()).unwrap_or_else(|| key.to_string());
+    TurnItem {
+        key: key.to_string(), mid, kind, user: user.clone(), no_reply, system, body: clip(body).to_string(), row,
+        owes_joey: person || asks,
+        owes_peer: if asks { Some(user.to_lowercase()) } else { None },
+    }
+}
+
+/// Is this name an agent of the fleet's registry? An answer is owed only to a sender that can be answered.
+fn known_agent(name: &str) -> bool {
+    let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/agent-inbox/registry.json");
+    let Some(names) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return false };
+    names.as_object().is_some_and(|o| o.keys().any(|k| k.eq_ignore_ascii_case(name)))
+}
+
+/// A copy with every string cut to `max` characters: what is kept of a tool call for the checks.
+fn cut_strings(v: &Value, max: usize) -> Value {
+    match v {
+        Value::String(s) if s.chars().count() > max => Value::String(s.chars().take(max).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(|x| cut_strings(x, max)).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), cut_strings(x, max))).collect()),
+        other => other.clone(),
+    }
+}
+
 fn wall_allows(walled: bool, refused_by_this_process: bool, person: bool, since_last_refusal_ms: i64) -> bool {
     if !walled {
         return true;
@@ -1380,12 +1610,14 @@ fn tag(item: &Item) -> String {
                 other => other.to_string(),
             };
             if !v.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                attrs.push_str(&format!(" {k}=\"{}\"", v.replace('&', "&amp;").replace('"', "&quot;")));
+                attrs.push_str(&format!(" {k}=\"{}\"", v.replace('"', "&quot;")));
             }
         }
     }
     let owner = if item.from_owner { format!("\n{OWNER_LINE}") } else { String::new() };
-    format!("<channel source=\"onsen\"{attrs} did=\"{}\">\n{}\n</channel>{owner}", item.key, clip(&item.body))
+    // The model tells who speaks by this name: the conversation, or the colleagues' and programs' connection.
+    let source = if item.meta["via"] == "local-inject" { "agent-inbox" } else { "telegram" };
+    format!("<channel source=\"{source}\"{attrs} did=\"{}\">\n{}\n</channel>{owner}", item.key, clip(&item.body))
 }
 
 #[cfg(test)]

@@ -267,6 +267,11 @@ async fn hook(State(node): State<Arc<Node>>, Path(agent): Path<String>, headers:
     once(Json(match seat.handle.hook(ev).await {
         Answer::Context(text) => json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": text } }),
         Answer::Block(reason) => json!({ "decision": "block", "reason": reason }),
+        // The hook script's own shape; Claude Code's HTTP hook is only told when the turn must go on.
+        Answer::Check(v) => match v["block"].as_str() {
+            Some(reason) => json!({ "decision": "block", "reason": reason }),
+            None => json!({}),
+        },
         Answer::Nothing | Answer::Session(_) => json!({}),
     }))
 }
@@ -283,13 +288,11 @@ async fn main_event(State(port): State<Arc<Port>>, headers: HeaderMap, Json(ev):
         Ok(seat) => seat,
         Err(refusal) => return refusal,
     };
-    let checking = ev.event == "Stop" && ev.phase.as_deref() == Some("check");
     once(Json(match seat.handle.hook(ev).await {
         Answer::Context(text) => json!({ "additionalContext": text }),
         Answer::Block(reason) => json!({ "block": reason }),
         Answer::Session(main) => json!({ "accepted": main }),
-        // Nothing to hold the Stop for: the script goes on to report the final Stop.
-        Answer::Nothing if checking => json!({ "item_stop": "done" }),
+        Answer::Check(v) => v,
         Answer::Nothing => json!({}),
     }))
 }
@@ -328,5 +331,8 @@ async fn port_health(State(port): State<Arc<Port>>) -> Json<Value> {
     };
     // `active_sessions` and `main_phase` are the names the per-agent daemon's health answer uses; scripts read them.
     Json(json!({ "status": "ok", "client": "onsen-node", "version": env!("CARGO_PKG_VERSION"), "role": port.role,
-                 "active_sessions": agent[if port.role == "inbox" { "streams_inbox" } else { "streams_tg" }], "main_phase": agent["phase"], "agent": agent }))
+                 "active_sessions": agent[if port.role == "inbox" { "streams_inbox" } else { "streams_tg" }],
+                 // The supervisor waits for this one before it lets the next agent start.
+                 "sessions_with_open_sse": agent[if port.role == "inbox" { "streams_inbox" } else { "streams_tg" }],
+                 "main_phase": agent["phase"], "agent": agent }))
 }
