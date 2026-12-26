@@ -43,6 +43,7 @@ import {
 } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { homedir } from 'node:os'
+import { tmuxTarget } from './tmux-target.ts'
 import { spawn } from 'node:child_process'
 
 // ---- env-var configuration -----------------------------------------------
@@ -103,11 +104,11 @@ async function tmuxSendKeys(text: string, tmuxName: string = TMUX_SESSION, clear
   // does nothing, and Escape also risks interrupting a running turn — so C-u
   // alone, on its own call. NOT used by /input (raw passthrough stays verbatim).
   if (clearFirst) {
-    await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'C-u'])
+    await runCommand(['tmux', 'send-keys', '-t', tmuxTarget(tmuxName), 'C-u'])
     await new Promise(r => setTimeout(r, 100))  // let the TUI apply the clear before typing
   }
   const { exitCode, stderr } = await runCommand(
-    ['tmux', 'send-keys', '-t', tmuxName, text, 'Enter'],
+    ['tmux', 'send-keys', '-t', tmuxTarget(tmuxName), text, 'Enter'],
   )
   if (exitCode !== 0) {
     throw new Error(`tmux send-keys failed (${exitCode}): ${stderr.trim().slice(0, 200)}`)
@@ -116,7 +117,7 @@ async function tmuxSendKeys(text: string, tmuxName: string = TMUX_SESSION, clear
 
 async function tmuxSendCtrlKey(key: string, tmuxName: string = TMUX_SESSION): Promise<void> {
   const { exitCode, stderr } = await runCommand(
-    ['tmux', 'send-keys', '-t', tmuxName, key],
+    ['tmux', 'send-keys', '-t', tmuxTarget(tmuxName), key],
   )
   if (exitCode !== 0) {
     throw new Error(`tmux send-keys failed (${exitCode}): ${stderr.trim().slice(0, 200)}`)
@@ -152,7 +153,7 @@ function statusYesNo(r: StatusRead, keyword?: RegExp): boolean {
 export const __wo168 = { statusRead, statusIdle, statusYesNo }
 async function tmuxCapturePane(tmuxName: string = TMUX_SESSION): Promise<string> {
   const { exitCode, stdout } = await runCommand(
-    ['tmux', 'capture-pane', '-t', tmuxName, '-p'],
+    ['tmux', 'capture-pane', '-t', tmuxTarget(tmuxName), '-p'],
   )
   if (exitCode !== 0) return ''
   return stdout
@@ -193,7 +194,7 @@ export function setLineAfterEcho(pane: string, full: string): string | null {
 export async function transcriptDirFor(tmuxName: string, explicitDir?: string): Promise<string | null> {
   if (explicitDir && existsSync(explicitDir)) return explicitDir
   if (!tmuxName) return null
-  const r = await runCommand(['tmux', 'display-message', '-p', '-t', `=${tmuxName}:`, '#{pane_current_path}'], 5000)
+  const r = await runCommand(['tmux', 'display-message', '-p', '-t', tmuxTarget(tmuxName), '#{pane_current_path}'], 5000)
   const cwd = r.exitCode === 0 ? r.stdout.trim() : ''
   if (!cwd) return null
   const dir = join(homedir(), '.claude', 'projects', cwd.replace(/[/.]/g, '-'))
@@ -610,7 +611,7 @@ async function runTuiSwitchCommand(opts: {
       // A leftover Yes/No confirm picker from an earlier wedged switch blocks
       // everything — dismiss it (Escape = "No, go back": safe, non-destructive).
       if (await isYesNoConfirmPickerOpen(tmuxName)) {
-        await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'Escape'])
+        await runCommand(['tmux', 'send-keys', '-t', tmuxTarget(tmuxName), 'Escape'])
         await new Promise(r => setTimeout(r, 500))
         continue
       }
@@ -777,7 +778,7 @@ async function runCodexGate(tmuxName: string, notify: (msg: string) => Promise<v
     let idleOk = false
     while (Date.now() - t0 < SWITCH_IDLE_WAIT_MS) {
       if (await isYesNoConfirmPickerOpen(tmuxName)) {
-        await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'Escape'])
+        await runCommand(['tmux', 'send-keys', '-t', tmuxTarget(tmuxName), 'Escape'])
         await new Promise(r => setTimeout(r, 500))
         continue
       }
@@ -1105,7 +1106,7 @@ export async function forwardSharedTuiSlash(
 async function restartClaudeTUI(): Promise<void> {
   // Step 1: kill tmux session — this triggers wrapper's "session does
   // not exist" branch and forces start_claude on next monitor tick.
-  const killResult = await runCommand(['tmux', 'kill-session', '-t', TMUX_SESSION])
+  const killResult = await runCommand(['tmux', 'kill-session', '-t', tmuxTarget(TMUX_SESSION, 'session')])
   // killResult.exitCode != 0 may just mean session was already gone — proceed regardless.
 
   if (!WRAPPER_LABEL) {
@@ -1128,7 +1129,7 @@ async function restartClaudeTUI(): Promise<void> {
  *  `claude-financial-assist`; tmux 3.6a needs the trailing `:` for pane targets).
  *  Empty when the session is gone. */
 export async function ownClaudePids(tmuxName: string): Promise<string[]> {
-  const panes = await runCommand(['tmux', 'list-panes', '-t', `=${tmuxName}:`, '-F', '#{pane_pid}'], 5000)
+  const panes = await runCommand(['tmux', 'list-panes', '-t', tmuxTarget(tmuxName), '-F', '#{pane_pid}'], 5000)
   if (panes.exitCode !== 0) return []
   const panePids = new Set(panes.stdout.split('\n').map((s) => s.trim()).filter(Boolean))
   // One process-table read instead of `pgrep -P`: macOS pgrep silently drops its own
@@ -1349,9 +1350,9 @@ export async function resumePickerInlineSwitch(pickerIdx: number, tmuxOverride?:
 
   // Proactive cleanup — Escape + Ctrl-C instead of fragile busy-detection.
   // See telegram-http variant for full rationale (msg 1572).
-  await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'Escape'])
+  await runCommand(['tmux', 'send-keys', '-t', tmuxTarget(tmuxName), 'Escape'])
   await new Promise(r => setTimeout(r, 200))
-  await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'C-c'])
+  await runCommand(['tmux', 'send-keys', '-t', tmuxTarget(tmuxName), 'C-c'])
   await new Promise(r => setTimeout(r, 600))
 
   await tmuxSendKeys('/resume', tmuxName)
@@ -1362,22 +1363,22 @@ export async function resumePickerInlineSwitch(pickerIdx: number, tmuxOverride?:
     if (await isPickerOpen(tmuxName)) { pickerOk = true; break }
   }
   if (!pickerOk) {
-    await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'Escape'])
+    await runCommand(['tmux', 'send-keys', '-t', tmuxTarget(tmuxName), 'Escape'])
     throw new Error('picker failed to open after /resume (3s timeout) — Escape sent for safety')
   }
 
   for (let i = 0; i < pickerIdx; i++) {
-    await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'Down'])
+    await runCommand(['tmux', 'send-keys', '-t', tmuxTarget(tmuxName), 'Down'])
     await new Promise(r => setTimeout(r, 100))
   }
   await new Promise(r => setTimeout(r, 200))
-  await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'Enter'])
+  await runCommand(['tmux', 'send-keys', '-t', tmuxTarget(tmuxName), 'Enter'])
 
   for (let attempt = 0; attempt < 4; attempt++) {
     await new Promise(r => setTimeout(r, 500))
     if (!(await isPickerOpen(tmuxName))) return
   }
-  await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'Escape'])
+  await runCommand(['tmux', 'send-keys', '-t', tmuxTarget(tmuxName), 'Escape'])
   throw new Error(
     'picker still open 2s after Enter — sent Escape for cleanup. Resume may have not completed.'
   )

@@ -30,6 +30,7 @@
 //   ask/<id>.json each question sent to Joey (survives a daemon restart: the tap still works).
 //   calls/        one empty file per model call (machine-wide budget).
 
+import { tmuxTarget } from './tmux-target.ts'
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import {
@@ -395,23 +396,23 @@ function run(argv: string[], timeoutMs = 8000): Promise<{ code: number; out: str
 // canary) and may do the same to non-ASCII screen text.
 export const realTmux: Tmux = {
   async capture(t, scrollback) {
-    const r = await run(['tmux', '-u', 'capture-pane', '-p', ...(scrollback ? ['-S', `-${scrollback}`] : []), '-t', t])
+    const r = await run(['tmux', '-u', 'capture-pane', '-p', ...(scrollback ? ['-S', `-${scrollback}`] : []), '-t', tmuxTarget(t)])
     return r.code === 0 ? r.out : null
   },
   async info(t) {
-    const r = await run(['tmux', '-u', 'display-message', '-p', '-t', t, '#{pane_current_command}\t#{pane_in_mode}\t#{pane_current_path}'])
+    const r = await run(['tmux', '-u', 'display-message', '-p', '-t', tmuxTarget(t), '#{pane_current_command}\t#{pane_in_mode}\t#{pane_current_path}'])
     const p = r.out.replace(/\n$/, '').split('\t')
     if (r.code !== 0 || p.length !== 3) return null
     return { cmd: p[0], inMode: p[1] === '1', path: p[2] }
   },
   async clientActivity(t) {
-    const r = await run(['tmux', '-u', 'list-clients', '-t', t, '-F', '#{client_activity}'])
+    const r = await run(['tmux', '-u', 'list-clients', '-t', tmuxTarget(t, 'session'), '-F', '#{client_activity}'])
     const ts = r.out.split('\n').map(x => parseInt(x, 10)).filter(n => n > 0)
     return r.code === 0 && ts.length ? Math.max(...ts) * 1000 : null
   },
-  async sendKey(t, key) { await run(['tmux', '-u', 'send-keys', '-t', t, key]) },
-  async sendText(t, text) { await run(['tmux', '-u', 'send-keys', '-t', t, '-l', text]) },
-  async cancelMode(t) { await run(['tmux', '-u', 'send-keys', '-t', t, '-X', 'cancel']) },
+  async sendKey(t, key) { await run(['tmux', '-u', 'send-keys', '-t', tmuxTarget(t), key]) },
+  async sendText(t, text) { await run(['tmux', '-u', 'send-keys', '-t', tmuxTarget(t), '-l', text]) },
+  async cancelMode(t) { await run(['tmux', '-u', 'send-keys', '-t', tmuxTarget(t), '-X', 'cancel']) },
 }
 
 // ---------------------------------------------------------------- evidence bundle (port of collect.py build)

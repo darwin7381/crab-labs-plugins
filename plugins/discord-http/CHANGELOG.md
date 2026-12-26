@@ -1,3 +1,7 @@
+## 1.59.72 — 2026-12-26
+
+- Match tmux session names exactly so a missing session cannot redirect reads, input or shutdown to a longer name.
+
 ## 1.14.7 — 2026-12-22
 
 - The daemon holds a kernel lock on its local `STATE_DIR` until exit, using an exclusive SQLite transaction on `bot.lock.guard` and `bot.lock.flock` where flock is available. Stop the old daemon completely before upgrading or rolling back.

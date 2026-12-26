@@ -780,7 +780,7 @@ test("Joey's DM /stop without from_kind interrupts the session once", async () =
   const row = d.f.add('/stop', 'message', { from: 'joey', from_kind: undefined })
   await waitFor(() => row.state === 'completed')
   expect(d.f.calls.filter(c => c.path === '/v1/members/joey')).toHaveLength(1)
-  expect(readFileSync(join(d.root, 'tmux-calls'), 'utf8').split('\n').filter(l => l.endsWith(' C-c'))).toEqual(['send-keys -t test-pane C-c'])
+  expect(readFileSync(join(d.root, 'tmux-calls'), 'utf8').split('\n').filter(l => l.endsWith(' C-c'))).toEqual(['send-keys -t =test-pane: C-c'])
   expect(d.journal().filter(r => r.notif?.params?.content === '/stop')).toHaveLength(0)
 })
 

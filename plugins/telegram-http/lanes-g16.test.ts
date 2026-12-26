@@ -168,7 +168,7 @@ test('WO-204: the connector key dismisses the limit menu without another refusal
   writeFileSync(join(dir, 'wait-selected'), LIMIT_PANE(SAFE))
   writeFileSync(join(dir, 'prompt'), NORMAL)
   script('tmux', `cd "$(dirname "$0")" || exit 1
-[ "$3" = wo204-pane ] || exit 1
+[ "$3" = "=wo204-pane:" ] || exit 1
 case "$1:$4" in
   capture-pane:-p) cat screen ;;
   send-keys:Up) echo Up >> keys; [ -f ignore-up ] || cp wait-selected screen ;;
