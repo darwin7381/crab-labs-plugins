@@ -44,6 +44,8 @@ const STREAM_READY: Duration = Duration::from_millis(2500);
 const ACCOUNT_WALL: [&str; 6] = ["rate_limit", "billing_error", "account_on_hold", "authentication_failed", "oauth_org_not_allowed", "cloud_credential_error"];
 /// Under a usage wall a fresh item that is not the person's may measure the account once in this long after the last refusal (usage-wall.ts:19-21).
 const WALL_PACE: Duration = Duration::from_secs(60);
+/// How long after a turn's end a message pushed during it counts as read in it, when no turn follows.
+const DIRECT_GRACE: Duration = Duration::from_secs(5);
 /// The keeper's state file is believed only while it is this fresh (usage-wall.ts `FRESH_MS`).
 const WALL_FILE_FRESH_MS: i64 = 180_000;
 /// A session that still calls tools this long after it was first seen without an event stream has lost the stream for good.
@@ -112,6 +114,8 @@ pub enum Msg {
     StreamOpen(&'static str, String, oneshot::Sender<mpsc::Receiver<Value>>),
     StreamClosed(String, u64),
     Deaf(&'static str, String, oneshot::Sender<bool>),
+    /// Onsen gave the claim on a row that was pushed into the session before asking.
+    Claimed(String, String),
     OfferExpired(u64),
     Wake,
     /// The process is being replaced: every stream is ended so that its connection closes. Claude Code connects again at once.
@@ -218,6 +222,20 @@ struct Item {
     from_owner: bool,
 }
 
+/// The person's own message, already in the session. Onsen learns of it afterwards.
+struct Direct {
+    /// The Onsen row.
+    row: String,
+    /// The local row that remembers it across a restart of the node.
+    id: i64,
+    /// The claim, once Onsen has given it.
+    claim: Option<String>,
+    /// Pushed while a turn was running: it is read in that turn, or it opens the next one.
+    mid: bool,
+    /// When the turn that was running at the push ended.
+    stopped_at: Option<i64>,
+}
+
 struct Waiting {
     row: Row,
     r: Rendered,
@@ -279,6 +297,7 @@ struct Agent {
     wall_since: Option<i64>,
     wall_refused_at: i64,
     wall_refused: std::collections::HashSet<String>,
+    direct: Vec<Direct>,
     stream_no: u64,
     hooks: u64,
     delivered: u64,
@@ -290,7 +309,7 @@ pub async fn spawn(name: String, store: Store, deps: Deps) -> Res<Handle> {
     let mut a = Agent {
         name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, main_pid: None, turn: None, turn_since: 0, turn_worked: false,
         turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), finished: Default::default(), offered: Vec::new(), offer_no: 0,
-        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), stream_no: 0, hooks: 0, delivered: 0,
+        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), direct: Vec::new(), stream_no: 0, hooks: 0, delivered: 0,
     };
     a.reload().await?;
     a.publish();
@@ -342,6 +361,12 @@ impl Agent {
             .store
             .call(move |c| {
                 c.execute("DELETE FROM finished WHERE at < ?1", [now_ms() - 7 * 86_400_000])?;
+                // What was pushed straight into the session before this process started was received there: it is not pushed again.
+                c.execute(
+                    "INSERT OR REPLACE INTO finished(agent, item, at) SELECT agent, onsen_item, ?2 FROM item WHERE agent = ?1 AND state = 'direct' AND onsen_item IS NOT NULL",
+                    rusqlite::params![name, now_ms()],
+                )?;
+                c.execute("UPDATE item SET state = 'done' WHERE agent = ?1 AND state = 'direct'", [&name])?;
                 let mut q = c.prepare("SELECT item FROM finished WHERE agent = ?1 ORDER BY at DESC LIMIT 5000")?;
                 let rows = q.query_map([&name], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
                 Ok(rows)
@@ -387,7 +412,7 @@ impl Agent {
             tool: self.tool_open.clone(),
             tool_since: self.tool_since,
             last_turn: self.last_turn.clone(),
-            held: self.offered.iter().chain(&self.bound).filter_map(|i| i.claim.as_ref().map(|c| c.item.clone())).collect(),
+            held: self.offered.iter().chain(&self.bound).filter_map(|i| i.claim.as_ref().map(|c| c.item.clone())).chain(self.direct.iter().filter(|d| d.claim.is_some()).map(|d| d.row.clone())).collect(),
             pending: self.queued.len() + self.waiting.len(),
             // The conversation's connection is the one that says a session is there to be woken.
             stream: self.streams.values().any(|s| s.2 != "inbox"),
@@ -423,7 +448,7 @@ impl Agent {
                 }
                 for row in rows {
                     // A row this node holds is not waiting, whatever an older listing says.
-                    if self.offered.iter().chain(&self.bound).any(|i| i.claim.as_ref().is_some_and(|c| c.item == row.id)) {
+                    if self.offered.iter().chain(&self.bound).any(|i| i.claim.as_ref().is_some_and(|c| c.item == row.id)) || self.direct.iter().any(|d| d.row == row.id) {
                         continue;
                     }
                     let r = render(&row, self.deps.owner.as_deref());
@@ -474,6 +499,20 @@ impl Agent {
                     deaf
                 };
                 let _ = reply.send(deaf);
+            }
+            Msg::Claimed(row, claim) => {
+                let claimed = Claim { item: row.clone(), claim };
+                if let Some(d) = self.direct.iter_mut().find(|d| d.row == row) {
+                    d.claim = Some(claimed.claim.clone());
+                    self.report(&claimed, "in_session", json!({ "session_id": "main" })).await;
+                    self.publish();
+                } else if self.finished.contains(&row) {
+                    // Its turn ended before Onsen answered.
+                    self.report(&claimed, "completed", json!({ "session_id": "main" })).await;
+                } else {
+                    // The session that had it is gone or was refused: Onsen offers the row again.
+                    self.report(&claimed, "not_taken", json!({})).await;
+                }
             }
             Msg::OfferExpired(no) => {
                 if no == self.offer_no && !self.offered.is_empty() {
@@ -636,6 +675,7 @@ impl Agent {
             "SessionStart" => {
                 // A new session knows nothing of the old turn: what it held is delivered again.
                 self.give_back("cut").await;
+                self.drop_direct("cut").await;
                 self.session = ev.session_id;
                 self.turn = None;
                 self.tool_open = None;
@@ -731,6 +771,22 @@ impl Agent {
                         }
                     }
                     self.mark(ids, "done").await;
+                    // The person's messages pushed straight in. One pushed before this turn began was its prompt: done. One
+                    // pushed while it ran was read in it or opens the next turn: it is done at that turn's end, or a little
+                    // after this one if no turn follows.
+                    let mut waits = false;
+                    for mut d in std::mem::take(&mut self.direct) {
+                        if d.mid && d.stopped_at.is_none() {
+                            d.stopped_at = Some(now_ms());
+                            waits = true;
+                            self.direct.push(d);
+                        } else {
+                            self.finish_direct(d, replies.clone()).await;
+                        }
+                    }
+                    if waits {
+                        self.wake_in(DIRECT_GRACE + Duration::from_millis(200));
+                    }
                     if let Some(turn) = self.turn.take() {
                         self.last_turn = Some((turn, "done", now_ms()));
                     }
@@ -749,11 +805,14 @@ impl Agent {
                 if ACCOUNT_WALL.contains(&error.as_str()) {
                     // The rows this process refused wait for another process or for the wall to end; they are not typed in again and again.
                     self.wall_refused.extend(self.bound.iter().filter_map(|i| i.claim.as_ref().map(|c| c.item.clone())));
+                    self.wall_refused.extend(self.direct.iter().map(|d| d.row.clone()));
                     self.give_back("usage_limit").await;
+                    self.drop_direct("usage_limit").await;
                     self.wall_since = self.wall_since.or(Some(now_ms()));
                     self.wall_refused_at = now_ms();
                 } else {
                     self.give_back("cut").await;
+                    self.drop_direct("cut").await;
                 }
                 if let Some(turn) = self.turn.take() {
                     self.last_turn = Some((turn, "failed", now_ms()));
@@ -943,6 +1002,124 @@ impl Agent {
         self.mark(ids, "queued").await;
     }
 
+    /// The person's own message goes into the session the moment its connection can carry it (Joey, 2026-12-26, TG
+    /// 10507/10508): whatever the turn is doing (Claude Code queues what arrives while it works), without claiming it from
+    /// Onsen first, without waiting for earlier reports to go out, and whether or not the session looks stuck. Onsen is
+    /// told afterwards. What stays: the connection has to be there and ready, and a row this very process refused at a
+    /// usage wall is not typed in again.
+    async fn push_persons(&mut self) {
+        // One pushed while a turn ran, whose turn ended and no turn followed: it was read in that turn.
+        if self.phase != Phase::Turn {
+            let now = now_ms();
+            for d in std::mem::take(&mut self.direct) {
+                if d.stopped_at.is_some_and(|t| now - t >= DIRECT_GRACE.as_millis() as i64) {
+                    self.finish_direct(d, json!({ "session_id": "main" })).await;
+                } else {
+                    self.direct.push(d);
+                }
+            }
+        }
+        let Some(stream) = self.ready("tg") else { return };
+        let mut at = 0;
+        while at < self.waiting.len() {
+            let w = &self.waiting[at];
+            let person = w.r.from_owner || w.row.kind == "message";
+            if !person || self.wall_refused.contains(&w.row.id) || self.direct.iter().any(|d| d.row == w.row.id) {
+                at += 1;
+                continue;
+            }
+            let Waiting { row, mut r } = self.waiting.remove(at);
+            if let (Some(member), Some(dir)) = (self.deps.member.clone(), self.deps.files.clone()) {
+                // A picture is fetched now, briefly, so that the model gets a path it can read. One that does not come in time stays an attachment id.
+                for (n, file) in std::mem::take(&mut r.photos) {
+                    let fetched = save(&member, &dir, &row.id, &n, &file, Duration::from_secs(2)).await;
+                    if let Some(meta) = r.meta.as_object_mut() {
+                        match fetched {
+                            Ok(path) => {
+                                meta.insert(format!("image_path{n}"), json!(path));
+                                for key in ["attachment_file_id", "attachment_kind", "attachment_name", "attachment_mime", "attachment_size"] {
+                                    meta.remove(&format!("{key}{n}"));
+                                }
+                            }
+                            Err(why) => {
+                                meta.insert(format!("image_error{n}"), json!(why));
+                            }
+                        }
+                    }
+                }
+            }
+            let key = format!("o{}", row.id);
+            let mut meta = r.meta.as_object().cloned().unwrap_or_default();
+            meta.insert("did".into(), json!(key));
+            let note = json!({ "jsonrpc": "2.0", "method": "notifications/claude/channel", "params": { "content": clip(&r.body), "meta": meta } });
+            if stream.try_send(note).is_err() {
+                // The stream went away under us: the row stays for the next one.
+                self.waiting.insert(at, Waiting { row, r });
+                return;
+            }
+            self.delivered += 1;
+            let stored = (self.name.clone(), key, row.kind.clone(), r.body.clone(), r.meta.to_string(), row.id.clone(), r.from_owner);
+            let id = self
+                .store
+                .call(move |c| {
+                    c.execute(
+                        "INSERT INTO item(agent, key, kind, body, meta, state, queued_at, onsen_item, claim, from_owner) VALUES (?1, ?2, ?3, ?4, ?5, 'direct', ?6, ?7, NULL, ?8)
+                         ON CONFLICT(agent, key) DO UPDATE SET body = ?4, meta = ?5, state = 'direct', queued_at = ?6, claim = NULL",
+                        rusqlite::params![stored.0, stored.1, stored.2, stored.3, stored.4, now_ms(), stored.5, stored.6],
+                    )?;
+                    c.query_row("SELECT id FROM item WHERE agent = ?1 AND key = ?2", rusqlite::params![stored.0, stored.1], |r| r.get::<_, i64>(0))
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::error!("{}: a pushed message could not be stored: {e}", self.name);
+                    0
+                });
+            self.direct.push(Direct { row: row.id.clone(), id, claim: None, mid: self.phase == Phase::Turn, stopped_at: None });
+            if let Some(member) = self.deps.member.clone() {
+                let (me, row) = (self.tx.clone(), row.id);
+                tokio::spawn(async move {
+                    // Onsen is told for as long as it takes: the message is already where it belongs.
+                    let mut wait = 1;
+                    for _ in 0..40 {
+                        if let Some(t) = member.take(std::slice::from_ref(&row), Duration::from_secs(5)).await.pop() {
+                            let _ = me.send(Msg::Claimed(row, t.claim)).await;
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        wait = (wait * 2).min(30);
+                    }
+                });
+            }
+        }
+    }
+
+    /// The turn that read a directly pushed message ended well.
+    async fn finish_direct(&mut self, d: Direct, replies: Value) {
+        if let Some(claim) = &d.claim {
+            self.report(&Claim { item: d.row.clone(), claim: claim.clone() }, "completed", replies).await;
+        }
+        self.finished.insert(d.row.clone());
+        let (agent, row) = (self.name.clone(), d.row);
+        let r = self.store.call(move |c| c.execute("INSERT OR REPLACE INTO finished(agent, item, at) VALUES (?1, ?2, ?3)", rusqlite::params![agent, row, now_ms()])).await;
+        if let Err(e) = r {
+            tracing::error!("{}: a finished row could not be stored: {e}", self.name);
+        }
+        self.mark(vec![d.id], "done").await;
+    }
+
+    /// The session that had the directly pushed messages is gone, or its account refused the turn: Onsen offers them again.
+    async fn drop_direct(&mut self, why: &'static str) {
+        let mut ids = Vec::new();
+        for d in std::mem::take(&mut self.direct) {
+            if let Some(claim) = &d.claim {
+                let extra = if why == "usage_limit" { json!({ "retry_after": null }) } else { json!({ "half_done": self.turn_worked }) };
+                self.report(&Claim { item: d.row.clone(), claim: claim.clone() }, why, extra).await;
+            }
+            ids.push(d.id);
+        }
+        self.mark(ids, "done").await;
+    }
+
     /// Under a usage wall (lanes-main.ts `wallAllows`, `personNow`): the person's own message goes into the session at
     /// once, whatever the wall says, with no pace and no waiting (Joey, 12-12: 「額度上限禁止擋我打字給他們的路」). A row this
     /// very process already refused waits for another process or for the wall's end. Anything else that is fresh may
@@ -983,6 +1160,7 @@ impl Agent {
 
     /// Idle with something waiting: start a turn with the oldest item. The rest follows at the turn's first boundary.
     async fn pump(&mut self) {
+        self.push_persons().await;
         if self.phase == Phase::Unknown && !self.probed && !self.streams.is_empty() {
             self.probed = true;
             self.learn_phase().await;
