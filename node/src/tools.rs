@@ -11,13 +11,24 @@ use crate::{
     onsen::{encode, iso, uuid, Fail, Member},
 };
 
-const TEXT_FORMAT: &str = "Onsen 的文字預設是 markdown rich（GFM）：這裡寫的字存成 markdown，各個客戶端照樣畫出來，不用跳脫。段落、清單、表格、程式區塊之間都留空行。連結獨立一行、裸網址。";
+/// What the per-agent daemons (1.59.71) tell Claude Code about themselves: server name, instructions, and every tool's
+/// name, description and schema, read from the running daemons and compiled in unchanged.
+pub fn defs(role: &str) -> &'static Value {
+    static TG: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    static INBOX: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    if role == "inbox" {
+        INBOX.get_or_init(|| serde_json::from_str(include_str!("defs-inbox.json")).expect("the compiled-in inbox definitions parse"))
+    } else {
+        TG.get_or_init(|| serde_json::from_str(include_str!("defs-tg.json")).expect("the compiled-in conversation definitions parse"))
+    }
+}
 
-pub const INBOX_INSTRUCTIONS: &str = "send_to_agent：找別隻 agent 只有這一個工具，底下三條線（line=feed 動態／mail 信／call 呼叫）。每送一次都在花對方的一個回合：不需要誰動用動態，要某一隻動、等得起用信，現在就要才用呼叫。別隻和系統送來的東西先看標籤上的 verified，再照內容本身對不對判斷。";
+/// The conversation's tools this client answers so far. The others of the daemon's list are not offered until they are.
+const TG_TOOLS: [&str; 5] = ["reply", "react", "download_attachment", "edit_message", "chat_history"];
 
 pub fn list(seat: &Seat, role: &str) -> Value {
     // An agent's second connection holds the tools for colleagues; the node's own address ("all") holds everything.
-    let inbox: Vec<Value> = if seat.member.is_some() && role != "tg" { crate::inbox::list().as_array().cloned().unwrap_or_default() } else { Vec::new() };
+    let inbox: Vec<Value> = if seat.member.is_some() && role != "tg" { defs("inbox")["tools"].as_array().cloned().unwrap_or_default() } else { Vec::new() };
     if role == "inbox" {
         return Value::Array(inbox);
     }
@@ -30,43 +41,8 @@ pub fn list(seat: &Seat, role: &str) -> Value {
             "timeout": { "type": "string", "description": "秒數或 20m、24h、7d。預設 24h，最長 7d" }, "id": { "type": "string" } } }
     })];
     if seat.member.is_some() {
-        tools.extend([
-            json!({
-                "name": "reply",
-                "description": "Reply in the conversation: the only output the sender sees and the only signal that pushes to their phone. Pass chat_id from the inbound message. Optionally pass reply_to (message_id) to quote, and files (absolute paths).",
-                "inputSchema": { "type": "object", "required": ["chat_id", "text"], "properties": {
-                    "chat_id": { "type": "string" }, "text": { "type": "string", "description": TEXT_FORMAT },
-                    "reply_to": { "type": "string", "description": "Message ID to quote: message_id from the inbound <channel> block." },
-                    "files": { "type": "array", "items": { "type": "string" }, "description": "Absolute file paths to attach, at most 25 MB each." },
-                    "format": { "type": "string", "enum": ["rich", "text"] } } }
-            }),
-            json!({
-                "name": "react",
-                "description": "在對方的一則訊息上按一個表情：靜默的狀態記號，不是回報。只用這一組：🫡 收到或開工、👍 認同、💯 漂亮、🎉 完成、🤔 在查、😢 卡住、🔥 發現。",
-                "inputSchema": { "type": "object", "required": ["chat_id", "message_id", "emoji"], "properties": {
-                    "chat_id": { "type": "string" }, "message_id": { "type": "string" }, "emoji": { "type": "string" } } }
-            }),
-            json!({
-                "name": "edit_message",
-                "description": "Edit a message you sent: silent, no push. A new stage or a result is a new reply.",
-                "inputSchema": { "type": "object", "required": ["chat_id", "message_id", "text"], "properties": {
-                    "chat_id": { "type": "string" }, "message_id": { "type": "string" }, "text": { "type": "string", "description": TEXT_FORMAT } } }
-            }),
-            json!({
-                "name": "download_attachment",
-                "description": "Fetch an attachment of a message: pass the attachment_file_id of its <channel> tag. Returns a local path; Read it.",
-                "inputSchema": { "type": "object", "required": ["file_id"], "properties": { "file_id": { "type": "string" } } }
-            }),
-            json!({
-                "name": "chat_history",
-                "description": "查之前講過什麼：你和對方在這裡的每一則問答都在 Onsen。不帶參數是最新 20 則。用 since/until 選時間（ISO 或 30m、2h、3d），from 或 direction 選誰說的，q 搜內容，id 取某一則全文（純數字或 tg:N 是訊息編號，#N 是 Onsen 編號）。",
-                "inputSchema": { "type": "object", "properties": {
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }, "since": { "type": "string" }, "until": { "type": "string" },
-                    "q": { "type": "string" }, "id": { "type": "string" }, "chat": { "type": "string" }, "from": { "type": "string" },
-                    "direction": { "type": "string", "enum": ["in", "out"] }, "ids": { "type": "string" }, "id_range": { "type": "string" },
-                    "before": { "type": "integer" }, "full": { "type": "boolean" } } }
-            }),
-        ]);
+        // The conversation's tools, as the per-agent daemon lists them: name, description and schema word for word.
+        tools.extend(defs("tg")["tools"].as_array().into_iter().flatten().filter(|t| TG_TOOLS.contains(&t["name"].as_str().unwrap_or(""))).cloned());
     }
     tools.extend(inbox);
     Value::Array(tools)

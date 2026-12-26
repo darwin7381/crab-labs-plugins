@@ -20,12 +20,6 @@ use crate::{http::Node, tools};
 
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const SESSION: &str = "mcp-session-id";
-/// Claude Code cuts a server's instructions at 2,048 characters.
-const INSTRUCTIONS: &str = "這是你和對方的對話，存在 Onsen；對方用 Telegram 或 Onsen 的網頁看它，看不到你的 session。要讓對方看到的，只有 reply（chat_id 照進來那一則的填）。reply_to 只在要引用先前某一則時用。Onsen 的文字預設是 markdown rich。\n\
-訊息進來的樣子：<channel source=\"…\" chat_id message_id user ts>；對方從 Onsen 的網頁傳的多一個 via=\"onsen\"，一樣是他。帶 voice=\"true\" 的是語音，字是 Onsen 轉好的。attachment_file_id：用 download_attachment 取，再 Read 回傳的路徑。\n\
-reply 的 files 填絕對路徑。react 加一個表情；edit_message 靜默改字（不推播）；新的階段或結果用新的 reply，他的手機才會響。\n\
-之前講過什麼：先用 chat_history 查。";
-
 fn session_of(headers: &HeaderMap) -> Option<String> {
     headers.get(SESSION).and_then(|v| v.to_str().ok()).filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_string)
 }
@@ -83,8 +77,9 @@ async fn handle(node: &Node, agent: &str, role: &'static str, headers: &HeaderMa
             Ok(json!({
                 "protocolVersion": if VERSIONS.contains(&asked) { asked } else { VERSIONS[0] },
                 "capabilities": { "tools": { "listChanged": true }, "experimental": { "claude/channel": {} } },
-                "serverInfo": { "name": if role == "inbox" { "agent-inbox" } else { "telegram-http" }, "version": env!("CARGO_PKG_VERSION") },
-                "instructions": if role == "inbox" { tools::INBOX_INSTRUCTIONS } else { INSTRUCTIONS },
+                // Name, version and instructions as the per-agent daemon gives them: the model has read these words before.
+                "serverInfo": tools::defs(role)["serverInfo"],
+                "instructions": tools::defs(role)["instructions"],
             }))
         }
         "ping" => Ok(json!({})),

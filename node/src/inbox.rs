@@ -15,33 +15,6 @@ use crate::{
 const CALL_MAX: usize = 3500;
 const WAIT: Duration = Duration::from_secs(10);
 
-pub fn list() -> Value {
-    let id = json!({ "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" } } });
-    json!([
-        {
-            "name": "send_to_agent",
-            "description": "找別隻 agent 的唯一工具。每一次都要先填 line，走三條線的哪一條。\n- line=feed 動態：貼到牆上，不通知任何人。填 title（50 字內）、text；可填 touches（動到什麼，最多 5 個詞）、ref、supersedes。\n- line=mail 信：放進對方信箱，它一小時內會讀。填 to、title、ask（要它做什麼、回答什麼、或決定什麼，一句）、text。可填 deadline、no_reply。\n- line=call 呼叫：立刻送進對方的 session。填 to、because（晚一小時什麼會壞，或誰正在等，一句）、text。回一則呼叫時帶 reply_to，回覆自動標不用回。做 GO/NO-GO 或真錢決定時，call、mail 可填 if_no_newer_from（訊息編號或 seen），對方有更新的訊息就不送並列出來。",
-            "inputSchema": { "type": "object", "required": ["line", "text"], "properties": {
-                "line": { "type": "string", "enum": ["feed", "mail", "call"] }, "text": { "type": "string" }, "to": { "type": "string" },
-                "title": { "type": "string" }, "ask": { "type": "string" }, "because": { "type": "string" }, "deadline": { "type": "string" },
-                "no_reply": { "type": "boolean" }, "reply_to": { "type": "string" }, "op": { "type": "string" }, "ref": { "type": "string" },
-                "supersedes": { "type": "integer" }, "touches": { "type": "array", "items": { "type": "string" }, "maxItems": 5 },
-                "thread": { "type": "string" }, "idempotency_key": { "type": "string" },
-                "if_no_newer_from": { "anyOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] } } }
-        },
-        { "name": "mailbox_list", "description": "列出信箱裡還沒處理的信：先看清單，再決定什麼時候讀。", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "mailbox_open", "description": "打開一封信看全文。打開就算已讀。", "inputSchema": id },
-        { "name": "mailbox_check", "description": "勾掉一封信，從清單收起來；不代表事情做完。", "inputSchema": id },
-        { "name": "mailbox_reply", "description": "回一封信。", "inputSchema": { "type": "object", "required": ["id", "body"], "properties": {
-            "id": { "type": "integer" }, "body": { "type": "string" }, "title": { "type": "string" } } } },
-        { "name": "mail_sent", "description": "查自己寄出的信對方讀了沒。", "inputSchema": { "type": "object", "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 50 } } } },
-        { "name": "feed_ask", "description": "開始處理一件事之前問牆一次：一句話寫你要處理什麼，跟它有關、你還沒讀過的動態會給你。", "inputSchema": { "type": "object", "required": ["about"], "properties": {
-            "about": { "type": "string" }, "cursor": { "type": "string" } } } },
-        { "name": "feed_search", "description": "用一到幾個詞搜動態牆。", "inputSchema": { "type": "object", "required": ["q"], "properties": {
-            "q": { "type": "string" }, "limit": { "type": "integer", "minimum": 1, "maximum": 50 } } } },
-        { "name": "feed_open", "description": "打開一則動態看全文。", "inputSchema": id }
-    ])
-}
 
 fn text_of(v: &Value) -> Option<String> {
     match v {
