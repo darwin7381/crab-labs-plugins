@@ -30,8 +30,11 @@ export function endedDuringRestart(mark: Mark | null, path: string, session: str
   } catch { return false } finally { if (fd !== undefined) closeSync(fd) }
 }
 
-// UserPromptSubmit can arrive just before or just after the user row is flushed.
-// Require that exact input at EOF. Even a partial next record rules out recovery.
+const PROMPT_METADATA = new Set(['attachment', 'file-history-snapshot', 'queue-operation', 'last-prompt', 'mode', 'permission-mode', 'atis-latch'])
+const PROMPT_TAIL_BYTES = 1024 * 1024
+
+// UserPromptSubmit can arrive on either side of the user row. Only known setup
+// records may follow it. Even api-request-route is too late to recover.
 export function onlyPrompt(mark: Mark | null, path: string, session: string, prompt: string): boolean {
   if (!mark || mark.path !== path) return false
   let fd: number | undefined
@@ -39,14 +42,22 @@ export function onlyPrompt(mark: Mark | null, path: string, session: string, pro
     fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK)
     const stat = fstatSync(fd)
     if (!stat.isFile() || mark.ino != null && stat.ino !== mark.ino || stat.size < mark.size) return false
-    const last = linesBack(fd, stat.size, Math.max(0, stat.size - 256 * 1024)).next().value
-    if (!last || last.next !== stat.size) return false
-    const row = JSON.parse(last.text), end = turnMark(path)
-    const content = row.message?.content
-    if (row.querySource && row.querySource !== 'repl_main_thread' || isInterruption(row) || row.toolUseResult ||
-        Array.isArray(content) && content.some(b => b.type === 'tool_result')) return false
-    return row.type === 'user' && row.sessionId === session && row.promptId === prompt && !row.isSidechain && !row.agentId &&
-      end?.ino === stat.ino && end.size === stat.size
+    const from = stat.size > PROMPT_TAIL_BYTES ? stat.size - PROMPT_TAIL_BYTES + 1 : 0
+    let next = stat.size
+    for (const line of linesBack(fd, stat.size, from, PROMPT_TAIL_BYTES)) {
+      if (line.next !== next) return false // linesBack skips a partial final line
+      next = line.start
+      const row = JSON.parse(line.text), content = row.message?.content
+      if (row.isSidechain || row.agentId || row.querySource && row.querySource !== 'repl_main_thread' ||
+          row.sessionId != null && row.sessionId !== session || row.promptId != null && row.promptId !== prompt ||
+          row.interruptedMessageId != null || row.toolUseResult != null ||
+          Array.isArray(content) && content.some(b => b.type === 'tool_result')) return false
+      if (PROMPT_METADATA.has(row.type)) continue
+      if (row.type !== 'user' || row.sessionId !== session || row.promptId !== prompt) return false
+      const end = turnMark(path)
+      return end?.ino === stat.ino && end.size === stat.size
+    }
+    return false
   } catch { return false } finally { if (fd !== undefined) closeSync(fd) }
 }
 

@@ -8,6 +8,9 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { createMain, INTERRUPTED_LINE, MAIN_STUCK_MS, OFFER_LEASE_MS, type MainEnv } from './lanes-main.ts'
 import { Journal } from './lanes-state.ts'
+import { onlyPrompt, turnMark } from './lanes-turn-transcript.ts'
+import { ScreenStatus } from './screen-status.ts'
+import { isClaudeCmd } from './duty-officer.ts'
 
 const SID = 'a20fb7c0-f35a-4365-9a21-9e16e9f78fed', PID = 424242
 let np = 0, nm = 500
@@ -496,6 +499,111 @@ for (const walled of [false, true]) test('a prompt with only a user row closes a
     await b.M.tick()
   }
   expect(b.offers.map(b.dids)).toEqual([[id]])
+})
+
+// Claude Code 2.1.x, 12-25 UTC. Keep the observed record order, including rows without timestamps.
+const at = (time: string) => '2026-12-25T' + time + 'Z'
+const queue = (time: string) => ({ type: 'queue-operation', timestamp: at(time) })
+const user = (time: string, promptId: string) => ({ type: 'user', sessionId: SID, promptId, timestamp: at(time) })
+const context = (time: string) => ({ type: 'attachment', timestamp: at(time), attachment: { type: 'hook_additional_context' } })
+const endings = {
+  'sandwich-duke': [
+    queue('12:50:40.555'), queue('12:50:44.315'), user('12:50:44.341', 'bbcf8a50'), context('12:50:44.827'),
+    { type: 'file-history-snapshot' },
+  ],
+  'sandwich-master': [
+    queue('12:51:09.000'), queue('12:51:09.308'), user('12:51:09.468', '8994c33d'), context('12:51:09.580'),
+    queue('12:51:23.878'), queue('12:51:24.207'), user('12:51:24.429', '920b83cd'), context('12:51:24.581'),
+    { type: 'file-history-snapshot' },
+  ],
+}
+for (const [agent, rows] of Object.entries(endings)) for (const active of [true, false]) {
+  test(agent + ' closes only the last notification after 60 s with background shells, wall active=' + active, async () => {
+    let wall = true
+    const screen = new ScreenStatus({ agent, lanesDir: tmpdir(), switchOn: () => true, judge: () => null, snap: async () => null,
+      isClaude: isClaudeCmd, program: () => ({ state: wall ? 'walled' : 'idle' }), publish() {}, log() {} })
+    screen.active()
+    setSystemTime(Date.parse(at('12:50:40.000')))
+    try {
+      const b = await bench(PID, { memberState: () => wall ? 'walled' : 'idle', screenIdle: () => screen.idleScreen(),
+        usageWall: () => ({ walled: wall, clearedMs: wall ? null : Date.now() }) })
+      await b.hook('UserPromptSubmit', { prompt_id: 'before' })
+      await b.hook('StopFailure', { prompt_id: 'before', error: 'rate_limit' })
+      expect(b.M.mainPhase()).toBe('walled')
+      let last = 0, prompt_id = ''
+      for (const row of rows) {
+        appendRow(b.transcript, row)
+        if (!('promptId' in row)) continue
+        prompt_id = row.promptId
+        last = Date.parse(row.timestamp)
+        setSystemTime(last)
+        await b.hook('UserPromptSubmit', { prompt_id, source: 'task-notification' })
+      }
+      wall = active
+      setSystemTime(last + 59_999)
+      b.M.checkTranscript()
+      const rule = '─'.repeat(80), hint = active ? '' : 'Try reviewing the change'
+      const visible = ["You've hit your limit", rule, '❯ ' + hint, rule, '  3 shells · ctrl+t to show tasks'].join('\n')
+      screen.sample({ at: Date.now(), seq: 1, cmd: '2.1.355', inMode: false, path: '/', text: visible, visible,
+        visibleAnsi: hint ? visible.replace(hint, '\x1b[2m' + hint + '\x1b[0m') : visible })
+      expect(screen.idleScreen()).toBe(true)
+      await b.M.tick(last + 59_999)
+      expect(b.M.currentGen()).toMatchObject({ state: 'in_turn', prompt_id })
+      expect(b.M.currentGen()?.tool_open).toBeFalsy()
+      await b.M.tick(last + 60_000)
+      expect(b.M.mainPhase()).toBe(active ? 'walled' : 'idle')
+      expect(b.M.currentGen()?.prompt_id).toBeFalsy()
+    } finally { setSystemTime() }
+  })
+}
+
+test('13:35 running prompt stops qualifying at the first api-request-route, including every later cut', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'prompt-')), 'turn.jsonl'), mark = turnMark(path)
+  const input = user('13:35:05.163', '7ad58325')
+  const rows = [
+    input, context('13:35:06.109'), { type: 'last-prompt' }, { type: 'mode' }, { type: 'permission-mode' }, { type: 'atis-latch' },
+    { type: 'api-request-route' }, { type: 'api-request-route' }, { type: 'api-request', timestamp: at('13:35:07.655') },
+    { type: 'attachment', timestamp: at('13:35:09.554'), attachment: { type: 'thinking_drop' } }, { type: 'data-flow-records' },
+    { type: 'assistant', timestamp: at('13:35:10.675'), message: { content: [{ type: 'thinking' }] } },
+  ]
+  let ran = false
+  for (const row of rows) {
+    appendRow(path, row)
+    if (row.type === 'api-request-route') ran = true
+    expect(onlyPrompt(mark, path, SID, input.promptId), row.type).toBe(!ran)
+  }
+})
+
+test('large hook attachments can exceed 256 KiB together, but the user must be inside the bounded tail', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'prompt-')), 'turn.jsonl')
+  appendRow(path, user('12:50:44.341', 'bbcf8a50'))
+  const mark = turnMark(path)
+  const large = { type: 'attachment', attachment: { type: 'hook_additional_context', content: 'x'.repeat(56 * 1024) } }
+  for (let i = 0; i < 6; i++) appendRow(path, large)
+  expect(onlyPrompt(mark, path, SID, 'bbcf8a50')).toBe(true)
+  for (let i = 0; i < 14; i++) appendRow(path, large)
+  expect(onlyPrompt(mark, path, SID, 'bbcf8a50')).toBe(false)
+})
+
+test('metadata never hides another prompt, a sidechain, an interruption, a tool result or an uncertain tail', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'prompt-')), 'turn.jsonl')
+  const input = user('12:51:24.429', '920b83cd'), extra = context('12:51:24.581')
+  const check = () => onlyPrompt(turnMark(path), path, SID, input.promptId)
+  for (const row of [
+    { type: 'unknown' }, { type: 'data-flow-records' }, { ...input, promptId: 'other' },
+    { ...extra, promptId: 'other' }, { ...extra, sessionId: 'other' }, { ...extra, isSidechain: true },
+    { ...extra, agentId: 'child' }, { ...extra, querySource: 'subagent' }, interruptRow(SID, input.promptId),
+    { ...input, toolUseResult: {} }, { ...input, message: { content: [{ type: 'tool_result' }] } },
+  ]) {
+    writeFileSync(path, '')
+    for (const r of [input, row, extra]) appendRow(path, r)
+    expect(check()).toBe(false)
+  }
+  writeFileSync(path, '')
+  for (const r of [input, extra, queue('12:51:25.000')]) appendRow(path, r)
+  expect(check()).toBe(true)
+  appendFileSync(path, JSON.stringify(extra))
+  expect(check()).toBe(false)
 })
 
 for (const evidence of ['thinking', 'api-request', 'assistant', 'partial', 'busy screen', 'missing user', 'other prompt', 'tool result', 'recent hook']) {
