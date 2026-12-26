@@ -126,7 +126,10 @@ pub enum Msg {
     Waiting(Vec<Row>),
     /// The session wrote this Onsen message: it answers what the turn holds.
     Replied(String),
-    StreamOpen(&'static str, String, oneshot::Sender<mpsc::Receiver<Value>>),
+    /// The connection it belongs to, its session id, the port its opener connected from.
+    StreamOpen(&'static str, String, Option<u16>, oneshot::Sender<mpsc::Receiver<Value>>),
+    /// The process that opened a stream, once looked up.
+    StreamPeer(String, u64, i64),
     StreamClosed(String, u64),
     Deaf(&'static str, String, oneshot::Sender<bool>),
     /// Onsen gave the claim on a row that was pushed into the session before asking.
@@ -178,8 +181,8 @@ impl Handle {
         let _ = self.tx.send(Msg::Replied(message_id)).await;
     }
     /// `role` is the MCP connection the stream belongs to: "tg" (the conversation) or "inbox" (colleagues and programs).
-    pub async fn stream(&self, role: &'static str, session: String) -> Option<mpsc::Receiver<Value>> {
-        self.ask(|tx| Msg::StreamOpen(role, session, tx)).await
+    pub async fn stream(&self, role: &'static str, session: String, peer: Option<u16>) -> Option<mpsc::Receiver<Value>> {
+        self.ask(|tx| Msg::StreamOpen(role, session, peer, tx)).await
     }
     /// True once: this connection's session has called tools for a while with no event stream of its own.
     pub async fn deaf(&self, role: &'static str, session: String) -> bool {
@@ -328,6 +331,8 @@ struct Agent {
     probed: bool,
     bound: Vec<Item>,
     streams: HashMap<String, (u64, i64, &'static str, mpsc::Sender<Value>)>,
+    /// Which process opened which stream (by the stream's number): a stream of another Claude Code in the same folder is not the main's.
+    stream_peers: HashMap<String, (u64, i64)>,
     /// Sessions seen calling tools with no event stream, and since when.
     quiet: HashMap<String, i64>,
     /// The account refused this process (a usage wall): since when, when last, and which Onsen rows it refused.
@@ -357,7 +362,7 @@ pub async fn spawn(name: String, store: Store, deps: Deps) -> Res<Handle> {
     let mut a = Agent {
         name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, main_pid: None, turn: None, turn_since: 0, turn_worked: false,
         turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), finished: Default::default(), offered: Vec::new(), offer_no: 0,
-        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), direct: Vec::new(), turn_items: Vec::new(), turn_outputs: Vec::new(), turn_calls: VecDeque::new(), prev_turn_since: None, carried: (Vec::new(), Vec::new()), owed_hold: None, turn_watched: false, stream_no: 0, hooks: 0, delivered: 0,
+        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), stream_peers: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), direct: Vec::new(), turn_items: Vec::new(), turn_outputs: Vec::new(), turn_calls: VecDeque::new(), prev_turn_since: None, carried: (Vec::new(), Vec::new()), owed_hold: None, turn_watched: false, stream_no: 0, hooks: 0, delivered: 0,
     };
     a.reload().await?;
     a.publish();
@@ -513,11 +518,27 @@ impl Agent {
                     self.turn_replies.push(id)
                 }
             }
-            Msg::StreamOpen(role, session, reply) => {
+            Msg::StreamPeer(session, no, pid) => {
+                if self.streams.get(&session).is_some_and(|(n, ..)| *n == no) {
+                    self.stream_peers.insert(session, (no, pid));
+                    // A message may have waited for the main's own stream.
+                    self.wake_in(Duration::from_millis(10));
+                }
+            }
+            Msg::StreamOpen(role, session, peer, reply) => {
                 let (tx, rx) = mpsc::channel(64);
                 self.stream_no += 1;
                 let (no, me, gone, session) = (self.stream_no, self.tx.clone(), tx.clone(), format!("{role}:{session}"));
                 self.streams.insert(session.clone(), (no, now_ms(), role, tx));
+                self.stream_peers.remove(&session);
+                if let Some(port) = peer {
+                    let (me, key) = (self.tx.clone(), session.clone());
+                    tokio::spawn(async move {
+                        if let Ok(Some(pid)) = tokio::task::spawn_blocking(move || peer_pid(port)).await {
+                            let _ = me.send(Msg::StreamPeer(key, no, pid)).await;
+                        }
+                    });
+                }
                 self.quiet.remove(&session);
                 self.probed = false;
                 tokio::spawn(async move {
@@ -530,6 +551,7 @@ impl Agent {
             Msg::StreamClosed(session, no) => {
                 if self.streams.get(&session).is_some_and(|(n, ..)| *n == no) {
                     self.streams.remove(&session);
+                    self.stream_peers.remove(&session);
                 }
             }
             Msg::Deaf(role, session, reply) => {
@@ -596,7 +618,8 @@ impl Agent {
                     "agent": self.name, "phase": self.phase.as_str(), "session": self.session, "turn": self.turn, "tool_open": self.tool_open,
                     "queued": self.queued.len(), "waiting": self.waiting.len(), "offered": self.offered.len(), "bound": self.bound.len(),
                     "streams": self.streams.len(), "streams_tg": self.streams.values().filter(|s| s.2 != "inbox").count(),
-                    "streams_inbox": self.streams.values().filter(|s| s.2 != "tg").count(), "hooks": self.hooks, "delivered": self.delivered, "stalled": self.stalled,
+                    "streams_inbox": self.streams.values().filter(|s| s.2 != "tg").count(), "main_pid": self.main_pid,
+                    "stream_pids": self.stream_peers.values().map(|(_, pid)| *pid).collect::<Vec<_>>(), "hooks": self.hooks, "delivered": self.delivered, "stalled": self.stalled,
                     "onsen": self.deps.member.is_some(),
                 }));
             }
@@ -667,9 +690,10 @@ impl Agent {
         // Claude Code's own registry of running sessions says which one lives in this workspace and whether it is idle.
         // It is the first thing asked: a session that has been idle since it started has no closed turn in its record.
         let (dir, want) = (ws.clone(), self.session.clone().or(named.clone()));
-        if let Some(found) = tokio::task::spawn_blocking(move || registered_idle(&dir, want.as_deref())).await.ok().flatten() {
+        if let Some((found, pid)) = tokio::task::spawn_blocking(move || registered_idle(&dir, want.as_deref())).await.ok().flatten() {
             tracing::info!("{}: taken over while idle (Claude Code's session registry says so)", self.name);
             self.session = Some(found);
+            self.main_pid = self.main_pid.or(Some(pid));
             self.set_phase(Phase::Idle);
             self.save_turn().await;
             return;
@@ -1367,11 +1391,18 @@ impl Agent {
     /// The newest event stream of a connection, once Claude Code has had the time to put its handler on it.
     fn ready(&self, side: &str) -> Option<mpsc::Sender<Value>> {
         let now = now_ms();
+        // Only the main's own stream is pushed to. Another Claude Code in the same folder (a headless run the agent started,
+        // a second window) connects to the same ports; what is pushed to it is lost to the main. A stream whose opener is
+        // not known yet, or while the main's process is not known, counts (lanes-proc: an unknown peer still counts).
+        let mains = |key: &String, no: u64| match (self.main_pid, self.stream_peers.get(key)) {
+            (Some(main), Some((n, pid))) if *n == no => *pid == main,
+            _ => true,
+        };
         self.streams
-            .values()
-            .filter(|(_, opened, role, _)| (*role == side || *role == "all") && now - *opened >= STREAM_READY.as_millis() as i64)
-            .max_by_key(|(no, ..)| *no)
-            .map(|(.., stream)| stream.clone())
+            .iter()
+            .filter(|(key, (no, opened, role, _))| (*role == side || *role == "all") && now - *opened >= STREAM_READY.as_millis() as i64 && mains(key, *no))
+            .max_by_key(|(_, (no, ..))| *no)
+            .map(|(_, (.., stream))| stream.clone())
     }
 
     /// Idle with something waiting: start a turn with the oldest item. The rest follows at the turn's first boundary.
@@ -1505,6 +1536,20 @@ fn cut_strings(v: &Value, max: usize) -> Value {
     }
 }
 
+/// The process at the other end of a loopback connection, by the port it connected from. `ss` on Linux, `lsof` on macOS
+/// (the per-agent daemon does the same, once a stream). This process itself holds the other end and is left out.
+fn peer_pid(port: u16) -> Option<i64> {
+    let me = std::process::id() as i64;
+    let pids: Vec<i64> = if cfg!(target_os = "macos") {
+        let out = std::process::Command::new("/usr/sbin/lsof").args(["-nP", &format!("-iTCP:{port}"), "-sTCP:ESTABLISHED", "-Fp"]).output().ok()?;
+        String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.strip_prefix('p')?.parse().ok()).collect()
+    } else {
+        let out = std::process::Command::new("ss").args(["-H", "-tnp", &format!("sport = :{port}")]).output().ok()?;
+        String::from_utf8_lossy(&out.stdout).split("pid=").skip(1).filter_map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).collect()
+    };
+    pids.into_iter().find(|pid| *pid != me)
+}
+
 fn wall_allows(walled: bool, refused_by_this_process: bool, person: bool, since_last_refusal_ms: i64) -> bool {
     if !walled {
         return true;
@@ -1517,7 +1562,7 @@ fn wall_allows(walled: bool, refused_by_this_process: bool, person: bool, since_
 
 /// The interactive Claude Code session running in this workspace, when its own registry entry says it is idle.
 /// `~/.claude/sessions/<pid>.json` is written by Claude Code: `cwd`, `kind`, `sessionId`, `status`. With `want`, only that session.
-fn registered_idle(workspace: &std::path::Path, want: Option<&str>) -> Option<String> {
+fn registered_idle(workspace: &std::path::Path, want: Option<&str>) -> Option<(String, i64)> {
     let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/sessions");
     let mut idle = Vec::new();
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
@@ -1539,7 +1584,7 @@ fn registered_idle(workspace: &std::path::Path, want: Option<&str>) -> Option<St
         if row["status"] != "idle" {
             return None;
         }
-        idle.push(session.to_string());
+        idle.push((session.to_string(), pid));
     }
     if idle.len() == 1 { idle.pop() } else { None }
 }

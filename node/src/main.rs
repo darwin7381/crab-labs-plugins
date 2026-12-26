@@ -78,7 +78,8 @@ fn serve(doors: &Arc<Doors>, address: String, listener: StdListener, router: axu
         let until = async move {
             let _ = stopped.wait_for(|s| *s).await;
         };
-        if let Err(e) = axum::serve(listener, router).with_graceful_shutdown(until).await {
+        // The peer's address goes with each request: an event stream is matched to the process that opened it.
+        if let Err(e) = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(until).await {
             tracing::error!("a listener stopped: {e}");
         }
     }));

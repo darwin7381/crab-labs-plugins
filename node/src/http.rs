@@ -236,7 +236,7 @@ fn router(node: Arc<Node>) -> Router {
         .route(
             "/a/{agent}/mcp",
             post(|State(node): State<Arc<Node>>, Path(agent): Path<String>, headers: HeaderMap, Json(body): Json<Value>| async move { mcp::post(&node, &agent, "all", &headers, body).await })
-                .get(|State(node): State<Arc<Node>>, Path(agent): Path<String>, headers: HeaderMap| async move { mcp::stream(&node, &agent, "tg", &headers).await })
+                .get(|State(node): State<Arc<Node>>, Path(agent): Path<String>, peer: axum::extract::ConnectInfo<std::net::SocketAddr>, headers: HeaderMap| async move { mcp::stream(&node, &agent, "tg", &headers, Some(peer.0.port())).await })
                 .delete(|State(node): State<Arc<Node>>, Path(agent): Path<String>, headers: HeaderMap| async move { mcp::close(&node, &agent, &headers) }),
         )
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -250,7 +250,7 @@ fn port_router(port: Arc<Port>) -> Router {
         .route(
             "/mcp",
             post(|State(p): State<Arc<Port>>, headers: HeaderMap, Json(body): Json<Value>| async move { mcp::post(&p.node, &p.agent, p.role, &headers, body).await })
-                .get(|State(p): State<Arc<Port>>, headers: HeaderMap| async move { mcp::stream(&p.node, &p.agent, p.role, &headers).await })
+                .get(|State(p): State<Arc<Port>>, peer: axum::extract::ConnectInfo<std::net::SocketAddr>, headers: HeaderMap| async move { mcp::stream(&p.node, &p.agent, p.role, &headers, Some(peer.0.port())).await })
                 .delete(|State(p): State<Arc<Port>>, headers: HeaderMap| async move { mcp::close(&p.node, &p.agent, &headers) }),
         )
         .layer(DefaultBodyLimit::max(BODY_LIMIT))

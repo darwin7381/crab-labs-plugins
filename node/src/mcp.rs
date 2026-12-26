@@ -100,13 +100,13 @@ async fn handle(node: &Node, agent: &str, role: &'static str, headers: &HeaderMa
     })
 }
 
-pub async fn stream(node: &Node, agent: &str, role: &'static str, headers: &HeaderMap) -> Response {
+pub async fn stream(node: &Node, agent: &str, role: &'static str, headers: &HeaderMap, peer: Option<u16>) -> Response {
     let seat = match node.seat(agent, headers) {
         Ok(seat) => seat,
         Err(refusal) => return refusal,
     };
     let session = session_of(headers).unwrap_or_else(|| crate::http::random_hex(16));
-    let Some(rx) = seat.handle.stream(role, session).await else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+    let Some(rx) = seat.handle.stream(role, session, peer).await else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
     let events = ReceiverStream::new(rx).map(|msg| Ok::<_, Infallible>(Event::default().event("message").data(msg.to_string())));
     Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(30))).into_response()
 }
