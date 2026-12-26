@@ -128,6 +128,14 @@
       "doc": "lanes switched off (/lanes off): every item reaches the main, as before lanes."
     },
     {
+      "id": "quota-site-mode",
+      "when": { "kind": ["peer_call"], "sender": ["quota-site"], "unverified": false },
+      "to": "main",
+      "map": "main",
+      "replaces": ["owner, record-only, peer-no-reply and peer-call for verified calls from quota-site"],
+      "doc": "WO-244 mode changes from quota-site go to the main even with no_reply because only the main can update the focus card."
+    },
+    {
       "id": "own",
       "when": {
         "kind": [
