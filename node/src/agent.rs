@@ -90,6 +90,8 @@ pub struct HookEvent {
     pub tool_input: Option<Value>,
     pub tool_response: Option<Value>,
     pub tool_error: Option<Value>,
+    /// The session's own record, as Claude Code names it. Believed from a session start, a prompt or a turn's end only.
+    pub transcript_path: Option<String>,
     /// SessionEnd: clear, resume (a switch inside the process), logout, prompt_input_exit, other (the process ends).
     pub reason: Option<String>,
     /// SessionStart: startup, resume, clear or compact. Some arrive with none.
@@ -403,6 +405,8 @@ struct Agent {
     phase: Phase,
     since: i64,
     session: Option<String>,
+    /// The main session's own record: where a tool call is looked up to prove it is the main's.
+    transcript: Option<std::path::PathBuf>,
     /// The process of the main session, while known. Another session of the same process (after /clear, after compaction) is still the main.
     main_pid: Option<i64>,
     turn: Option<String>,
@@ -461,7 +465,7 @@ pub async fn spawn(name: String, store: Store, deps: Deps) -> Res<Handle> {
     let (tx, mut rx) = mpsc::channel(256);
     let (status, status_rx) = watch::channel(Status::default());
     let mut a = Agent {
-        name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, main_pid: None, turn: None, turn_since: 0, turn_worked: false,
+        name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, transcript: None, main_pid: None, turn: None, turn_since: 0, turn_worked: false,
         turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), finished: Default::default(), offered: Vec::new(), offer_no: 0,
         stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), stream_peers: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), direct: Vec::new(), turn_items: Vec::new(), turn_outputs: Vec::new(), turn_calls: VecDeque::new(), prev_turn_since: None, carried: (Vec::new(), Vec::new()), owed_hold: None, turn_watched: false, keeper: None, keeper_read_at: 0, claiming: false, stream_no: 0, hooks: 0, delivered: 0,
     };
@@ -856,6 +860,23 @@ impl Agent {
         self.session.as_deref() == Some(session) || named || (expected.is_none() && self.session.is_none())
     }
 
+    /// Is the tool call that just ended the main session's own? Its id must be found in an assistant record of the main's
+    /// own transcript (docs/main-tool-pull.md): `main`, or why not (`missing_id`, `no_transcript`, `unreadable`, `not_found`).
+    async fn check_main_tool(&self, tool_use_id: &str) -> &'static str {
+        if tool_use_id.is_empty() {
+            return "missing_id";
+        }
+        let path = self.transcript.clone().or_else(|| {
+            // Not registered by a hook yet: the place Claude Code keeps this workspace's sessions, by the session we hold.
+            let (ws, session) = (self.deps.workspace.as_ref()?, self.session.as_ref()?);
+            let slug: String = ws.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+            Some(std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/projects").join(slug).join(format!("{session}.jsonl")))
+        });
+        let Some(path) = path else { return "no_transcript" };
+        let (id, session, prompt) = (tool_use_id.to_string(), self.session.clone(), self.turn.clone());
+        tokio::task::spawn_blocking(move || main_tool_use(&path, session.as_deref(), prompt.as_deref(), &id)).await.unwrap_or("unreadable")
+    }
+
     /// The node took this agent over while its session ran: no hook event has said what the session is doing.
     /// Claude Code's own record of the session says whether a turn is open. Read once, when a stream connects.
     async fn learn_phase(&mut self) {
@@ -929,6 +950,12 @@ impl Agent {
         }
         self.main_pid = ev.pid.or(self.main_pid);
         self.stalled = false;
+        if matches!(name, "SessionStart" | "UserPromptSubmit" | "Stop") {
+            // Where the main's record is: never taken from a tool's hook, which could point anywhere.
+            if let Some(path) = ev.transcript_path.as_deref().filter(|p| p.ends_with(".jsonl")) {
+                self.transcript = Some(std::path::PathBuf::from(path));
+            }
+        }
         let before = (self.phase, self.session.clone(), self.tool_open.clone());
         let answer = match name {
             "SessionStart" => {
@@ -1010,10 +1037,27 @@ impl Agent {
                 if name == "PostToolUse" {
                     self.note_call(&ev);
                 }
-                match self.deliver_in_turn(false).await {
-                    InTurn::Text(text) => Answer::Context(text),
-                    InTurn::Later(pull) => Answer::Later(pull),
-                    InTurn::Nothing => Answer::Nothing,
+                // Something is handed over at a tool's end only when the tool call is proved to be the main's own: a
+                // background sub-agent can share the main's prompt, and what it is handed never reaches the main
+                // (docs/main-tool-pull.md). Unproved, everything stays queued for the next proved tool call or the turn's end.
+                let waits = !self.queued.is_empty() || self.waiting.iter().any(|w| w.r.in_turn || w.r.from_owner || w.row.kind == "message");
+                if name != "PostToolUse" || !waits {
+                    Answer::Nothing
+                } else {
+                    let id = ev.tool_use_id.clone().unwrap_or_default();
+                    let check = self.check_main_tool(&id).await;
+                    let short: String = id.chars().take(12).collect();
+                    if check == "main" {
+                        tracing::info!("{}: pull event=PostToolUse tool_use_id={short} check=main", self.name);
+                        match self.deliver_in_turn(false).await {
+                            InTurn::Text(text) => Answer::Context(text),
+                            InTurn::Later(pull) => Answer::Later(pull),
+                            InTurn::Nothing => Answer::Nothing,
+                        }
+                    } else {
+                        tracing::warn!("{}: pull BLOCKED event=PostToolUse tool_use_id={} check={check}", self.name, if short.is_empty() { "-" } else { &short });
+                        Answer::Nothing
+                    }
                 }
             }
             // The hook script's own gates held the Stop, or it asks about what is still owed: the turn goes on.
@@ -1829,6 +1873,46 @@ fn wall_allows(walled: bool, refused_by_this_process: bool, person: bool, since_
     person || since_last_refusal_ms >= WALL_PACE.as_millis() as i64
 }
 
+/// Looks, from the end of the main's transcript backwards, for the assistant record that made this tool call. At most
+/// the last 1 MiB is read. Left out: a line that is not whole, one of 256 KiB or more, one that does not parse, a side
+/// chain's, a sub-agent's, one of another session or another prompt. A quotation of the id (in a text, in a tool's input
+/// or result) proves nothing: only a `tool_use` block of an assistant message does.
+fn main_tool_use(path: &std::path::Path, session: Option<&str>, prompt: Option<&str>, id: &str) -> &'static str {
+    use std::io::{Read, Seek, SeekFrom};
+    const RANGE: u64 = 1024 * 1024;
+    let Ok(mut file) = std::fs::File::open(path) else { return "unreadable" };
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return "unreadable" };
+    let start = len.saturating_sub(RANGE);
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(start)).is_err() || file.read_to_end(&mut bytes).is_err() {
+        return "unreadable";
+    }
+    let whole = bytes.ends_with(b"\n");
+    let mut lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
+    if !whole {
+        lines.pop(); // the last line is still being written
+    }
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0); // the first one began before the range
+    }
+    for line in lines.iter().rev() {
+        if line.is_empty() || line.len() >= 256 * 1024 {
+            continue;
+        }
+        let Ok(row) = serde_json::from_slice::<Value>(line) else { continue };
+        if row["type"] != "assistant" || row["isSidechain"] == true || !row["agentId"].is_null() || !row["agent_id"].is_null() {
+            continue;
+        }
+        if session.is_some_and(|s| row["sessionId"].as_str().is_some_and(|other| other != s)) || prompt.is_some_and(|p| row["promptId"].as_str().is_some_and(|other| other != p)) {
+            continue;
+        }
+        if row["message"]["content"].as_array().is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_use" && b["id"] == id)) {
+            return "main";
+        }
+    }
+    "not_found"
+}
+
 /// The interactive Claude Code session running in this workspace, when its own registry entry says it is idle.
 /// `~/.claude/sessions/<pid>.json` is written by Claude Code: `cwd`, `kind`, `sessionId`, `status`. With `want`, only that session.
 fn registered_idle(workspace: &std::path::Path, want: Option<&str>) -> Option<(String, i64)> {
@@ -1986,6 +2070,28 @@ mod tests {
         // What this very process already refused is not typed in again: it waits for another process or the end, the person's too.
         assert!(!wall_allows(true, true, true, 3_600_000));
         assert!(!wall_allows(true, true, false, 3_600_000));
+    }
+
+    #[test]
+    fn a_tool_call_is_proved_from_the_mains_own_record() {
+        let dir = std::env::temp_dir().join(format!("onsen-node-tooluse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("main.jsonl");
+        let call = |id: &str, extra: &str| format!(r#"{{"type":"assistant","sessionId":"s1","promptId":"p1"{extra},"message":{{"content":[{{"type":"tool_use","id":"{id}","name":"Bash","input":{{}}}}]}}}}"#);
+        let quote = r#"{"type":"user","sessionId":"s1","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_main","content":"toolu_side toolu_main"}]}}"#;
+        std::fs::write(&path, format!("{}\n{}\n{}\n{}\n", call("toolu_main", ""), call("toolu_side", r#","isSidechain":true"#), call("toolu_other", r#","agentId":"a1""#), quote)).unwrap();
+        // The main's own call is found; a side chain's and a sub-agent's are not; a quotation proves nothing.
+        assert_eq!(main_tool_use(&path, Some("s1"), Some("p1"), "toolu_main"), "main");
+        assert_eq!(main_tool_use(&path, Some("s1"), Some("p1"), "toolu_side"), "not_found");
+        assert_eq!(main_tool_use(&path, Some("s1"), Some("p1"), "toolu_other"), "not_found");
+        // A record of another session or another prompt does not count.
+        assert_eq!(main_tool_use(&path, Some("s2"), Some("p1"), "toolu_main"), "not_found");
+        assert_eq!(main_tool_use(&path, Some("s1"), Some("p2"), "toolu_main"), "not_found");
+        // A line still being written is not read; a file that is not there is unreadable.
+        std::fs::write(&path, call("toolu_half", "")).unwrap();
+        assert_eq!(main_tool_use(&path, Some("s1"), Some("p1"), "toolu_half"), "not_found");
+        assert_eq!(main_tool_use(&dir.join("absent.jsonl"), None, None, "toolu_main"), "unreadable");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
