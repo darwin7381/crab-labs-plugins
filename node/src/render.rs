@@ -103,7 +103,7 @@ pub fn render(row: &Row, owner: Option<&str>) -> Rendered {
             let n = if i == 0 { String::new() } else { format!("_{}", i + 1) };
             let id = file["url"].as_str().and_then(|u| u.rsplit('/').next()).map(|id| format!("onsen:{id}")).or(text_of(&file["client_ref"]));
             if let Some(id) = id {
-                if file["kind"] == "photo" || file["mime"].as_str().is_some_and(|m| m.starts_with("image/")) {
+                if file["kind"].as_str().is_some_and(|k| k.eq_ignore_ascii_case("photo")) || file["mime"].as_str().is_some_and(|m| m.to_ascii_lowercase().starts_with("image/")) {
                     photos.push((n.clone(), id.clone()));
                 }
                 meta.insert(format!("attachment_file_id{n}"), json!(id));

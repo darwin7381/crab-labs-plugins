@@ -150,6 +150,7 @@ pub enum Msg {
     /// The process that opened a stream, once looked up.
     StreamPeer(String, u64, i64),
     StreamClosed(String, u64),
+    CloseStream(String),
     Deaf(&'static str, String, oneshot::Sender<bool>),
     Caller(&'static str, String, oneshot::Sender<bool>),
     /// Onsen gave the claim on a row that was pushed into the session before asking.
@@ -222,6 +223,10 @@ impl Handle {
     }
     pub async fn end_streams(&self) {
         let _ = self.ask(Msg::EndStreams).await;
+    }
+    /// The client ended this session: its stream is closed.
+    pub async fn close_stream(&self, role: &'static str, session: String) {
+        let _ = self.tx.send(Msg::CloseStream(format!("{role}:{session}"))).await;
     }
 }
 
@@ -304,19 +309,20 @@ async fn fetch_taken(member: Arc<Member>, files: Option<std::path::PathBuf>, own
 
 /// Fetches a row's pictures into the agent's files and puts their paths into its attributes.
 async fn pictures(member: &Member, dir: &std::path::Path, row: &str, r: &mut Rendered, each: Duration) {
-    for (n, file) in std::mem::take(&mut r.photos) {
-        let fetched = save(member, dir, row, &n, &file, each).await;
-        if let Some(meta) = r.meta.as_object_mut() {
-            match fetched {
-                Ok(path) => {
-                    meta.insert(format!("image_path{n}"), json!(path));
-                    for key in ["attachment_file_id", "attachment_kind", "attachment_name", "attachment_mime", "attachment_size"] {
-                        meta.remove(&format!("{key}{n}"));
-                    }
+    // An album's pictures are fetched together: the message waits for the slowest one, not for the sum.
+    let photos = std::mem::take(&mut r.photos);
+    let fetched = futures_util::future::join_all(photos.iter().map(|(n, file)| save(member, dir, row, n, file, each))).await;
+    let Some(meta) = r.meta.as_object_mut() else { return };
+    for ((n, _), got) in photos.iter().zip(fetched) {
+        match got {
+            Ok(path) => {
+                meta.insert(format!("image_path{n}"), json!(path));
+                for key in ["attachment_file_id", "attachment_kind", "attachment_name", "attachment_mime", "attachment_size"] {
+                    meta.remove(&format!("{key}{n}"));
                 }
-                Err(why) => {
-                    meta.insert(format!("image_error{n}"), json!(why));
-                }
+            }
+            Err(why) => {
+                meta.insert(format!("image_error{n}"), json!(why));
             }
         }
     }
@@ -758,6 +764,11 @@ impl Agent {
             Msg::Wake => {
                 self.waking = false;
                 self.pump().await
+            }
+            Msg::CloseStream(key) => {
+                self.streams.remove(&key);
+                self.stream_peers.remove(&key);
+                self.quiet.remove(&key);
             }
             Msg::EndStreams(reply) => {
                 self.streams.clear();

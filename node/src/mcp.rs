@@ -148,9 +148,17 @@ pub async fn stream(node: &Node, agent: &str, role: &'static str, headers: &Head
     Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(30))).into_response()
 }
 
-pub fn close(node: &Node, agent: &str, headers: &HeaderMap) -> Response {
-    match node.seat(agent, headers) {
-        Ok(_) => StatusCode::OK.into_response(),
-        Err(refusal) => refusal,
+/// DELETE: the client ends its session. Its event stream is closed and its id is known no more (server.ts 6366-6372).
+pub async fn close(node: &Node, agent: &str, role: &'static str, headers: &HeaderMap) -> Response {
+    let seat = match node.seat(agent, headers) {
+        Ok(seat) => seat,
+        Err(refusal) => return refusal,
+    };
+    let Some(session) = session_of(headers) else { return (StatusCode::BAD_REQUEST, "missing session id\n").into_response() };
+    if !node.session_known(agent, &session) {
+        return (StatusCode::NOT_FOUND, "session not found\n").into_response();
     }
+    seat.handle.close_stream(role, session.clone()).await;
+    node.forget_session(agent, &session);
+    StatusCode::OK.into_response()
 }

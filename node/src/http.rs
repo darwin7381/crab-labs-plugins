@@ -164,9 +164,30 @@ impl Node {
         Ok(seat)
     }
 
+    /// Every agent's event streams are ended at once, and none is waited for longer than a second: one agent that is
+    /// busy does not keep the whole machine's hand-over waiting.
     pub async fn end_streams(&self) {
-        for seat in self.seats.values() {
-            seat.handle.end_streams().await;
+        let all = self.seats.values().map(|seat| tokio::time::timeout(std::time::Duration::from_secs(1), seat.handle.end_streams()));
+        futures_util::future::join_all(all).await;
+    }
+
+    /// A session the client closed is known no more: its id is answered 404 from now on (server.ts `forgetIssuedSession`).
+    pub fn forget_session(&self, agent: &str, id: &str) {
+        if let Some(ids) = self.sessions.lock().unwrap().get_mut(agent) {
+            ids.remove(id);
+        }
+        let mut files = vec![self.conf.state_dir.join("sessions").join(format!("{agent}.json"))];
+        if let Some(a) = self.conf.agents.iter().find(|a| a.name == agent) {
+            files.extend(["tg", "inbox"].iter().filter_map(|role| a.daemon_state(role)).map(|dir| dir.join("mcp-sessions.json")));
+        }
+        let _one = self.sessions_file.lock().unwrap();
+        for path in files {
+            let Some(mut ids) = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok()) else { continue };
+            if ids.iter().any(|known| known == id) {
+                ids.retain(|known| known != id);
+                let tmp = path.with_extension("json.node-tmp");
+                let _ = std::fs::write(&tmp, serde_json::to_string(&ids).unwrap_or_default()).and_then(|_| std::fs::rename(&tmp, &path));
+            }
         }
     }
 
@@ -311,7 +332,7 @@ fn router(node: Arc<Node>) -> Router {
             "/a/{agent}/mcp",
             post(|State(node): State<Arc<Node>>, Path(agent): Path<String>, headers: HeaderMap, Json(body): Json<Value>| async move { mcp::post(&node, &agent, "all", &headers, body).await })
                 .get(|State(node): State<Arc<Node>>, Path(agent): Path<String>, peer: axum::extract::ConnectInfo<std::net::SocketAddr>, headers: HeaderMap| async move { mcp::stream(&node, &agent, "tg", &headers, Some(peer.0.port())).await })
-                .delete(|State(node): State<Arc<Node>>, Path(agent): Path<String>, headers: HeaderMap| async move { mcp::close(&node, &agent, &headers) }),
+                .delete(|State(node): State<Arc<Node>>, Path(agent): Path<String>, headers: HeaderMap| async move { mcp::close(&node, &agent, "tg", &headers).await }),
         )
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(node)
@@ -325,7 +346,7 @@ fn port_router(port: Arc<Port>) -> Router {
             "/mcp",
             post(|State(p): State<Arc<Port>>, headers: HeaderMap, Json(body): Json<Value>| async move { mcp::post(&p.node, &p.agent, p.role, &headers, body).await })
                 .get(|State(p): State<Arc<Port>>, peer: axum::extract::ConnectInfo<std::net::SocketAddr>, headers: HeaderMap| async move { mcp::stream(&p.node, &p.agent, p.role, &headers, Some(peer.0.port())).await })
-                .delete(|State(p): State<Arc<Port>>, headers: HeaderMap| async move { mcp::close(&p.node, &p.agent, &headers) }),
+                .delete(|State(p): State<Arc<Port>>, headers: HeaderMap| async move { mcp::close(&p.node, &p.agent, p.role, &headers).await }),
         )
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(port)
