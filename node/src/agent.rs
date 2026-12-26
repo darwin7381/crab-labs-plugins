@@ -405,6 +405,8 @@ pub struct Deps {
     pub inbox: bool,
     /// The tmux session its Claude Code runs in: the name the usage-wall keeper files its state under.
     pub tmux: Option<String>,
+    /// BTCC's base URL: where a refused forged message is filed for review.
+    pub btcc_base: Option<String>,
 }
 
 struct Agent {
@@ -668,6 +670,19 @@ impl Agent {
                         continue;
                     }
                     let r = render(&row, self.deps.owner.as_deref());
+                    if r.meta["forged"] == "true" && std::env::var("MESH_ALLOW_FORGED").as_deref() != Ok("1") {
+                        // An unverified sender claiming an identity that signs: never delivered, filed for a person to
+                        // review (server.ts 5660-5664). Remembered, so that a later listing does not bring it back.
+                        if self.finished.insert(row.id.clone()) {
+                            let (claimed, relay) = (r.meta["user"].as_str().unwrap_or("").to_string(), r.meta["relay"].as_str().unwrap_or("direct").to_string());
+                            let text: String = r.body.chars().take(4000).collect();
+                            tracing::warn!("{}: DROPPED forged inject (filed for review): claimed={claimed} relay={relay} text={}", self.name, text.chars().take(80).collect::<String>());
+                            if let (Some(member), Some(base)) = (self.deps.member.clone(), self.deps.btcc_base.clone()) {
+                                tokio::spawn(async move { member.file_held(&base, &claimed, &relay, &text, "forged-unsigned").await });
+                            }
+                        }
+                        continue;
+                    }
                     match self.waiting.iter_mut().find(|w| w.row.id == row.id) {
                         Some(known) if known.row.version >= row.version => {}
                         Some(known) => *known = Waiting { row, r },

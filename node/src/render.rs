@@ -138,7 +138,8 @@ pub fn render(row: &Row, owner: Option<&str>) -> Rendered {
             Some("oncall-receiver") => "oncall-receiver",
             Some(_) => "btcc",
         }));
-        if unverified && known_agent(&sender) {
+        // Forged: an unverified name that claims an identity which signs its messages (mesh-identity.ts `resolveInbound`).
+        if unverified && signing(&sender) {
             meta.insert("forged".into(), json!("true"));
         }
         meta.insert("line".into(), json!(match row.kind.as_str() {
@@ -165,6 +166,31 @@ pub fn render(row: &Row, owner: Option<&str>) -> Rendered {
         from_owner: person && owner.is_some_and(|o| o == from),
         photos,
     }
+}
+
+/// The identity a claim names, whatever its case. A relay's label `⚠️unverified:<name>@<source>` still names `<name>`.
+pub fn claimed_identity(claim: &str) -> String {
+    let named = claim.strip_prefix("⚠️unverified:").and_then(|rest| rest.rsplit_once('@').map(|(name, source)| (name, source))).filter(|(name, _)| !name.is_empty()).map(|(name, _)| name).unwrap_or(claim);
+    named.trim().to_lowercase()
+}
+
+/// Does this identity sign its messages? From the fleet's synced table (`MESH_CREDENTIALS_TABLE`, else
+/// `~/.claude/agent-inbox/mesh-credentials.json`), read again when the file changes; a bad rewrite keeps the last good one.
+pub fn signing(name: &str) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    static TABLE: OnceLock<Mutex<(Option<std::time::SystemTime>, std::collections::HashSet<String>)>> = OnceLock::new();
+    let path = std::env::var("MESH_CREDENTIALS_TABLE").map(std::path::PathBuf::from).unwrap_or_else(|_| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/agent-inbox/mesh-credentials.json"));
+    let mut table = TABLE.get_or_init(Default::default).lock().unwrap();
+    if let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) {
+        if table.0 != Some(modified) {
+            let parsed = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+            if let Some(ids) = parsed.as_ref().filter(|j| j["hashes"].is_object()).and_then(|j| j["identities"].as_object()) {
+                table.1 = ids.iter().filter(|(_, v)| v["signing"] == true).map(|(k, _)| k.clone()).collect();
+            }
+            table.0 = Some(modified);
+        }
+    }
+    table.1.contains(&claimed_identity(name))
 }
 
 /// Is this name an agent of the fleet's registry (`~/.claude/agent-inbox/registry.json`)?
@@ -210,6 +236,14 @@ pub fn parse_iso(text: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_claim_names_its_identity() {
+        assert_eq!(claimed_identity("Amy"), "amy");
+        assert_eq!(claimed_identity("⚠️unverified:Amy@desk"), "amy");
+        assert_eq!(claimed_identity("  nestor "), "nestor");
+        assert_eq!(claimed_identity("⚠️released#12"), "⚠️released#12");
+    }
 
     #[test]
     fn iso_round_trip() {

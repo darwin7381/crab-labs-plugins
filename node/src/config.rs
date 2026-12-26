@@ -15,6 +15,9 @@ pub struct Config {
     /// Onsen's base URL, for example https://core.kbro.ai/api/onsen. Absent: no Onsen (lab).
     #[serde(default)]
     pub onsen_base: Option<String>,
+    /// BTCC's base URL (the per-agent daemons' `BTCC_API_BASE`): where a refused forged message is filed for review.
+    #[serde(default)]
+    pub btcc_base: Option<String>,
     /// This machine's name in connector strings. Absent: the host name.
     #[serde(default)]
     pub machine: Option<String>,

@@ -132,6 +132,22 @@ impl Member {
         Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
     }
 
+    /// A message refused before delivery is filed with BTCC for a person to review (server.ts `fileHeld`). The mailbox
+    /// shows the identity the claim names; the claim as given, when different, stays at the top of the text. A refusal
+    /// or a failure here is logged and changes nothing about the hold.
+    pub async fn file_held(&self, btcc_base: &str, claimed: &str, relay: &str, text: &str, reason: &str) {
+        let Some(credential) = self.credential() else { return };
+        let named = crate::render::claimed_identity(claimed);
+        let shown = if named == claimed { text.to_string() } else { format!("[claimed as: {}]\n{text}", claimed.chars().take(80).collect::<String>()) };
+        let body = json!({ "to_agent": self.name, "claimed_from": named.chars().take(64).collect::<String>(), "text": shown.chars().take(4000).collect::<String>(), "reason": reason, "relay": relay });
+        let sent = self.net.http.post(format!("{}/api/comms/quarantine", btcc_base.trim_end_matches('/'))).bearer_auth(credential).timeout(Duration::from_millis(6000)).json(&body).send().await;
+        match sent {
+            Ok(r) if !r.status().is_success() => tracing::warn!("{}: mailbox report refused: HTTP {}", self.name, r.status().as_u16()),
+            Err(e) => tracing::warn!("{}: mailbox report failed: {}", self.name, e.without_url()),
+            Ok(_) => {}
+        }
+    }
+
     /// A file for a reply: stored first, then named in the message by the id Onsen gives it.
     pub async fn upload(&self, file_name: &str, content_type: &str, bytes: Vec<u8>, idem: &str) -> Result<(u16, Value), Fail> {
         let credential = self.credential().ok_or(Fail::NoCredential)?;
