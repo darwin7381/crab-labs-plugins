@@ -132,6 +132,7 @@ pub enum Msg {
     StreamPeer(String, u64, i64),
     StreamClosed(String, u64),
     Deaf(&'static str, String, oneshot::Sender<bool>),
+    Caller(&'static str, String, oneshot::Sender<bool>),
     /// Onsen gave the claim on a row that was pushed into the session before asking.
     Claimed(String, String),
     OfferExpired(u64),
@@ -183,6 +184,11 @@ impl Handle {
     /// `role` is the MCP connection the stream belongs to: "tg" (the conversation) or "inbox" (colleagues and programs).
     pub async fn stream(&self, role: &'static str, session: String, peer: Option<u16>) -> Option<mpsc::Receiver<Value>> {
         self.ask(|tx| Msg::StreamOpen(role, session, peer, tx)).await
+    }
+    /// False when the session that calls is known to be another process than the agent's main (a second Claude Code in
+    /// the same folder). Unknown counts as the main: the stream's opener may not be looked up yet.
+    pub async fn is_main_caller(&self, role: &'static str, session: String) -> bool {
+        self.ask(|tx| Msg::Caller(role, session, tx)).await.unwrap_or(true)
     }
     /// True once: this connection's session has called tools for a while with no event stream of its own.
     pub async fn deaf(&self, role: &'static str, session: String) -> bool {
@@ -553,6 +559,14 @@ impl Agent {
                     self.streams.remove(&session);
                     self.stream_peers.remove(&session);
                 }
+            }
+            Msg::Caller(role, session, reply) => {
+                let key = format!("{role}:{session}");
+                let other = match (self.main_pid, self.stream_peers.get(&key)) {
+                    (Some(main), Some((_, pid))) => *pid != main,
+                    _ => false,
+                };
+                let _ = reply.send(!other);
             }
             Msg::Deaf(role, session, reply) => {
                 let (key, now) = (format!("{role}:{session}"), now_ms());
@@ -1510,20 +1524,13 @@ fn turn_item(key: &str, body: &str, meta: &Value, row: Option<String>, from_owne
     let system = user == "lanes" || user == "onsen-node" || user.is_empty();
     let kind = if !text("message_id").is_empty() && !mesh { "tg" } else if !text("btcc_msg_id").is_empty() || mesh { "mesh" } else { "sys" };
     let person = from_owner || kind == "tg";
-    let asks = mesh && !no_reply && !system && known_agent(&user);
+    let asks = mesh && !no_reply && !system && meta["verified"] != "false" && crate::render::known_agent(&user);
     let mid = [text("message_id"), text("btcc_msg_id")].into_iter().find(|m| !m.is_empty()).unwrap_or_else(|| key.to_string());
     TurnItem {
         key: key.to_string(), mid, kind, user: user.clone(), no_reply, system, body: clip(body).to_string(), row,
         owes_joey: person || asks,
         owes_peer: if asks { Some(user.to_lowercase()) } else { None },
     }
-}
-
-/// Is this name an agent of the fleet's registry? An answer is owed only to a sender that can be answered.
-fn known_agent(name: &str) -> bool {
-    let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/agent-inbox/registry.json");
-    let Some(names) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return false };
-    names.as_object().is_some_and(|o| o.keys().any(|k| k.eq_ignore_ascii_case(name)))
 }
 
 /// A copy with every string cut to `max` characters: what is kept of a tool call for the checks.

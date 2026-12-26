@@ -3,6 +3,9 @@
 //! The table is the daemon's own file, `lanes-wake-rules.json`, compiled in as it is. A rule that an agent's
 //! `router.json` adds is read before the table's. The function is pure: the item, the receiver's state, the tables.
 
+// Not called yet: the lane runs it decides for are not in this client so far.
+#![allow(dead_code)]
+
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;

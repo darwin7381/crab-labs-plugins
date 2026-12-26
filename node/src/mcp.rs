@@ -83,9 +83,27 @@ async fn handle(node: &Node, agent: &str, role: &'static str, headers: &HeaderMa
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tools::list(node.seat(agent, headers).ok()?, role) })),
+        "tools/list" => {
+            let seat = node.seat(agent, headers).ok()?;
+            // Another Claude Code in the agent's folder is not its main: it is shown no tool of the main's.
+            let main = match session_of(headers) {
+                Some(id) => seat.handle.is_main_caller(role, id).await,
+                None => true,
+            };
+            Ok(json!({ "tools": if main { tools::list(seat, role) } else { json!([]) } }))
+        }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
+            let seat = node.seat(agent, headers).ok()?;
+            let main = match session_of(headers) {
+                Some(id) => seat.handle.is_main_caller(role, id).await,
+                None => true,
+            };
+            if !main {
+                // The per-agent daemon's own refusal (lanes.ts `notMainRefusal`).
+                let text = format!("refused: {name} is only available to {agent}'s registered main session. This claude process is not the main (a second session in the same folder never is); nothing was sent.");
+                return Some(json!({ "jsonrpc": "2.0", "id": msg.get("id").filter(|id| !id.is_null())?.clone(), "result": { "content": [{ "type": "text", "text": text }], "isError": true } }));
+            }
             Ok(match tools::call(node, agent, node.seat(agent, headers).ok()?, name, &params["arguments"]).await {
                 Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
                 Err(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": true }),

@@ -124,13 +124,23 @@ pub fn render(row: &Row, owner: Option<&str>) -> Rendered {
         }
         body.push_str(p["text"].as_str().unwrap_or(""));
     } else {
-        // A colleague or a program. Onsen authenticated the sender when it accepted the row.
+        // A colleague or a program. Whether the sender's name was verified is Onsen's word on the row, never assumed
+        // (server.ts deliverPulled): an unverified name carries no authority, and one that names an agent of the fleet is forged.
+        let sender: String = raw["sender"].as_str().unwrap_or(from).chars().take(64).collect();
+        let unverified = raw["unverified"] == true;
         meta.insert("chat_id".into(), json!(owner.unwrap_or("onsen")));
-        meta.insert("user".into(), json!(from));
+        meta.insert("user".into(), json!(sender));
         meta.insert("user_id".into(), json!("local-inject"));
         meta.insert("via".into(), json!("local-inject"));
-        meta.insert("verified".into(), json!("true"));
-        meta.insert("relay".into(), json!("direct"));
+        meta.insert("verified".into(), json!(if unverified { "false" } else { "true" }));
+        meta.insert("relay".into(), json!(match raw["relay"].as_str() {
+            None | Some("") => "direct",
+            Some("oncall-receiver") => "oncall-receiver",
+            Some(_) => "btcc",
+        }));
+        if unverified && known_agent(&sender) {
+            meta.insert("forged".into(), json!("true"));
+        }
         meta.insert("line".into(), json!(match row.kind.as_str() {
             "call" => "call",
             "mail" => "mail",
@@ -155,6 +165,13 @@ pub fn render(row: &Row, owner: Option<&str>) -> Rendered {
         from_owner: person && owner.is_some_and(|o| o == from),
         photos,
     }
+}
+
+/// Is this name an agent of the fleet's registry (`~/.claude/agent-inbox/registry.json`)?
+pub fn known_agent(name: &str) -> bool {
+    let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/agent-inbox/registry.json");
+    let Some(names) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return false };
+    names.as_object().is_some_and(|o| o.keys().any(|k| k.eq_ignore_ascii_case(name)))
 }
 
 /// An ISO time such as 2026-12-26T09:40:00.123Z or with an offset, as milliseconds since 1970.
