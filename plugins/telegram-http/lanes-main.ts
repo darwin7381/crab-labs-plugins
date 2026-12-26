@@ -1215,10 +1215,9 @@ export function createMain(E: MainEnv) {
     }
     if (got.some(r => r.onsen_items)) {
       const bound = items(r => r.state === 'bound' && r.gen === g.id && r.prompt_id === prompt)
-      const peers = callSenders(bound.flatMap(r => r.onsen_items ?? []))
       const nextHandback = !bound.some(handback) && !E.itemReceiver?.()?.claims.handbackInTurn(g.session_id) && got.find(handback)
-      if (!alarm || !got.includes(alarm)) got = got.filter(r => r.attention || !handback(r) || r === nextHandback)
-      got = got.filter(r => !hasCallFrom(r.onsen_items, peers) && readyInTurn(r) && !(r.onsen_items && inFlight.has(r.id)))
+      if (!alarm || !got.includes(alarm)) got = got.filter(r => r.attention || !handback(r) || r === nextHandback || r.onsen_items.some((ref: ItemRef) => ref.kind === 'call'))
+      got = got.filter(r => readyInTurn(r) && !(r.onsen_items && inFlight.has(r.id)))
       if (got.some(r => r.onsen_items)) got = await receiveRows(got, true, () => currentGen() === g && g.prompt_id === prompt && g.state === 'in_turn' && ['idle', 'busy'].includes(member() ?? ''))
       // A parallel hook can take local rows while the claim is pending.
       got = got.filter(r => r.state === 'queued')

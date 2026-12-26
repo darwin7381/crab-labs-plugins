@@ -1505,10 +1505,11 @@ test('a Task reminder releases batched mail if its main becomes busy after take'
   expect(r.journal.get('msg', reminder)?.state).toBe('queued')
 })
 
-test('a peer’s waiting calls ride one offer; its later call waits for the next main turn', async () => {
+test('a peer’s waiting calls ride one offer and later calls arrive in order at the next tool boundary', async () => {
   const r = await mainRig()
   r.status('busy')
-  const calls = ['first', 'second', 'later'].map(id => r.f.add(id, 'call', { from: 'eve' }))
+  const calls = ['first', 'second', 'later', 'last'].map(id => r.f.add(id, 'call', { from: 'eve',
+    ...(id === 'later' || id === 'last' ? { session_id: 'main', reason: 'cut' } : {}) }))
   const dids = calls.slice(0, 2).map(row => r.enqueue(row))
   await r.sync()
   r.status('idle'); await r.m.pump()
@@ -1517,13 +1518,14 @@ test('a peer’s waiting calls ride one offer; its later call waits for the next
   expect(r.f.calls.filter(c => c.path.endsWith('/take')).map(c => c.body.item_ids)).toEqual([['first'], ['second']])
   expect(r.offers).toHaveLength(1)
   await r.hook('UserPromptSubmit', { dids }); await r.sync()
-  r.enqueue(calls[2]); r.status('busy')
-  await r.hook('PostToolUse', { tool_name: 'Read' }); await r.sync()
-  expect(calls[2].state).toBe('waiting')
+  r.status('busy')
+  for (const row of calls.slice(2)) r.enqueue(row)
+  const { additionalContext } = await r.hook('PostToolUse', { tool_name: 'Read' })
+  expect(additionalContext).toMatch(/later[\s\S]*last/)
+  expect((await r.hook('PostToolUse', { tool_name: 'Read' })).additionalContext).toBeUndefined()
   await r.hook('Stop', { phase: 'final' }); r.f.advance(4000); r.status('idle'); await r.sync()
-  expect(calls.slice(0, 2).map(row => row.state)).toEqual(['completed', 'completed'])
-  await r.m.pump()
-  await until(() => r.f.calls.some(c => c.body.item_ids?.includes('later')))
+  for (const row of calls) expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
+  expect(r.offers).toHaveLength(1)
 })
 
 test('WO-227: the real session report carries the route, with no early report or replacement of handover notes', async () => {
