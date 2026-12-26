@@ -150,6 +150,8 @@ pub enum Msg {
     Enqueue(NewItem, oneshot::Sender<bool>),
     /// Rows Onsen lists as waiting for this member.
     Waiting(Vec<Row>),
+    /// A waiting row's pictures are in the agent's files (or could not be taken).
+    Fetched(String),
     /// The session wrote this Onsen message: it answers what the turn holds.
     Replied(String),
     /// The connection it belongs to, its session id, the port its opener connected from.
@@ -300,39 +302,90 @@ fn joined(parts: &[String]) -> String {
     std::iter::once(HEAD.to_string()).chain(parts.iter().cloned()).collect::<Vec<_>>().join("\n")
 }
 
+/// What a row's tag is built with besides the row: whom the agent answers to, who may write to it, its name.
+#[derive(Clone)]
+pub struct Look {
+    owner: Option<String>,
+    access: Option<std::path::PathBuf>,
+    agent: String,
+}
+
+impl Look {
+    fn render(&self, row: &Row) -> Rendered {
+        let access = self.access.as_deref().map(crate::render::Access::load);
+        render(row, self.owner.as_deref(), access.as_ref(), &self.agent)
+    }
+}
+
 /// Asks Onsen for rows and fetches their pictures. Runs off the agent's queue: nothing else of the agent waits for it.
-async fn fetch_taken(member: Arc<Member>, files: Option<std::path::PathBuf>, owner: Option<String>, ids: Vec<String>, budget: Duration, picture: Duration) -> Vec<Prepared> {
+async fn fetch_taken(member: Arc<Member>, files: Option<std::path::PathBuf>, look: Look, ids: Vec<String>, budget: Duration, picture: Duration) -> Vec<Prepared> {
     let mut out = Vec::new();
     for t in member.take(&ids, budget).await {
-        let mut r = render(&t.row, owner.as_deref());
-        match &files {
-            Some(dir) => pictures(&member, dir, &t.row.id, &mut r, picture).await,
-            None => r.photos.clear(),
-        }
+        let mut r = look.render(&t.row);
+        pictures(Some(&member), files.as_deref(), &mut r, picture).await;
         out.push(Prepared { row: t.row, r, claim: t.claim });
     }
     out
 }
 
-/// Fetches a row's pictures into the agent's files and puts their paths into its attributes.
-async fn pictures(member: &Member, dir: &std::path::Path, row: &str, r: &mut Rendered, each: Duration) {
-    // An album's pictures are fetched together: the message waits for the slowest one, not for the sum.
-    let photos = std::mem::take(&mut r.photos);
-    let fetched = futures_util::future::join_all(photos.iter().map(|(n, file)| save(member, dir, row, n, file, each))).await;
+/// Takes a row's pictures into the agent's files and finishes its tag (server.ts finishInbound, onsen-attachments.ts
+/// attachmentMeta): a picture taken is `image_path`; one not taken is `image_error` and the id to ask for it again.
+/// The bridge's own attributes go over the tag last.
+async fn pictures(member: Option<&Member>, dir: Option<&std::path::Path>, r: &mut Rendered, each: Duration) {
+    let takes = std::mem::take(&mut r.takes);
+    let fetched = futures_util::future::join_all(takes.iter().map(|t| async move {
+        let (Some(member), Some(dir)) = (member, dir) else { return Err("no credential".to_string()) };
+        if t.url.is_empty() {
+            return Err("no url".to_string());
+        }
+        if t.size.as_deref().and_then(|s| s.parse::<f64>().ok()).is_some_and(|n| n > 25.0 * 1024.0 * 1024.0) {
+            return Err("too large (over 25 MB)".to_string());
+        }
+        save(member, dir, &t.url, t.name.as_deref(), t.mime.as_deref(), each).await
+    }))
+    .await;
     let Some(meta) = r.meta.as_object_mut() else { return };
-    for ((n, _), got) in photos.iter().zip(fetched) {
+    for (t, got) in takes.iter().zip(fetched) {
         match got {
             Ok(path) => {
-                meta.insert(format!("image_path{n}"), json!(path));
-                for key in ["attachment_file_id", "attachment_kind", "attachment_name", "attachment_mime", "attachment_size"] {
-                    meta.remove(&format!("{key}{n}"));
-                }
+                meta.insert(format!("image_path{}", t.n), json!(path));
             }
             Err(why) => {
-                meta.insert(format!("image_error{n}"), json!(why));
+                meta.insert(format!("image_error{}", t.n), json!(if t.telegram { "download failed".to_string() } else { why.chars().take(120).collect() }));
+                meta.insert(format!("attachment_kind{}", t.n), json!("photo"));
+                meta.insert(format!("attachment_file_id{}", t.n), json!(t.fid));
+                if let Some(size) = &t.size {
+                    meta.insert(format!("attachment_size{}", t.n), json!(size));
+                }
             }
         }
     }
+    crate::render::apply_client_meta(meta, &std::mem::take(&mut r.client_meta));
+}
+
+/// Takes one file Onsen keeps into the agent's files directory and returns its path. The file is named by Onsen's id for
+/// it (the extension from its name, else from its type), so one already taken is not taken again.
+pub async fn save(member: &Member, dir: &std::path::Path, file: &str, name: Option<&str>, mime: Option<&str>, timeout: Duration) -> Result<String, String> {
+    let id: String = file.strip_prefix("onsen:").map(str::to_string).or_else(|| crate::render::file_id_of(file)).unwrap_or_else(|| file.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(40).collect());
+    let from_name = name.and_then(|n| n.rsplit_once('.')).map(|(_, e)| e).filter(|e| (1..=10).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+    if let Some(ext) = from_name.map(str::to_string).or_else(|| mime.map(|m| crate::onsen::extension(m.split(';').next().unwrap_or("").trim(), ""))).filter(|e| !e.is_empty() && e != "bin") {
+        let known = dir.join(format!("onsen-{id}.{ext}"));
+        if std::fs::metadata(&known).is_ok_and(|m| m.len() > 0) {
+            return Ok(known.to_string_lossy().into_owned());
+        }
+    }
+    let (bytes, kind) = member.download(file, timeout).await?;
+    let ext = from_name.map(str::to_string).unwrap_or_else(|| crate::onsen::extension(mime.unwrap_or(&kind).split(';').next().unwrap_or("").trim(), ""));
+    let path = dir.join(format!("onsen-{id}.{}", if ext.is_empty() { "bin" } else { &ext }));
+    let to = path.clone();
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(to.parent().unwrap_or(std::path::Path::new(".")))?;
+        std::fs::write(&to, bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 /// What the usage-wall keeper's state file says about this agent.
@@ -389,6 +442,8 @@ struct Direct {
 struct Waiting {
     row: Row,
     r: Rendered,
+    /// Its pictures are being taken from Onsen: it is not delivered, and nothing of the same person goes ahead of it.
+    fetching: bool,
 }
 
 /// What an agent needs from outside itself. Absent in the lab, where messages are injected.
@@ -407,6 +462,8 @@ pub struct Deps {
     pub tmux: Option<String>,
     /// BTCC's base URL: where a refused forged message is filed for review.
     pub btcc_base: Option<String>,
+    /// The channel's allowlist file (`<state>/access.json`). Absent: no allowlist is applied (the lab).
+    pub access: Option<std::path::PathBuf>,
 }
 
 struct Agent {
@@ -604,7 +661,7 @@ impl Agent {
                 Answer::Later(pull) => match self.deps.member.clone() {
                     // Onsen is asked off the queue: a person's message that arrives meanwhile is not kept waiting for the answer.
                     Some(member) => {
-                        let (files, owner, me, ids) = (self.deps.files.clone(), self.deps.owner.clone(), self.tx.clone(), pull.ids.clone());
+                        let (files, owner, me, ids) = (self.deps.files.clone(), self.look(), self.tx.clone(), pull.ids.clone());
                         tokio::spawn(async move {
                             let got = fetch_taken(member, files, owner, ids, HOOK_TAKE, Duration::from_secs(2)).await;
                             let _ = me.send(Msg::Pulled(pull, got, reply)).await;
@@ -669,7 +726,22 @@ impl Agent {
                     if self.offered.iter().chain(&self.bound).any(|i| i.claim.as_ref().is_some_and(|c| c.item == row.id)) || self.direct.iter().any(|d| d.row == row.id) {
                         continue;
                     }
-                    let r = render(&row, self.deps.owner.as_deref());
+                    let r = self.look().render(&row);
+                    if let Some(why) = r.drop {
+                        // Not to be delivered (server.ts personArrived, takeItem): taken, and reported done with no reply.
+                        if self.finished.insert(row.id.clone()) {
+                            tracing::warn!("{}: a person's message {} is not delivered ({why}): acked", self.name, row.id);
+                            if let Some(member) = self.deps.member.clone() {
+                                let id = row.id.clone();
+                                tokio::spawn(async move {
+                                    for t in member.take(&[id], Duration::from_secs(5)).await {
+                                        member.report(&t.row.id, &t.claim, "completed", json!({ "response_message_ids": [] })).await;
+                                    }
+                                });
+                            }
+                        }
+                        continue;
+                    }
                     if r.meta["forged"] == "true" && std::env::var("MESH_ALLOW_FORGED").as_deref() != Ok("1") {
                         // An unverified sender claiming an identity that signs: never delivered, filed for a person to
                         // review (server.ts 5660-5664). Remembered, so that a later listing does not bring it back.
@@ -685,9 +757,43 @@ impl Agent {
                     }
                     match self.waiting.iter_mut().find(|w| w.row.id == row.id) {
                         Some(known) if known.row.version >= row.version => {}
-                        Some(known) => *known = Waiting { row, r },
-                        None => self.waiting.push(Waiting { row, r }),
+                        Some(known) => *known = Waiting { row, r, fetching: false },
+                        None => {
+                            // Where Onsen keeps its files, by the Telegram file id the tag carries (download_attachment asks by it).
+                            if !r.file_refs.is_empty() {
+                                let (agent, refs) = (self.name.clone(), r.file_refs.clone());
+                                let _ = self
+                                    .store
+                                    .call(move |c| {
+                                        for (tg, url) in &refs {
+                                            c.execute("INSERT OR REPLACE INTO file_ref(agent, ref, url, at) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![agent, tg, url, now_ms()])?;
+                                        }
+                                        c.execute("DELETE FROM file_ref WHERE agent = ?1 AND rowid NOT IN (SELECT rowid FROM file_ref WHERE agent = ?1 ORDER BY at DESC LIMIT 2000)", rusqlite::params![agent])
+                                    })
+                                    .await;
+                            }
+                            // Its pictures are taken now, off the agent's queue, as the daemon takes them when a message arrives.
+                            let fetching = match (&self.deps.member, &self.deps.files) {
+                                (Some(member), Some(dir)) if !r.takes.is_empty() => {
+                                    let (member, dir, me, id) = (member.clone(), dir.clone(), self.tx.clone(), row.id.clone());
+                                    let wanted: Vec<(String, Option<String>, Option<String>)> = r.takes.iter().filter(|t| !t.url.is_empty()).map(|t| (t.url.clone(), t.name.clone(), t.mime.clone())).collect();
+                                    tokio::spawn(async move {
+                                        futures_util::future::join_all(wanted.iter().map(|(url, name, mime)| save(&member, &dir, url, name.as_deref(), mime.as_deref(), Duration::from_secs(20)))).await;
+                                        let _ = me.send(Msg::Fetched(id)).await;
+                                    });
+                                    true
+                                }
+                                _ => false,
+                            };
+                            self.waiting.push(Waiting { row, r, fetching });
+                        }
                     }
+                }
+                self.pump().await;
+            }
+            Msg::Fetched(id) => {
+                if let Some(w) = self.waiting.iter_mut().find(|w| w.row.id == id) {
+                    w.fetching = false;
                 }
                 self.pump().await;
             }
@@ -1391,9 +1497,13 @@ impl Agent {
                 at += 1;
                 continue;
             }
+            if w.fetching {
+                // Its pictures are still being taken: it and what the same person wrote after it go at the next chance.
+                break;
+            }
             size += n;
-            let Waiting { row, mut r } = self.waiting.remove(at);
-            self.fetch_pictures(&row.id, &mut r).await;
+            let Waiting { row, mut r, .. } = self.waiting.remove(at);
+            self.fetch_pictures(&mut r).await;
             let key = format!("o{}", row.id);
             parts.push(tag_of(&key, &r.body, &r.meta, r.from_owner));
             self.adopt_direct(row, r, true).await;
@@ -1406,7 +1516,7 @@ impl Agent {
                     return InTurn::Later(Pull { ids, parts });
                 }
                 if let Some(member) = self.deps.member.clone() {
-                    let got = fetch_taken(member, self.deps.files.clone(), self.deps.owner.clone(), ids, HOOK_TAKE, Duration::from_secs(2)).await;
+                    let got = fetch_taken(member, self.deps.files.clone(), self.look(), ids, HOOK_TAKE, Duration::from_secs(2)).await;
                     let taken = self.store_taken(got, "bound").await;
                     parts.extend(taken.iter().map(tag));
                     self.bind_now(taken, Vec::new()).await;
@@ -1437,9 +1547,12 @@ impl Agent {
     }
 
     /// A picture is fetched, briefly, so that the model gets a path it can read. One that does not come in time stays an attachment id.
-    async fn fetch_pictures(&self, row: &str, r: &mut Rendered) {
-        let (Some(member), Some(dir)) = (self.deps.member.clone(), self.deps.files.clone()) else { return };
-        pictures(&member, &dir, row, r, Duration::from_secs(2)).await;
+    async fn fetch_pictures(&self, r: &mut Rendered) {
+        pictures(self.deps.member.as_deref(), self.deps.files.as_deref(), r, Duration::from_secs(2)).await;
+    }
+
+    fn look(&self) -> Look {
+        Look { owner: self.deps.owner.clone(), access: self.deps.access.clone(), agent: self.name.clone() }
     }
 
     /// A person's own message that is in the session now (pushed on the stream, or given with a hook's answer) without
@@ -1658,8 +1771,13 @@ impl Agent {
                 at += 1;
                 continue;
             }
-            let Waiting { row, mut r } = self.waiting.remove(at);
-            self.fetch_pictures(&row.id, &mut r).await;
+            if w.fetching {
+                // Its pictures are still being taken (the daemon, too, hands a message on once its picture is in): it
+                // and what was written after it go the moment they are.
+                return;
+            }
+            let Waiting { row, mut r, .. } = self.waiting.remove(at);
+            self.fetch_pictures(&mut r).await;
             let key = format!("o{}", row.id);
             let mut meta = r.meta.as_object().cloned().unwrap_or_default();
             meta.insert("did".into(), json!(key));
@@ -1667,7 +1785,7 @@ impl Agent {
             // The stream is looked up at the moment of each write: it may have closed, or turned out to be another process's, while a picture was fetched.
             if !self.ready("tg").is_some_and(|stream| stream.try_send(note).is_ok()) {
                 // No stream of the main's to write to at this moment (closed, or full): the row stays, and is tried again shortly.
-                self.waiting.insert(at, Waiting { row, r });
+                self.waiting.insert(at, Waiting { row, r, fetching: false });
                 self.wake_in(Duration::from_millis(500));
                 return;
             }
@@ -1824,7 +1942,7 @@ impl Agent {
                 if let (false, Some(member)) = (ids.is_empty(), self.deps.member.clone()) {
                     self.waiting.retain(|w| !ids.contains(&w.row.id));
                     self.claiming = true;
-                    let (files, owner, me) = (self.deps.files.clone(), self.deps.owner.clone(), self.tx.clone());
+                    let (files, owner, me) = (self.deps.files.clone(), self.look(), self.tx.clone());
                     tokio::spawn(async move {
                         let got = fetch_taken(member, files, owner, ids, Duration::from_secs(5), Duration::from_secs(10)).await;
                         let _ = me.send(Msg::Taken(got)).await;
@@ -2058,22 +2176,6 @@ fn registered_idle(workspace: &std::path::Path, want: Option<&str>) -> Option<(S
         idle.push((session.to_string(), pid));
     }
     if idle.len() == 1 { idle.pop() } else { None }
-}
-
-/// Fetches one file of a row into the agent's files directory and returns its path.
-pub async fn save(member: &Member, dir: &std::path::Path, item: &str, n: &str, file: &str, timeout: Duration) -> Result<String, String> {
-    let (bytes, kind) = member.download(file, timeout).await?;
-    let name: String = format!("{item}{n}-{}", file.rsplit([':', '/']).next().unwrap_or("file")).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(80).collect();
-    let path = dir.join(format!("{name}.{}", crate::onsen::extension(&kind, "")));
-    let to = path.clone();
-    tokio::task::spawn_blocking(move || {
-        std::fs::create_dir_all(to.parent().unwrap_or(std::path::Path::new(".")))?;
-        std::fs::write(&to, bytes)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-    Ok(path.to_string_lossy().into_owned())
 }
 
 async fn write_state(store: &Store, ids: Vec<i64>, state: &'static str) {

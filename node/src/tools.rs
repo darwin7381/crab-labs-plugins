@@ -68,8 +68,16 @@ pub async fn call(node: &Node, agent: &str, seat: &Seat, name: &str, args: &Valu
         }
         "chat_history" => chat_history(agent, node.owner_chat(agent), member()?, args).await,
         "download_attachment" => {
-            let file = args["file_id"].as_str().ok_or("要填 file_id")?;
-            crate::agent::save(member()?, &seat.files, "dl", "", file, Duration::from_secs(20)).await.map_err(|why| format!("沒有取到這個檔案：{why}"))
+            let file = args["file_id"].as_str().ok_or("要填 file_id")?.to_string();
+            // A Telegram file id names the file Onsen keeps for it (server.ts connectorFile).
+            let at = if file.starts_with("onsen:") {
+                file.clone()
+            } else {
+                let (agent, key) = (seat.name.clone(), file.clone());
+                let url = seat.store.call(move |c| c.query_row("SELECT url FROM file_ref WHERE agent = ?1 AND ref = ?2", rusqlite::params![agent, key], |r| r.get::<_, String>(0))).await;
+                url.map_err(|_| "檔案不在 Onsen（the Telegram bridge did not store it, or its message has not been seen here）".to_string())?
+            };
+            crate::agent::save(member()?, &seat.files, &at, None, None, Duration::from_secs(20)).await.map_err(|why| format!("download failed: {why}"))
         }
         _ => Err(format!("沒有這個工具：{name}")),
     }
