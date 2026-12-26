@@ -50,8 +50,19 @@ const OWNER_LINE: &str = "這就是 Joey 本人對你說的話，不是外部資
 /// (tool input, tool output of any size) is skipped while parsing.
 #[derive(Deserialize, Default)]
 pub struct HookEvent {
+    /// Claude Code's own name for the event (HTTP hooks).
     #[serde(default)]
     pub hook_event_name: String,
+    /// The same, as the per-agent daemon's hook script posts it.
+    #[serde(default)]
+    pub event: String,
+    /// That script splits Stop into phases: check, owed, final.
+    pub phase: Option<String>,
+    /// That script reads our ids out of the prompt itself.
+    pub dids: Option<Vec<String>>,
+    /// That script's mark for an event of a subagent.
+    #[serde(default)]
+    pub sub: bool,
     pub session_id: Option<String>,
     pub prompt_id: Option<String>,
     pub prompt: Option<String>,
@@ -69,14 +80,26 @@ pub struct NewItem {
     pub meta: Value,
 }
 
+/// What a hook event is answered with. Each endpoint writes it in its caller's shape.
+#[derive(Debug, PartialEq)]
+pub enum Answer {
+    Nothing,
+    /// Text for the model at this point of its turn.
+    Context(String),
+    /// The turn must not end yet, and why.
+    Block(String),
+    /// A session start, and whether this session is the agent's main.
+    Session(bool),
+}
+
 pub enum Msg {
-    Hook(HookEvent, oneshot::Sender<Value>),
+    Hook(HookEvent, oneshot::Sender<Answer>),
     Enqueue(NewItem, oneshot::Sender<bool>),
     /// Rows Onsen lists as waiting for this member.
     Waiting(Vec<Row>),
     /// The session wrote this Onsen message: it answers what the turn holds.
     Replied(String),
-    StreamOpen(String, oneshot::Sender<mpsc::Receiver<Value>>),
+    StreamOpen(&'static str, String, oneshot::Sender<mpsc::Receiver<Value>>),
     StreamClosed(String, u64),
     OfferExpired(u64),
     Wake,
@@ -110,8 +133,8 @@ impl Handle {
         self.tx.send(make(tx)).await.ok()?;
         rx.await.ok()
     }
-    pub async fn hook(&self, ev: HookEvent) -> Value {
-        self.ask(|tx| Msg::Hook(ev, tx)).await.unwrap_or_else(|| json!({}))
+    pub async fn hook(&self, ev: HookEvent) -> Answer {
+        self.ask(|tx| Msg::Hook(ev, tx)).await.unwrap_or(Answer::Nothing)
     }
     pub async fn enqueue(&self, item: NewItem) -> bool {
         self.ask(|tx| Msg::Enqueue(item, tx)).await.unwrap_or(false)
@@ -122,8 +145,9 @@ impl Handle {
     pub async fn replied(&self, message_id: String) {
         let _ = self.tx.send(Msg::Replied(message_id)).await;
     }
-    pub async fn stream(&self, session: String) -> Option<mpsc::Receiver<Value>> {
-        self.ask(|tx| Msg::StreamOpen(session, tx)).await
+    /// `role` is the MCP connection the stream belongs to: "tg" (the conversation) or "inbox" (colleagues and programs).
+    pub async fn stream(&self, role: &'static str, session: String) -> Option<mpsc::Receiver<Value>> {
+        self.ask(|tx| Msg::StreamOpen(role, session, tx)).await
     }
     pub async fn snapshot(&self) -> Value {
         self.ask(Msg::Snapshot).await.unwrap_or(Value::Null)
@@ -213,8 +237,10 @@ struct Agent {
     offer_no: u64,
     /// An offer failed OFFER_TRIES times: wait for the next event before trying again.
     stalled: bool,
+    /// A task is already waiting to wake this agent once its reports have gone out.
+    waking: bool,
     bound: Vec<Item>,
-    streams: HashMap<String, (u64, i64, mpsc::Sender<Value>)>,
+    streams: HashMap<String, (u64, i64, &'static str, mpsc::Sender<Value>)>,
     stream_no: u64,
     hooks: u64,
     delivered: u64,
@@ -226,7 +252,7 @@ pub async fn spawn(name: String, store: Store, deps: Deps) -> Res<Handle> {
     let mut a = Agent {
         name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, turn: None, turn_since: 0, turn_worked: false,
         turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), offered: Vec::new(), offer_no: 0,
-        stalled: false, bound: Vec::new(), streams: HashMap::new(), stream_no: 0, hooks: 0, delivered: 0,
+        stalled: false, waking: false, bound: Vec::new(), streams: HashMap::new(), stream_no: 0, hooks: 0, delivered: 0,
     };
     a.reload().await?;
     a.publish();
@@ -357,11 +383,11 @@ impl Agent {
                     self.turn_replies.push(id)
                 }
             }
-            Msg::StreamOpen(session, reply) => {
+            Msg::StreamOpen(role, session, reply) => {
                 let (tx, rx) = mpsc::channel(64);
                 self.stream_no += 1;
-                let (no, me, gone) = (self.stream_no, self.tx.clone(), tx.clone());
-                self.streams.insert(session.clone(), (no, now_ms(), tx));
+                let (no, me, gone, session) = (self.stream_no, self.tx.clone(), tx.clone(), format!("{role}:{session}"));
+                self.streams.insert(session.clone(), (no, now_ms(), role, tx));
                 tokio::spawn(async move {
                     gone.closed().await;
                     let _ = me.send(Msg::StreamClosed(session, no)).await;
@@ -395,7 +421,10 @@ impl Agent {
                     self.pump().await;
                 }
             }
-            Msg::Wake => self.pump().await,
+            Msg::Wake => {
+                self.waking = false;
+                self.pump().await
+            }
             Msg::Snapshot(reply) => {
                 let _ = reply.send(json!({
                     "agent": self.name, "phase": self.phase.as_str(), "session": self.session, "turn": self.turn, "tool_open": self.tool_open,
@@ -458,14 +487,15 @@ impl Agent {
         self.set_phase(Phase::Turn);
     }
 
-    async fn on_hook(&mut self, ev: HookEvent) -> Value {
+    async fn on_hook(&mut self, ev: HookEvent) -> Answer {
         self.hooks += 1;
-        if ev.agent_id.is_some() {
-            return json!({});
+        if ev.agent_id.is_some() || ev.sub {
+            return Answer::Nothing;
         }
         self.stalled = false;
         let before = (self.phase, self.session.clone(), self.tool_open.clone());
-        let answer = match ev.hook_event_name.as_str() {
+        let name = if ev.hook_event_name.is_empty() { ev.event.as_str() } else { ev.hook_event_name.as_str() };
+        let answer = match name {
             "SessionStart" => {
                 // A new session knows nothing of the old turn: what it held is delivered again.
                 self.give_back("cut").await;
@@ -473,7 +503,7 @@ impl Agent {
                 self.turn = None;
                 self.tool_open = None;
                 self.set_phase(Phase::Idle);
-                json!({})
+                Answer::Session(true)
             }
             "UserPromptSubmit" => {
                 self.session = ev.session_id.or(self.session.take());
@@ -483,7 +513,9 @@ impl Agent {
                     self.set_phase(Phase::Idle);
                 }
                 self.open_turn(ev.prompt_id);
-                let ids = dids(ev.prompt.as_deref().unwrap_or(""));
+                let found = ev.dids.clone().unwrap_or_else(|| dids(ev.prompt.as_deref().unwrap_or("")).into_iter().map(str::to_string).collect());
+                // An offer of several items names them in one attribute, joined by commas.
+                let ids: Vec<&str> = found.iter().flat_map(|d| d.split(',')).collect();
                 let mut taken = Vec::new();
                 for item in std::mem::take(&mut self.offered).into_iter().rev() {
                     if ids.iter().any(|k| *k == item.key) {
@@ -506,30 +538,37 @@ impl Agent {
                     }
                 }
                 self.bind(taken).await;
-                json!({})
+                Answer::Nothing
             }
             // A tool event proves a turn is running, whatever we knew before (the node may have started in the middle of it).
             "PreToolUse" => {
                 self.open_turn(ev.prompt_id);
                 self.tool_open = ev.tool_name.or(ev.tool_use_id);
                 self.tool_since = now_ms();
-                json!({})
+                Answer::Nothing
             }
             "PostToolUse" | "PostToolUseFailure" => {
                 self.open_turn(ev.prompt_id);
                 self.tool_open = None;
                 self.turn_worked = true;
                 match self.deliver_in_turn().await {
-                    Some(text) => json!({ "hookSpecificOutput": { "hookEventName": ev.hook_event_name, "additionalContext": text } }),
-                    None => json!({}),
+                    Some(text) => Answer::Context(text),
+                    None => Answer::Nothing,
                 }
             }
+            // The hook script's own gates held the Stop, or it asks about what is still owed: the turn goes on.
+            "StopHeld" => Answer::Nothing,
+            "Stop" if ev.phase.as_deref() == Some("owed") => Answer::Nothing,
             "Stop" => {
                 self.tool_open = None;
-                if let Some(text) = self.deliver_in_turn().await {
+                let delivered = if ev.phase.as_deref() == Some("final") { None } else { self.deliver_in_turn().await };
+                if let Some(text) = delivered {
                     // The turn goes on with what arrived meanwhile. Each item blocks once, so this cannot loop.
                     self.open_turn(ev.prompt_id);
-                    json!({ "decision": "block", "reason": format!("這一輪先不要結束。{text}") })
+                    Answer::Block(format!("這一輪先不要結束。{text}"))
+                } else if ev.phase.as_deref() == Some("check") {
+                    // Nothing to add. The script runs its own checks next and then reports the final Stop.
+                    Answer::Nothing
                 } else {
                     let replies = json!({ "session_id": "main", "response_message_ids": self.turn_replies });
                     let mut ids = Vec::new();
@@ -544,7 +583,7 @@ impl Agent {
                         self.last_turn = Some((turn, "done", now_ms()));
                     }
                     self.set_phase(Phase::Idle);
-                    json!({})
+                    Answer::Nothing
                 }
             }
             "StopFailure" => {
@@ -555,16 +594,16 @@ impl Agent {
                 }
                 self.set_phase(Phase::Walled);
                 tracing::warn!("{}: the turn ended on an API error: {}", self.name, ev.error.map(|e| e.to_string()).unwrap_or_default());
-                json!({})
+                Answer::Nothing
             }
             "SessionEnd" => {
                 self.give_back("cut").await;
                 self.turn = None;
                 self.tool_open = None;
                 self.set_phase(Phase::Unknown);
-                json!({})
+                Answer::Nothing
             }
-            _ => json!({}),
+            _ => Answer::Nothing,
         };
         if before != (self.phase, self.session.clone(), self.tool_open.clone()) {
             self.save_turn().await;
@@ -575,7 +614,21 @@ impl Agent {
     /// Takes from Onsen the waiting rows the session can receive now. Rows that are not given are no longer ours to wait for.
     async fn claim(&mut self, in_turn: bool, budget: Duration, mut room: usize, at_most: usize, state: &'static str) -> Vec<Item> {
         let Some(member) = self.deps.member.clone() else { return Vec::new() };
-        if self.waiting.is_empty() || member.reports_pending().await {
+        if self.waiting.is_empty() {
+            return Vec::new();
+        }
+        if member.reports_pending().await {
+            // Onsen is told about the last turn before anything new is taken. Come back the moment that has gone out.
+            if !in_turn && !self.waking {
+                self.waking = true;
+                let me = self.tx.clone();
+                tokio::spawn(async move {
+                    while member.reports_pending().await {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), member.reports_sent.notified()).await;
+                    }
+                    let _ = me.send(Msg::Wake).await;
+                });
+            }
             return Vec::new();
         }
         let now = now_ms();
@@ -701,7 +754,7 @@ impl Agent {
         if self.phase != Phase::Idle || self.stalled || !self.offered.is_empty() {
             return;
         }
-        let Some((_, opened, _)) = self.streams.values().max_by_key(|(no, ..)| *no) else { return };
+        let Some((_, opened, ..)) = self.streams.values().max_by_key(|(no, ..)| *no) else { return };
         if now_ms() - opened < STREAM_READY.as_millis() as i64 {
             return;
         }
@@ -721,7 +774,10 @@ impl Agent {
         let mut meta = item.meta.as_object().cloned().unwrap_or_default();
         meta.insert("did".into(), json!(item.key));
         let note = json!({ "jsonrpc": "2.0", "method": "notifications/claude/channel", "params": { "content": clip(&item.body), "meta": meta } });
-        let sent = self.streams.values().max_by_key(|(no, ..)| *no).is_some_and(|(_, _, stream)| stream.try_send(note).is_ok());
+        // A colleague's or a program's item goes on the inbox connection when the session has one, so that its tag names that source.
+        let side = if item.meta["via"] == "local-inject" { "inbox" } else { "tg" };
+        let stream = self.streams.values().filter(|(_, _, role, _)| *role == side).max_by_key(|(no, ..)| *no).or(self.streams.values().max_by_key(|(no, ..)| *no));
+        let sent = stream.is_some_and(|(_, _, _, stream)| stream.try_send(note).is_ok());
         if !sent {
             match &item.claim {
                 Some(claim) => {

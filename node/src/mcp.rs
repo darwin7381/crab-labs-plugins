@@ -5,10 +5,9 @@
 //! stream: nothing about a session lives in memory, so a client that reconnects
 //! after the node restarted simply goes on.
 
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use std::{convert::Infallible, time::Duration};
 
 use axum::{
-    extract::{Path, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{sse::{Event, KeepAlive, Sse}, IntoResponse, Response},
     Json,
@@ -31,11 +30,12 @@ fn session_of(headers: &HeaderMap) -> Option<String> {
     headers.get(SESSION).and_then(|v| v.to_str().ok()).filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_string)
 }
 
-pub async fn post(State(node): State<Arc<Node>>, Path(agent): Path<String>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    if let Err(refusal) = node.seat(&agent, &headers) {
+/// `role`: which of the agent's two connections this is ("tg" or "inbox"), or "all" on the node's own address.
+pub async fn post(node: &Node, agent: &str, role: &'static str, headers: &HeaderMap, body: Value) -> Response {
+    if let Err(refusal) = node.seat(agent, headers) {
         return refusal;
     }
-    let mut session = session_of(&headers);
+    let mut session = session_of(headers);
     let batch = body.is_array();
     let messages = match body {
         Value::Array(list) => list,
@@ -46,7 +46,7 @@ pub async fn post(State(node): State<Arc<Node>>, Path(agent): Path<String>, head
         if msg["method"] == "initialize" {
             session = Some(crate::http::random_hex(16));
         }
-        if let Some(answer) = handle(&node, &agent, &headers, msg).await {
+        if let Some(answer) = handle(node, agent, role, headers, msg).await {
             answers.push(answer);
         }
     }
@@ -62,7 +62,7 @@ pub async fn post(State(node): State<Arc<Node>>, Path(agent): Path<String>, head
 }
 
 /// One JSON-RPC message in; its answer out, or nothing for a notification.
-async fn handle(node: &Node, agent: &str, headers: &HeaderMap, msg: &Value) -> Option<Value> {
+async fn handle(node: &Node, agent: &str, role: &'static str, headers: &HeaderMap, msg: &Value) -> Option<Value> {
     let method = msg["method"].as_str().unwrap_or("");
     let params = &msg["params"];
     let result = match method {
@@ -71,12 +71,12 @@ async fn handle(node: &Node, agent: &str, headers: &HeaderMap, msg: &Value) -> O
             Ok(json!({
                 "protocolVersion": if VERSIONS.contains(&asked) { asked } else { VERSIONS[0] },
                 "capabilities": { "tools": { "listChanged": true }, "experimental": { "claude/channel": {} } },
-                "serverInfo": { "name": "onsen", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": INSTRUCTIONS,
+                "serverInfo": { "name": if role == "inbox" { "agent-inbox" } else { "telegram-http" }, "version": env!("CARGO_PKG_VERSION") },
+                "instructions": if role == "inbox" { tools::INBOX_INSTRUCTIONS } else { INSTRUCTIONS },
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tools::list(node.seat(agent, headers).ok()?) })),
+        "tools/list" => Ok(json!({ "tools": tools::list(node.seat(agent, headers).ok()?, role) })),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             Ok(match tools::call(node, agent, node.seat(agent, headers).ok()?, name, &params["arguments"]).await {
@@ -93,19 +93,19 @@ async fn handle(node: &Node, agent: &str, headers: &HeaderMap, msg: &Value) -> O
     })
 }
 
-pub async fn stream(State(node): State<Arc<Node>>, Path(agent): Path<String>, headers: HeaderMap) -> Response {
-    let seat = match node.seat(&agent, &headers) {
+pub async fn stream(node: &Node, agent: &str, role: &'static str, headers: &HeaderMap) -> Response {
+    let seat = match node.seat(agent, headers) {
         Ok(seat) => seat,
         Err(refusal) => return refusal,
     };
-    let session = session_of(&headers).unwrap_or_else(|| crate::http::random_hex(16));
-    let Some(rx) = seat.handle.stream(session).await else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+    let session = session_of(headers).unwrap_or_else(|| crate::http::random_hex(16));
+    let Some(rx) = seat.handle.stream(role, session).await else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
     let events = ReceiverStream::new(rx).map(|msg| Ok::<_, Infallible>(Event::default().event("message").data(msg.to_string())));
     Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(30))).into_response()
 }
 
-pub async fn close(State(node): State<Arc<Node>>, Path(agent): Path<String>, headers: HeaderMap) -> Response {
-    match node.seat(&agent, &headers) {
+pub fn close(node: &Node, agent: &str, headers: &HeaderMap) -> Response {
+    match node.seat(agent, headers) {
         Ok(_) => StatusCode::OK.into_response(),
         Err(refusal) => refusal,
     }

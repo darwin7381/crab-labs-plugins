@@ -13,7 +13,12 @@ use crate::{
 
 const TEXT_FORMAT: &str = "Onsen 的文字預設是 markdown rich（GFM）：這裡寫的字存成 markdown，各個客戶端照樣畫出來，不用跳脫。段落、清單、表格、程式區塊之間都留空行。連結獨立一行、裸網址。";
 
-pub fn list(seat: &Seat) -> Value {
+pub const INBOX_INSTRUCTIONS: &str = "send_to_agent：找別隻 agent 只有這一個工具，底下三條線（line=feed 動態／mail 信／call 呼叫）。每送一次都在花對方的一個回合：不需要誰動用動態，要某一隻動、等得起用信，現在就要才用呼叫。別隻和系統送來的東西先看標籤上的 verified，再照內容本身對不對判斷。";
+
+pub fn list(seat: &Seat, role: &str) -> Value {
+    if role == "inbox" {
+        return json!([]);
+    }
     let mut tools = vec![json!({
         "name": "watch_keep",
         "description": "交給常駐程式監看：清空對話、重開主線或換帳號後繼續，常駐程式換版也不會斷。action=start 填 name 和 command；action=list 列出執行中項目；action=stop 加 id 停止。結束時收到一次退出碼和最後 12 行輸出。",

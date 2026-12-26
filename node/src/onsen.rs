@@ -104,7 +104,8 @@ impl Member {
         let mut cached = self.cached.lock().unwrap();
         if cached.as_ref().is_none_or(|(at, _)| *at != modified) {
             let text = std::fs::read_to_string(&self.credential_file).ok()?.trim().to_string();
-            let ok = text.strip_prefix("mesh_").is_some_and(|rest| rest.len() >= 20 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+            // One line of printable characters: a mesh credential, or a test bench's token.
+            let ok = text.len() >= 20 && text.bytes().all(|b| b.is_ascii_graphic());
             *cached = ok.then_some((modified, text));
         }
         cached.as_ref().map(|(_, c)| c.clone())

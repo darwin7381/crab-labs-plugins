@@ -1,9 +1,16 @@
-//! The node's one listening socket: hook events, MCP, health.
+//! The node's listening sockets: hook events, MCP, health.
+//!
+//! An agent that moves here from the per-agent daemons keeps their two ports:
+//! the node listens on both and answers the same paths, so that agent's Claude
+//! Code needs no change at all (same plugins, same tokens, same hook script).
+//! The node's own address serves every agent under /a/{agent}/… with Claude
+//! Code's native HTTP hooks.
 
 use std::{
     collections::HashMap,
     io::Read,
-    path::Path as FsPath,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -19,7 +26,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::{
-    agent::{self, Deps, Handle, HookEvent, NewItem},
+    agent::{self, Answer, Deps, Handle, HookEvent, NewItem},
     config::Config,
     connector, mcp,
     onsen::{self, Member, Net},
@@ -30,8 +37,8 @@ use crate::{
 
 pub struct Seat {
     pub handle: Handle,
-    token: Option<String>,
-    workspace: Option<std::path::PathBuf>,
+    tokens: Vec<String>,
+    workspace: Option<PathBuf>,
     pub member: Option<Arc<Member>>,
     /// Chat id → Onsen conversation id, as Onsen answered it.
     pub conversations: Mutex<HashMap<String, Value>>,
@@ -44,6 +51,13 @@ pub struct Node {
     started: Instant,
 }
 
+/// One of an agent's own ports: which agent, and which of its two MCP connections.
+pub struct Port {
+    pub node: Arc<Node>,
+    pub agent: String,
+    pub role: &'static str,
+}
+
 impl Node {
     pub async fn start(conf: Config, store: Store, watches: Watches, mut ended: mpsc::UnboundedReceiver<Done>) -> Res<Self> {
         let net = match &conf.onsen_base {
@@ -53,10 +67,13 @@ impl Node {
         let machine = conf.machine.clone().unwrap_or_else(hostname);
         let mut seats = HashMap::new();
         for a in &conf.agents {
-            let token = match &a.token_file {
-                Some(path) => Some(std::fs::read_to_string(path).map_err(|e| format!("{}: token file: {e}", a.name))?.trim().to_string()),
-                None => None,
-            };
+            let mut tokens = Vec::new();
+            if let Some(path) = &a.token_file {
+                tokens.push(std::fs::read_to_string(path).map_err(|e| format!("{}: token file: {e}", a.name))?.trim().to_string());
+            }
+            for port in [a.tg_port, a.inbox_port].into_iter().flatten() {
+                tokens.push(port_token(&conf.token_dir(), port)?);
+            }
             let member = match (&net, &a.credential_file) {
                 (Some(net), Some(credential)) => {
                     let id_file = a.connector_id_file.clone().unwrap_or_else(|| conf.state_dir.join(format!("connector-{}", a.name)));
@@ -77,7 +94,7 @@ impl Node {
             if let Some(member) = &member {
                 connector::start(member.clone(), handle.clone());
             }
-            seats.insert(a.name.clone(), Seat { handle, token, workspace: a.workspace.clone(), member, conversations: Mutex::default() });
+            seats.insert(a.name.clone(), Seat { handle, tokens, workspace: a.workspace.clone(), member, conversations: Mutex::default() });
         }
         // A watch that ended is a message for its agent, delivered like any other.
         let handles: HashMap<String, Handle> = seats.iter().map(|(name, seat)| (name.clone(), seat.handle.clone())).collect();
@@ -91,7 +108,7 @@ impl Node {
                         key: format!("wk-{}", done.id),
                         kind: "watch_keep".into(),
                         body: format!("watch_keep「{}」{status}\n{}{tail}", done.name, done.id),
-                        meta: json!({ "chat_id": "lanes", "user": "lanes", "kind": "watch_keep", "no_reply": "true" }),
+                        meta: json!({ "chat_id": "lanes", "user": "lanes", "user_id": "lanes", "via": "lanes", "kind": "watch_keep", "no_reply": "true" }),
                     })
                     .await;
             }
@@ -99,18 +116,18 @@ impl Node {
         Ok(Self { conf, watches, seats, started: Instant::now() })
     }
 
-    /// The agent's seat, once the caller has shown that agent's token.
+    /// The agent's seat, once the caller has shown one of that agent's tokens.
     ///
     /// Never 401, and no 403 for a missing header: Claude Code remembers either for 15 minutes
     /// and skips the server. A missing header is "not ready" (503); a wrong token is 403.
     pub fn seat(&self, name: &str, headers: &HeaderMap) -> Result<&Seat, Response> {
         let seat = self.seats.get(name).ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
-        if let Some(token) = &seat.token {
+        if !seat.tokens.is_empty() {
             let Some(shown) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")) else {
                 let body = json!({ "jsonrpc": "2.0", "error": { "code": -32001, "message": "loopback token required" }, "id": null });
                 return Err((StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response());
             };
-            if !same(shown.as_bytes(), token.as_bytes()) {
+            if !seat.tokens.iter().any(|token| same(shown.as_bytes(), token.as_bytes())) {
                 return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "loopback token required" }))).into_response());
             }
         }
@@ -124,6 +141,35 @@ impl Node {
     pub fn owner_chat(&self, name: &str) -> Option<&str> {
         self.conf.agents.iter().find(|a| a.name == name)?.owner_chat.as_deref()
     }
+
+    /// Every socket the node listens on: its own, and the two ports of each agent that has them.
+    pub fn routers(self: &Arc<Self>) -> Vec<(String, Router)> {
+        let mut out = vec![(self.conf.listen.clone(), router(self.clone()))];
+        for a in &self.conf.agents {
+            for (port, role) in [(a.tg_port, "tg"), (a.inbox_port, "inbox")] {
+                if let Some(port) = port {
+                    out.push((format!("127.0.0.1:{port}"), port_router(Arc::new(Port { node: self.clone(), agent: a.name.clone(), role }))));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The loopback token of a port: the file Claude Code's header helper and the hook script already read.
+fn port_token(dir: &FsPath, port: u16) -> Res<String> {
+    let path = dir.join(port.to_string());
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let text = text.trim().to_string();
+        if (32..=128).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return Ok(text);
+        }
+    }
+    std::fs::create_dir_all(dir)?;
+    let token = random_hex(32);
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+    std::io::Write::write_all(&mut f, token.as_bytes())?;
+    Ok(token)
 }
 
 /// Compares in time that depends on the lengths only.
@@ -144,22 +190,69 @@ fn hostname() -> String {
     if ok { String::from_utf8_lossy(&buf[..end]).into_owned() } else { "unknown".into() }
 }
 
-pub fn router(node: Arc<Node>) -> Router {
+/// A PostToolUse body carries the tool's whole output.
+const BODY_LIMIT: usize = 256 * 1024 * 1024;
+
+fn router(node: Arc<Node>) -> Router {
     Router::new()
         .route("/healthz", get(health))
         .route("/a/{agent}/hook", post(hook))
         .route("/a/{agent}/inject", post(inject))
-        .route("/a/{agent}/mcp", post(mcp::post).get(mcp::stream).delete(mcp::close))
-        // A PostToolUse body carries the tool's whole output.
-        .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
+        .route(
+            "/a/{agent}/mcp",
+            post(|State(node): State<Arc<Node>>, Path(agent): Path<String>, headers: HeaderMap, Json(body): Json<Value>| async move { mcp::post(&node, &agent, "all", &headers, body).await })
+                .get(|State(node): State<Arc<Node>>, Path(agent): Path<String>, headers: HeaderMap| async move { mcp::stream(&node, &agent, "tg", &headers).await })
+                .delete(|State(node): State<Arc<Node>>, Path(agent): Path<String>, headers: HeaderMap| async move { mcp::close(&node, &agent, &headers) }),
+        )
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(node)
 }
 
+fn port_router(port: Arc<Port>) -> Router {
+    Router::new()
+        .route("/healthz", get(port_health))
+        .route("/lanes/main-event", post(main_event))
+        .route(
+            "/mcp",
+            post(|State(p): State<Arc<Port>>, headers: HeaderMap, Json(body): Json<Value>| async move { mcp::post(&p.node, &p.agent, p.role, &headers, body).await })
+                .get(|State(p): State<Arc<Port>>, headers: HeaderMap| async move { mcp::stream(&p.node, &p.agent, p.role, &headers).await })
+                .delete(|State(p): State<Arc<Port>>, headers: HeaderMap| async move { mcp::close(&p.node, &p.agent, &headers) }),
+        )
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .with_state(port)
+}
+
+/// Claude Code's own HTTP hook: its JSON in, its JSON out.
 async fn hook(State(node): State<Arc<Node>>, Path(agent): Path<String>, headers: HeaderMap, Json(ev): Json<HookEvent>) -> Response {
-    match node.seat(&agent, &headers) {
-        Ok(seat) => Json(seat.handle.hook(ev).await).into_response(),
-        Err(refusal) => refusal,
-    }
+    let seat = match node.seat(&agent, &headers) {
+        Ok(seat) => seat,
+        Err(refusal) => return refusal,
+    };
+    let name = ev.hook_event_name.clone();
+    Json(match seat.handle.hook(ev).await {
+        Answer::Context(text) => json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": text } }),
+        Answer::Block(reason) => json!({ "decision": "block", "reason": reason }),
+        Answer::Nothing | Answer::Session(_) => json!({}),
+    })
+    .into_response()
+}
+
+/// The per-agent daemon's hook script posts here: the same events, in that script's own words.
+async fn main_event(State(port): State<Arc<Port>>, headers: HeaderMap, Json(ev): Json<HookEvent>) -> Response {
+    let seat = match port.node.seat(&port.agent, &headers) {
+        Ok(seat) => seat,
+        Err(refusal) => return refusal,
+    };
+    let checking = ev.event == "Stop" && ev.phase.as_deref() == Some("check");
+    Json(match seat.handle.hook(ev).await {
+        Answer::Context(text) => json!({ "additionalContext": text }),
+        Answer::Block(reason) => json!({ "block": reason }),
+        Answer::Session(main) => json!({ "accepted": main }),
+        // Nothing to hold the Stop for: the script goes on to report the final Stop.
+        Answer::Nothing if checking => json!({ "item_stop": "done" }),
+        Answer::Nothing => json!({}),
+    })
+    .into_response()
 }
 
 /// Lab only: a message without Onsen.
@@ -186,4 +279,14 @@ async fn health(State(node): State<Arc<Node>>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"), "uptime_seconds": node.started.elapsed().as_secs(),
         "watches_running": node.watches.running(), "agents": agents,
     }))
+}
+
+async fn port_health(State(port): State<Arc<Port>>) -> Json<Value> {
+    let agent = match port.node.seats.get(&port.agent) {
+        Some(seat) => seat.handle.snapshot().await,
+        None => Value::Null,
+    };
+    // `active_sessions` and `main_phase` are the names the per-agent daemon's health answer uses; scripts read them.
+    Json(json!({ "status": "ok", "client": "onsen-node", "version": env!("CARGO_PKG_VERSION"), "role": port.role,
+                 "active_sessions": agent["streams"], "main_phase": agent["phase"], "agent": agent }))
 }

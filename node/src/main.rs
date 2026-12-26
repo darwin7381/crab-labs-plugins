@@ -38,13 +38,23 @@ async fn run() -> Res<()> {
     let store = store::Store::open(&conf.state_dir.join("node.db"))?;
     let (watches, ended) = watch::Watches::start(store.clone(), conf.state_dir.join("watch")).await?;
     let node = Arc::new(http::Node::start(conf.clone(), store, watches, ended).await?);
-    let listener = tokio::net::TcpListener::bind(&conf.listen).await?;
-    tracing::info!("onsen-node {} on {} with {} agent(s)", env!("CARGO_PKG_VERSION"), listener.local_addr()?, conf.agents.len());
-    // Event streams never end by themselves, so a signal ends the process; all state is already in the database.
-    tokio::select! {
-        r = axum::serve(listener, http::router(node)) => r?,
-        _ = stop_signal() => tracing::info!("stopping"),
+    // Every address is bound before any is served: a port that cannot be had is an error, not half a start.
+    let mut serving = Vec::new();
+    for (address, router) in node.routers() {
+        let listener = tokio::net::TcpListener::bind(&address).await.map_err(|e| format!("cannot listen on {address}: {e}"))?;
+        serving.push((listener, router));
     }
+    tracing::info!("onsen-node {} with {} agent(s) on {} address(es), first {}", env!("CARGO_PKG_VERSION"), conf.agents.len(), serving.len(), conf.listen);
+    for (listener, router) in serving {
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, router).await {
+                tracing::error!("a listener stopped: {e}");
+            }
+        });
+    }
+    // Event streams never end by themselves, so a signal ends the process; all state is already in the database.
+    stop_signal().await;
+    tracing::info!("stopping");
     Ok(())
 }
 

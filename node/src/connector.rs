@@ -97,7 +97,11 @@ async fn observe(member: Arc<Member>, agent: Handle, taking: Arc<AtomicBool>) {
 /// The status record of one agent, in the shape Onsen's contract gives it. Unknown is null, never a guess.
 pub fn body(s: &Status) -> Value {
     let time = |ms: i64| if ms > 0 { json!(iso(ms)) } else { Value::Null };
+    // Hook events prove a live session even while its stream is reconnecting.
+    let online = s.stream || s.phase == "turn";
     let (activity, turn, doing, blockers) = match s.phase {
+        // Offline is offline for every session: nothing is claimed about what it does.
+        _ if !online => ("unknown", Value::Null, Value::Null, json!([])),
         "turn" => {
             let doing = match &s.tool {
                 Some(tool) => json!({ "kind": "tool", "tool": tool, "since": time(s.tool_since) }),
@@ -113,16 +117,17 @@ pub fn body(s: &Status) -> Value {
             json!([{ "id": format!("main:usage_limit:-:{}", s.since), "reason": "usage_limit", "since": time(s.since), "until": null,
                      "menu_kind": null, "assignee": null, "action_id": null, "summary": null }]),
         ),
-        _ => ("unknown", Value::Null, Value::Null, json!([])),
+        // Connected, and no event yet: starting. A starting main is idle, never "processing".
+        _ => ("idle", Value::Null, Value::Null, json!([])),
     };
     let last_turn = match &s.last_turn {
         Some((id, outcome, at)) => json!({ "id": id, "outcome": outcome, "ended_at": time(*at) }),
         None => Value::Null,
     };
     json!({
-        "presence": if s.stream { "online" } else { "offline" },
-        "presence_reason": if s.stream { Value::Null } else { json!("disconnected") },
-        "lifecycle": if s.phase == "unknown" { "starting" } else { "ready" },
+        "presence": if online { "online" } else { "offline" },
+        "presence_reason": if online { Value::Null } else { json!("disconnected") },
+        "lifecycle": if !online { "stopped" } else if s.phase == "unknown" { "starting" } else { "ready" },
         "main_session_id": "main",
         "sessions": [{ "id": "main", "kind": "main", "thread_id": null, "activity": activity, "activity_since": time(s.since),
                        "turn": turn, "doing": doing, "blockers": blockers, "last_turn": last_turn }],
@@ -148,10 +153,18 @@ mod tests {
     }
 
     #[test]
-    fn idle_has_no_turn_and_unknown_is_not_idle() {
+    fn the_combinations_the_contract_allows() {
+        // Not connected: offline, stopped, and nothing said about the session.
         let b = body(&Status { phase: "idle", since: 1000, ..Default::default() });
-        assert!(b["sessions"][0]["turn"].is_null() && b["sessions"][0]["doing"].is_null());
-        assert_eq!(b["presence"], "offline");
-        assert_eq!(body(&Status { phase: "unknown", ..Default::default() })["sessions"][0]["activity"], "unknown");
+        assert_eq!((b["presence"].as_str(), b["lifecycle"].as_str(), b["sessions"][0]["activity"].as_str()), (Some("offline"), Some("stopped"), Some("unknown")));
+        assert_eq!(b["presence_reason"], "disconnected");
+        // Connected before any event: starting, with an idle main.
+        let b = body(&Status { phase: "unknown", stream: true, ..Default::default() });
+        assert_eq!((b["presence"].as_str(), b["lifecycle"].as_str(), b["sessions"][0]["activity"].as_str()), (Some("online"), Some("starting"), Some("idle")));
+        // Idle may carry a blocker: at the usage limit there is no turn, and no new input is taken.
+        let b = body(&Status { phase: "walled", stream: true, since: 5, ..Default::default() });
+        assert_eq!(b["sessions"][0]["activity"], "idle");
+        assert_eq!(b["sessions"][0]["blockers"][0]["reason"], "usage_limit");
+        assert!(b["sessions"][0]["turn"].is_null());
     }
 }

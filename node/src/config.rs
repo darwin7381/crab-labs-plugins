@@ -18,8 +18,17 @@ pub struct Config {
     /// This machine's name in connector strings. Absent: the host name.
     #[serde(default)]
     pub machine: Option<String>,
+    /// Where the loopback token of each agent port lives, one file named by the port. Absent: ~/.claude/agent-inbox/mcp-tokens.
+    #[serde(default)]
+    pub token_dir: Option<PathBuf>,
     #[serde(default, rename = "agent")]
     pub agents: Vec<AgentConf>,
+}
+
+impl Config {
+    pub fn token_dir(&self) -> PathBuf {
+        self.token_dir.clone().unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/agent-inbox/mcp-tokens"))
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -28,6 +37,12 @@ pub struct AgentConf {
     /// File holding the bearer token this agent's Claude Code sends. Absent: no check (lab).
     #[serde(default)]
     pub token_file: Option<PathBuf>,
+    /// The two ports of the per-agent daemons this agent used before. The node listens on them
+    /// and answers the same paths, so the agent's Claude Code needs no change.
+    #[serde(default)]
+    pub tg_port: Option<u16>,
+    #[serde(default)]
+    pub inbox_port: Option<u16>,
     /// The agent's workspace: where its watch commands run.
     #[serde(default)]
     pub workspace: Option<PathBuf>,
