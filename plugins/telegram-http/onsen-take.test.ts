@@ -3948,3 +3948,45 @@ test('a single item larger than the tool budget still goes first with its existi
   await r.sync()
   expect((await r.hook('PostToolUse')).additionalContext).toContain('small')
 })
+
+test('after a hold the content check only sees later bindings, even if an earlier item now appears owed', async () => {
+  const r = await mainRig(), a = r.f.add('first'), b = r.f.add('second'), c = r.f.add('late')
+  await r.bind(a); r.status('busy'); r.enqueue(b); await r.hook('PostToolUse')
+  r.owing(a.id)
+  expect((await r.hook('Stop')).block).toContain(a.id)
+  await r.sync()
+  r.owing(b.id)
+  r.enqueue(c); await r.hook('PostToolUse')
+  const next = await r.hook('Stop', { stop_hook_active: true })
+  expect(next.block).toBeUndefined()
+  expect(next.item_stop).toBe('check')
+  expect(next.items!.map(it => it.mid)).toEqual([String(c.number)])
+  const report = { phase: 'owed' as const, stop_hook_active: true, owed_mids: [String(c.number)] }
+  expect((await r.hook('Stop', report)).accepted).toBe(true)
+  expect((await r.hook('Stop', report)).accepted).toBeUndefined()
+  expect((await r.hook('Stop')).item_stop).toBe('done')
+  await r.sync()
+  expect(r.outcomes(a.id)).toEqual(['in_session', 'owed'])
+  expect(r.outcomes(b.id)).toEqual(['in_session'])
+  expect(r.outcomes(c.id)).toEqual(['in_session', 'owed'])
+})
+
+test('the tool limit includes wrappers at 9000 characters and defers the first extra character without a take receiver', async () => {
+  const r = await mainRig()
+  r.useLegacyCopy(true)
+  await r.hook('UserPromptSubmit')
+  const post = async () => (await r.hook('PostToolUse')).additionalContext!
+  const pair = (size: number) => {
+    r.enqueue(r.f.add('a' + size, 'call', { payload: { text: 'a'.repeat(size) } }), true)
+    r.enqueue(r.f.add('b' + size, 'call', { payload: { text: 'last' } }), true)
+  }
+  pair(1)
+  const overhead = (await post()).length - 1
+  pair(9000 - overhead)
+  const fits = await post()
+  expect(fits.length).toBe(9000)
+  expect(fits).toContain('last')
+  pair(9001 - overhead)
+  expect(await post()).not.toContain('last')
+  expect(await post()).toContain('last')
+})

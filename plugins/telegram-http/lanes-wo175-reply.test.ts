@@ -281,3 +281,55 @@ test('same sender reaches one main turn at each boundary and only the addressed 
     }
   } finally { L.useItemReceiver(undefined); claims.stop(); take.stop(); client.stop(); await f.stop() }
 })
+
+test('401 answered, 402 reminded, then 403 bound after the hold gets exactly one reminder', async () => {
+  const f = fakeItems()
+  const client = new OnsenClient({ dir, agent: 'adam', record: true, base: f.base, credential: () => 'test-member', log: () => {} })
+  const take = new TakeMode('adam', client.request.bind(client), () => {}, () => {}, 'mac-mini')
+  const claims = new Claims(join(dir, 'late-claims.json'), client, () => {}, () => {}, f.now)
+  client.watchItemReports(line => claims.replay(line), (...args) => claims.acknowledged(...args))
+  const prompt = { pid: process.pid, prompt_id: 'late-call', transcript_path: join(dir, 'late.jsonl') }
+  const tool = async () => {
+    await client.syncNow(true)
+    return L.__mainEvent({ ...prompt, event: 'PostToolUse', tool_name: 'Read', ...mainToolUse(prompt.transcript_path) })
+  }
+  const add = (id: string) => {
+    const ev = item({ btcc: '71' + id, call_id: id })
+    const row = f.add('late-' + id, 'call', { from: 'chiron', call_id: id, payload: { text: ev.text } })
+    L.toMainDirect({ ...ev, onsen_items: [itemRef(row)] })
+    return ev.id
+  }
+  try {
+    await take.probe()
+    L.useItemReceiver(new ItemReceiver(take, claims, () => {}))
+    await L.__mainEvent({ ...prompt, event: 'UserPromptSubmit' })
+    const first = add('401')
+    add('402')
+    expect((await tool()).additionalContext).toMatch(/71401[\s\S]*71402/)
+    expect(await L.mainSentTo('chiron', null, '71401', '這次的計算結果是 46。', 'answer-401')).toEqual([first])
+    L.mainReplied(null, 82)
+    const check = (stop_hook_active = true) => L.__mainEvent({ ...prompt, event: 'Stop', phase: 'check', stop_hook_active })
+    const a = await check(false)
+    expect(a.block).toContain('71402')
+    expect(a.block).not.toContain('71401')
+    await L.__mainEvent({ ...prompt, event: 'StopHeld' })
+    add('403')
+    expect((await tool()).additionalContext).toContain('71403')
+    const b = await check()
+    expect(b.block).toContain('71403')
+    expect(b.block).not.toMatch(/71401|71402/)
+    expect(b.items).toEqual([])
+    await L.__mainEvent({ ...prompt, event: 'StopHeld' })
+    const last = await check()
+    expect(last.block).toBeUndefined()
+    expect(last.item_stop).toBe('done')
+    await L.__mainEvent({ ...prompt, event: 'Stop', phase: 'final' })
+    f.advance(4000)
+    claims.statusRecord(L.__main().currentGen()!.session_id, 'idle', () => 0, 4000)
+    await client.syncNow(true)
+    for (const row of f.rows.values()) {
+      const reports = f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)
+      expect(reports).toEqual(row.id === 'late-401' ? ['in_session', 'completed'] : ['in_session', 'owed', 'completed'])
+    }
+  } finally { L.useItemReceiver(undefined); claims.stop(); take.stop(); client.stop(); await f.stop() }
+})

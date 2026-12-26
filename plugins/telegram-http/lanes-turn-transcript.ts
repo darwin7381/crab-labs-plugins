@@ -8,7 +8,6 @@ export function turnMark(path?: string): Mark | null {
 const SETUP = new Set(['attachment', 'file-history-snapshot', 'queue-operation', 'last-prompt', 'mode', 'permission-mode', 'atis-latch', 'data-flow-records', 'api-request-route'])
 const ACTIVITY = new Set(['api-request', 'api-request-blob', 'api-request-shape', 'assistant', 'system', 'call-started'])
 const inconclusive = new WeakMap<Mark, string>()
-
 // UserPromptSubmit can fall on either side of the user row. Both Stop records
 // must be newer than the mark, and the same prompt must own the entire suffix.
 export function promptState(mark: Mark | null, path: string, session: string, prompt: string): 'ended' | 'not_run' | undefined {

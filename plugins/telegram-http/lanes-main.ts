@@ -934,7 +934,8 @@ export function createMain(E: MainEnv) {
   }
   function markOwed(g: Row, prompt: string, rows: Row[], eventIds: string[]): void {
     for (const row of rows) if (row.onsen_items && eventIds.includes(row.event)) E.itemReceiver?.()?.report(row.onsen_items, 'owed')
-    setTurn(g, 'in_turn', { stop_held: true, owed_hold: prompt, owed_events: eventIds })
+    const named = g.owed_hold === prompt ? g.owed_events ?? [] : []
+    setTurn(g, 'in_turn', { stop_held: true, owed_hold: prompt, owed_events: [...named, ...eventIds], owed_bound: turnWork(g, prompt).events })
   }
 
   async function offerNext(): Promise<void> {
@@ -1231,9 +1232,8 @@ export function createMain(E: MainEnv) {
     const info = tool && got.length && !wall.active ? prepareInfo(mb) : null
     if (tool && got.length > 1) {
       const extras = [carryResume(g, [], prompt)?.text, info && digestText(info.text), notes].filter(Boolean)
-      for (let n = 2; n <= got.length; n++) {
-        if ([renderPulled(got.slice(0, n), true), ...extras].join('\n').length > TOOL_CONTEXT_MAX) { got.length = n - 1; break }
-      }
+      const cut = got.findIndex((_, i) => i > 0 && [renderPulled(got.slice(0, i + 1), 'full'), ...extras].join('\n').length > TOOL_CONTEXT_MAX)
+      if (cut > 0) got.length = cut
     }
     if (got.some(r => r.onsen_items)) {
       got = await receiveRows(got, true, () => currentGen() === g && g.prompt_id === prompt && g.state === 'in_turn' && ['idle', 'busy'].includes(member() ?? ''))
@@ -1279,15 +1279,15 @@ export function createMain(E: MainEnv) {
     return `<channel source="${SRC[r.via] ?? r.via}" ${attrs}>\n${merged ?? deliveryText(r, r.review_ids ? contentOf(r) : contentOf(r).slice(0, BODY_MAX))}\n</channel>`
   }
   const digestText = (text: string) => `〔車道摘要（只讓你知道，不是新的指示）〕\n${text}`
-  function renderPulled(rs: Row[], tool = false, history = true): string {
-    const body = (r: Row) => {
-      const text = contentOf(r)
-      const shown = !history && text.length > TOOL_CONTEXT_MAX ? text.slice(0, BODY_MAX) : text
-      return !history && r.onsen_items?.some((ref: ItemRef) => ref.kind === 'message') ? shown : deliveryText(r, shown)
-    }
+  function renderPulled(rs: Row[], tool?: 'full' | 'compact'): string {
     // a notice (Onsen's mention item, kind mention on the lanes' own chat) is told as the digest is: only for the main to know
     const isInfo = (r: Row): boolean => r.kind === 'digest' || r.kind === 'ledger_summary' || metaOf(r.notif).kind === 'mention'
     const info = rs.filter(isInfo), msgs = rs.filter(r => !isInfo(r))
+    const body = (r: Row) => {
+      const text = contentOf(r)
+      const shown = tool === 'compact' && msgs.length === 1 ? text.slice(0, BODY_MAX) : text
+      return tool === 'compact' && r.onsen_items?.some((ref: ItemRef) => ref.kind === 'message') ? shown : deliveryText(r, shown)
+    }
     return ['〔交給主線｜這一回合進行中送到的訊息，交給你接著處理。每則訊息的寄件人看 user，mesh 訊息看 verified。'
       + '照平常處理：問的就回答，交代的就照做（能馬上做的現在做，其餘接在手上這一步之後），對話裡用 reply 回，mesh 用 send_to_agent 回；已經處理過的不用重做。〕',
       ...rs.filter(r => r.carried_resume).map(r => r.carried_resume.text),
@@ -1905,20 +1905,21 @@ export function createMain(E: MainEnv) {
         const hint = n === 'Bash' ? E.crawlHint?.(b.tool_input?.command) : ''
         const notes = withRestartNote({ additionalContext: hint }, b).additionalContext
         const got = await pull(J().get('main', g.id)!, p, b, undefined, notes)
-        const context = (history: boolean) => [got.length ? renderPulled(got, true, history) : '', notes].filter(Boolean).join('\n')
+        const context = (mode: 'full' | 'compact') => [got.length ? renderPulled(got, mode) : '', notes].filter(Boolean).join('\n')
         // A person's earlier chat history is available only in the /take response.
-        const text = context(true)
-        return text ? { additionalContext: text.length > TOOL_CONTEXT_MAX ? context(false) : text } : {}
+        const text = context('full')
+        return text ? { additionalContext: text.length > TOOL_CONTEXT_MAX ? context('compact') : text } : {}
       }
       case 'Stop': {
         if (b.phase === 'owed') {
-          if (!p || b.stop_hook_active || !takingItems() || g.state !== 'in_turn' || g.prompt_id !== p) return {}
+          if (!p || b.stop_hook_active && g.owed_hold !== p || !takingItems() || g.state !== 'in_turn' || g.prompt_id !== p) return {}
           const holding = g.owed_hold === p
           const prior: string[] = holding ? g.owed_events ?? [] : []
           const rows = unsettled(g, p).filter(r => r.state === 'bound' && !prior.includes(r.event) && b.owed_mids?.includes(aidItem(r).mid))
           if (!rows.length) return {}
-          markOwed(g, p, rows, [...prior, ...rows.map(r => r.event)])
-          return holding ? {} : { accepted: true }
+          const fresh = !holding || rows.some(r => !g.owed_bound?.includes(r.event))
+          markOwed(g, p, rows, rows.map(r => r.event))
+          return fresh ? { accepted: true } : {}
         }
         if (p) beginTurn(g, p, undefined, b.source)
         const session = b.session_id || g.session_id
@@ -1939,16 +1940,16 @@ export function createMain(E: MainEnv) {
           if (!t) return openWork ? { block: openWork } : {}
           // 002q (M3), 002w (B): the main's turn may not end silently while it still owes what the turn works on, the rule the lane stop applies to a
           // lane: a Joey line, a peer's answer, a scheduler receipt, handed to it or open on what it owns. Code, no model, before the aids; over turnWork
-          // (a turn that took in nothing is asked about the work it carries on). One hold per turn (owed_hold on the gen), naming each: the next Stop of
-          // the same turn ends it, and what is still owed stays open on its event.
+          // (a turn that took in nothing is asked about the work it carries on).
           const gen = J().get('main', g.id)!
           const take = takingItems()
           let block: string | undefined
-          // A delivery above or another gate can set stop_hook_active before
-          // the first report check. Only our own hold spends this turn's chance.
-          const alreadyHeld = gen.owed_hold === p
+          // Each hold covers the events bound so far. Later deliveries get their own check.
+          const prior: string[] = gen.owed_hold === p ? gen.owed_bound ?? gen.owed_events ?? [] : []
+          const fresh = t.events.filter(id => !prior.includes(id))
+          const alreadyHeld = gen.owed_hold === p && !fresh.length
           if (!alreadyHeld && E.mainOwed && !(take && t.carried)) {
-            const owed = E.mainOwed(t.events, p)
+            const owed = E.mainOwed(fresh, gen.owed_hold === p ? undefined : p)
             if (owed.length) {
               markOwed(gen, p, t.items, owed.map(o => o.id))
               block = `（收尾核對，不是新的指示：下面是你這一輪已經收過的訊息，做過的不要重做，漏掉的才處理）這一輪還欠事沒交代，先不要結束：${owed.map(o => `#${o.messageId ?? o.id} ${o.from}「${firstWords(o.text)}」：${o.owes.join('、')}`).join('；')}。Joey 用 reply 回（一則可以回全部），同事用 send_to_agent 回，排程用 ~/.claude/tools/btcc-receipt complete <run> 回執；做完再結束這一輪。`
@@ -1960,7 +1961,8 @@ export function createMain(E: MainEnv) {
             block = block ? `${block}\n${openWork}` : openWork
           }
           if (block && !take) return { block }
-          const its = t.carried ? [] : t.items.filter(r => r.state === 'bound').map(aidItem), w = t.carried ? work.get(g.id) : undefined
+          const its = t.carried ? [] : t.items.filter(r => r.state === 'bound' && (!take || !prior.includes(r.event) &&
+            !(gen.owed_hold === p && gen.owed_events?.includes(r.event)))).map(aidItem), w = t.carried ? work.get(g.id) : undefined
           return { ...itemStop, ...(block && { block }), items: its, outputs: outputs.get(p) ?? [], ...(w ? { context: { items: w.items, outputs: w.outputs } } : {}),
             turn: turnOf(J().get('main', g.id)!, p), ...(E.memory ? E.memory() : { proposals: [], curator: false }) }   // PL5: the memory gate's facts
         }
@@ -2265,8 +2267,7 @@ export function createMain(E: MainEnv) {
       if (state === 'not_run' && !g.tool_open) {
         tellClosed(settle(g, unfinished(unsettled(g, g.prompt_id)), 'no_request').capped)
         setTurn(g, wall.active ? 'walled' : 'idle', { prompt_id: null, tool_open: null, stopped_prompt: null })
-        await pump()
-        return
+        return pump()
       }
     }
     const held = m === 'waiting' || wall.active || !!(g && E.modelRefused?.(g.session_id))

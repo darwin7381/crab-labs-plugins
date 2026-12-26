@@ -135,7 +135,9 @@ How items move:
   prompt names (`did="..."`).
 - **Pull.** A busy gen takes eligible queued items at its next verified PostToolUse or at Stop. The daemon matches the full tool ID against
   an assistant `tool_use` in the registered main transcript before binding queued items to the running prompt. An unverified call leaves them
-  queued. See [the check, log fields and Nestor's incident timeline](main-tool-pull.md).
+  queued. At PostToolUse, the daemon sizes the messages, wrappers, digest and notes before requesting claims. It takes the first
+  item and as many following items as fit in 9,000 characters. The rest keep their place in the queue. Stop uses a block reason.
+  See [the check, log fields and Nestor's incident timeline](main-tool-pull.md).
 
 Fields:
 - `kind`: `joey`, `peer`, `alert`, `digest`, `handoff` or `carry`.
@@ -172,11 +174,13 @@ Fields:
 | `gone` | `end_reason`: `asked` (/restart, /kill_stuck), `killed` (`kill -0` failed), `exited` (SessionEnd), or `replaced` (another process took the role, or /main renew) |
 
 Other fields: `pid`, `session_id`, `transcript_path`, `source`, `error`, and `stopped_prompt` on an `idle` gen: the
-prompt whose Stop made it idle (a later event of that prompt re-opens the turn; see "A turn ends at its last Stop"). `owed_hold` (the prompt) and
-`owed_events` (002q): the turn that the Stop check held because it still owed Joey a line, and those events (see "The main's Stop" below).
+prompt whose Stop made it idle (a later event of that prompt re-opens the turn; see "A turn ends at its last Stop"). `owed_hold` identifies the prompt held for an obligation.
+`owed_events` lists the events named so far and `owed_bound` records all events bound at the last hold.
 
-A blocked Stop sets `stop_held` on the open turn. A missing terminal hook leaves it open through idle readings
-and the usual stuck alert. M2 keeps the polling offset in memory and includes `turn_mark` in turn and hook
+A blocked Stop sets `stop_held` on the open turn. After 60 seconds without a hook, an idle screen lets the tick check the
+last MiB of the transcript for an unheld turn. A successful Stop summary followed by its duration after the mark
+allows final Stop processing. A prompt with only setup records and no open tool returns its unfinished work.
+M2 keeps the polling offset in memory and includes `turn_mark` in turn and hook
 boundary rows. On daemon restart, polling begins at the current transcript EOF. An appended
 main user interruption marker for its session and prompt closes M2 as idle with `interrupted_prompt`. M1 preserves
 the bindings and Onsen claims. A hook or new transcript activity of that prompt restores M2 to `in_turn` and logs
@@ -208,8 +212,8 @@ that took in nothing the owed hold asked nothing, mark_no_reply marked nothing, 
    question `openObs` asks of a lane): a `joey` line, a peer's `answer` or a `receipt`, `handed` to it (Joey's own message to the main, a hand-over,
    including the give-up hand-over's 「由你回報 Joey 一次」, a peer's message the router gave the main), or `open` where the main owns the obligation or the
    event (an answer the router promised in its name). Not `met`, `requested`, `dropped` or `merged`; a `commitment` (the main's own promise for later) is
-   no turn's. When work is still owed, the daemon may hold the prompt once and list the open reports, answers and scheduler receipts.
-   The gen records `owed_hold` and `owed_events`. Only a prior obligation hold for this prompt skips this check.
+   no turn's. The daemon lists outstanding reports, answers and scheduler receipts once per event.
+   After a hold, only events newly bound to that prompt can trigger another obligation reminder.
    Delivery or another gate can set `stop_hook_active` before the first report check.
    Unpaid obligations stay open. Step 1 can still deliver new work.
 3. The aids' facts: `items` (the turn's bound items but the digest), `outputs` (its reply / send_to_agent calls), `turn`, `proposals`, `curator`.
