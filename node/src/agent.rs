@@ -119,6 +119,23 @@ pub enum Answer {
     Session(bool),
     /// The answer to the hook script's end-of-turn check, or to its question before a reply is sent: the script's own JSON.
     Check(Value),
+    /// Inside the agent only: the answer waits for rows asked of Onsen, off the agent's queue.
+    Later(Pull),
+}
+
+/// A hook's answer that is still being put together: what it already holds, and the rows asked of Onsen for it.
+#[derive(Debug, PartialEq)]
+pub struct Pull {
+    ids: Vec<String>,
+    /// The tags of what was bound to the turn for this answer already.
+    parts: Vec<String>,
+}
+
+/// A row Onsen gave, rendered, its pictures fetched: ready to be stored and delivered.
+pub struct Prepared {
+    row: Row,
+    r: Rendered,
+    claim: String,
 }
 
 pub enum Msg {
@@ -137,6 +154,10 @@ pub enum Msg {
     Caller(&'static str, String, oneshot::Sender<bool>),
     /// Onsen gave the claim on a row that was pushed into the session before asking.
     Claimed(String, String),
+    /// The row asked of Onsen to start a turn with (nothing, when Onsen gave none).
+    Taken(Vec<Prepared>),
+    /// The rows asked of Onsen for a hook's answer, and where the answer goes.
+    Pulled(Pull, Vec<Prepared>, oneshot::Sender<Answer>),
     OfferExpired(u64),
     Wake,
     /// The process is being replaced: every stream is ended so that its connection closes. Claude Code connects again at once.
@@ -246,6 +267,59 @@ struct Item {
     tries: u32,
     claim: Option<Claim>,
     from_owner: bool,
+}
+
+/// What a hook's answer holds for the running turn.
+enum InTurn {
+    Nothing,
+    Text(String),
+    /// More is asked of Onsen: the answer follows.
+    Later(Pull),
+}
+
+impl InTurn {
+    fn of(parts: Vec<String>) -> Self {
+        if parts.is_empty() { InTurn::Nothing } else { InTurn::Text(joined(&parts)) }
+    }
+}
+
+/// The text a hook's answer hands to the turn: the fixed head, then each item in its tag.
+fn joined(parts: &[String]) -> String {
+    std::iter::once(HEAD.to_string()).chain(parts.iter().cloned()).collect::<Vec<_>>().join("\n")
+}
+
+/// Asks Onsen for rows and fetches their pictures. Runs off the agent's queue: nothing else of the agent waits for it.
+async fn fetch_taken(member: Arc<Member>, files: Option<std::path::PathBuf>, owner: Option<String>, ids: Vec<String>, budget: Duration, picture: Duration) -> Vec<Prepared> {
+    let mut out = Vec::new();
+    for t in member.take(&ids, budget).await {
+        let mut r = render(&t.row, owner.as_deref());
+        match &files {
+            Some(dir) => pictures(&member, dir, &t.row.id, &mut r, picture).await,
+            None => r.photos.clear(),
+        }
+        out.push(Prepared { row: t.row, r, claim: t.claim });
+    }
+    out
+}
+
+/// Fetches a row's pictures into the agent's files and puts their paths into its attributes.
+async fn pictures(member: &Member, dir: &std::path::Path, row: &str, r: &mut Rendered, each: Duration) {
+    for (n, file) in std::mem::take(&mut r.photos) {
+        let fetched = save(member, dir, row, &n, &file, each).await;
+        if let Some(meta) = r.meta.as_object_mut() {
+            match fetched {
+                Ok(path) => {
+                    meta.insert(format!("image_path{n}"), json!(path));
+                    for key in ["attachment_file_id", "attachment_kind", "attachment_name", "attachment_mime", "attachment_size"] {
+                        meta.remove(&format!("{key}{n}"));
+                    }
+                }
+                Err(why) => {
+                    meta.insert(format!("image_error{n}"), json!(why));
+                }
+            }
+        }
+    }
 }
 
 /// What the usage-wall keeper's state file says about this agent.
@@ -370,6 +444,8 @@ struct Agent {
     turn_watched: bool,
     keeper: Option<Keeper>,
     keeper_read_at: i64,
+    /// A row has been asked of Onsen to start a turn with, and the answer is not in yet.
+    claiming: bool,
     stream_no: u64,
     hooks: u64,
     delivered: u64,
@@ -381,7 +457,7 @@ pub async fn spawn(name: String, store: Store, deps: Deps) -> Res<Handle> {
     let mut a = Agent {
         name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, main_pid: None, turn: None, turn_since: 0, turn_worked: false,
         turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), finished: Default::default(), offered: Vec::new(), offer_no: 0,
-        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), stream_peers: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), direct: Vec::new(), turn_items: Vec::new(), turn_outputs: Vec::new(), turn_calls: VecDeque::new(), prev_turn_since: None, carried: (Vec::new(), Vec::new()), owed_hold: None, turn_watched: false, keeper: None, keeper_read_at: 0, stream_no: 0, hooks: 0, delivered: 0,
+        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), stream_peers: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), direct: Vec::new(), turn_items: Vec::new(), turn_outputs: Vec::new(), turn_calls: VecDeque::new(), prev_turn_since: None, carried: (Vec::new(), Vec::new()), owed_hold: None, turn_watched: false, keeper: None, keeper_read_at: 0, claiming: false, stream_no: 0, hooks: 0, delivered: 0,
     };
     a.reload().await?;
     a.publish();
@@ -500,10 +576,53 @@ impl Agent {
 
     async fn on(&mut self, m: Msg) {
         match m {
-            Msg::Hook(ev, reply) => {
-                let answer = self.on_hook(ev).await;
-                let _ = reply.send(answer);
+            Msg::Hook(ev, reply) => match self.on_hook(ev).await {
+                Answer::Later(pull) => match self.deps.member.clone() {
+                    // Onsen is asked off the queue: a person's message that arrives meanwhile is not kept waiting for the answer.
+                    Some(member) => {
+                        let (files, owner, me, ids) = (self.deps.files.clone(), self.deps.owner.clone(), self.tx.clone(), pull.ids.clone());
+                        tokio::spawn(async move {
+                            let got = fetch_taken(member, files, owner, ids, HOOK_TAKE, Duration::from_secs(2)).await;
+                            let _ = me.send(Msg::Pulled(pull, got, reply)).await;
+                        });
+                    }
+                    None => {
+                        let _ = reply.send(if pull.parts.is_empty() { Answer::Nothing } else { Answer::Context(joined(&pull.parts)) });
+                    }
+                },
+                answer => {
+                    let _ = reply.send(answer);
+                    self.pump().await;
+                }
+            },
+            Msg::Pulled(pull, got, reply) => {
+                let items = self.store_taken(got, "bound").await;
+                let mut parts = pull.parts;
+                if self.phase == Phase::Turn {
+                    parts.extend(items.iter().map(tag));
+                    self.bind_now(items, Vec::new()).await;
+                } else {
+                    // The turn ended while Onsen answered: they start the next one.
+                    let ids = items.iter().map(|i| i.id).collect();
+                    self.queued.extend(items);
+                    self.mark(ids, "queued").await;
+                }
+                let _ = reply.send(if parts.is_empty() { Answer::Nothing } else { Answer::Context(joined(&parts)) });
                 self.pump().await;
+            }
+            Msg::Taken(got) => {
+                self.claiming = false;
+                let mut items = self.store_taken(got, "offered").await;
+                match items.pop() {
+                    Some(item) if self.phase == Phase::Idle && !self.stalled && self.offered.is_empty() => self.offer(item).await,
+                    Some(item) => {
+                        // A turn began meanwhile: it rides that turn's next boundary.
+                        let id = item.id;
+                        self.queued.push_back(item);
+                        self.mark(vec![id], "queued").await;
+                    }
+                    None => self.pump().await,
+                }
             }
             Msg::Enqueue(new, reply) => {
                 let _ = reply.send(self.enqueue(new).await);
@@ -879,9 +998,10 @@ impl Agent {
                 if name == "PostToolUse" {
                     self.note_call(&ev);
                 }
-                match self.deliver_in_turn().await {
-                    Some(text) => Answer::Context(text),
-                    None => Answer::Nothing,
+                match self.deliver_in_turn(false).await {
+                    InTurn::Text(text) => Answer::Context(text),
+                    InTurn::Later(pull) => Answer::Later(pull),
+                    InTurn::Nothing => Answer::Nothing,
                 }
             }
             // The hook script's own gates held the Stop, or it asks about what is still owed: the turn goes on.
@@ -902,8 +1022,8 @@ impl Agent {
             }
             "Stop" => {
                 self.tool_open = None;
-                let delivered = if ev.phase.as_deref() == Some("final") { None } else { self.deliver_in_turn().await };
-                if let Some(text) = delivered {
+                let delivered = if ev.phase.as_deref() == Some("final") { InTurn::Nothing } else { self.deliver_in_turn(true).await };
+                if let InTurn::Text(text) = delivered {
                     // The turn goes on with what arrived meanwhile. Each item blocks once, so this cannot loop.
                     self.open_turn(ev.prompt_id);
                     Answer::Block(format!("這一輪先不要結束。{text}"))
@@ -1011,36 +1131,44 @@ impl Agent {
     }
 
     /// Takes from Onsen the waiting rows the session can receive now. Rows that are not given are no longer ours to wait for.
-    async fn claim(&mut self, in_turn: bool, budget: Duration, mut room: usize, at_most: usize, state: &'static str) -> Vec<Item> {
-        let Some(member) = self.deps.member.clone() else { return Vec::new() };
+    /// Onsen is told about the last turn before anything new is taken from it (contract C:378). When reports are still
+    /// on their way and the session is idle, the agent is woken the moment they have gone out.
+    async fn may_take(&mut self, in_turn: bool) -> bool {
+        let Some(member) = self.deps.member.clone() else { return false };
         if self.waiting.is_empty() {
-            return Vec::new();
+            return false;
         }
-        if member.reports_pending().await {
-            // Onsen is told about the last turn before anything new is taken. Come back the moment that has gone out.
-            if !in_turn && !self.waking {
-                self.waking = true;
-                let me = self.tx.clone();
-                tokio::spawn(async move {
-                    while member.reports_pending().await {
-                        let _ = tokio::time::timeout(Duration::from_secs(2), member.reports_sent.notified()).await;
-                    }
-                    let _ = me.send(Msg::Wake).await;
-                });
-            }
-            return Vec::new();
+        if !member.reports_pending().await {
+            return true;
         }
+        if !in_turn && !self.waking {
+            self.waking = true;
+            let me = self.tx.clone();
+            tokio::spawn(async move {
+                while member.reports_pending().await {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), member.reports_sent.notified()).await;
+                }
+                let _ = me.send(Msg::Wake).await;
+            });
+        }
+        false
+    }
+
+    /// Which waiting rows to ask Onsen for now. Never a person's own message: that one goes in from what Onsen listed,
+    /// without asking first (`push_persons`, `deliver_in_turn`).
+    fn pick(&self, in_turn: bool, mut room: usize, at_most: usize) -> Vec<String> {
         let now = now_ms();
         let mut ids = Vec::new();
         for w in &self.waiting {
-            if ids.len() >= at_most || (in_turn && !w.r.in_turn) || w.r.not_before.is_some_and(|t| t > now) {
+            let person = w.r.from_owner || w.row.kind == "message";
+            if person || ids.len() >= at_most || (in_turn && !w.r.in_turn) || w.r.not_before.is_some_and(|t| t > now) {
                 continue;
             }
             // To start a turn with it, its own connection has to be there. Inside a turn it goes in with the hook's answer.
             if !in_turn && self.ready(self.side(&w.r.meta)).is_none() {
                 continue;
             }
-            if !in_turn && !self.wall_allows(w.r.from_owner || w.row.kind == "message", Some(&w.row.id)) {
+            if !in_turn && !self.wall_allows(false, Some(&w.row.id)) {
                 continue;
             }
             if in_turn && self.wall_since.is_some() && self.wall_refused.contains(&w.row.id) {
@@ -1053,36 +1181,15 @@ impl Agent {
             room = room.saturating_sub(size);
             ids.push(w.row.id.clone());
         }
-        if ids.is_empty() {
-            return Vec::new();
-        }
-        let taken = member.take(&ids, budget).await;
-        self.waiting.retain(|w| !ids.contains(&w.row.id));
+        ids
+    }
+
+    /// Rows Onsen gave are stored before anything is done with them: one that cannot be stored is given back.
+    async fn store_taken(&mut self, prepared: Vec<Prepared>, state: &'static str) -> Vec<Item> {
         let mut out = Vec::new();
-        for t in taken {
-            let mut r = render(&t.row, self.deps.owner.as_deref());
-            // A picture is fetched now, so that the model gets a path it can read. One that does not come in time stays an attachment id.
-            for (n, file) in std::mem::take(&mut r.photos) {
-                let fetched = match &self.deps.files {
-                    Some(dir) => save(&member, dir, &t.row.id, &n, &file, if in_turn { Duration::from_secs(2) } else { Duration::from_secs(10) }).await,
-                    None => Err("no place for files".to_string()),
-                };
-                if let Some(meta) = r.meta.as_object_mut() {
-                    match fetched {
-                        Ok(path) => {
-                            meta.insert(format!("image_path{n}"), json!(path));
-                            for key in ["attachment_file_id", "attachment_kind", "attachment_name", "attachment_mime", "attachment_size"] {
-                                meta.remove(&format!("{key}{n}"));
-                            }
-                        }
-                        Err(why) => {
-                            meta.insert(format!("image_error{n}"), json!(why));
-                        }
-                    }
-                }
-            }
-            let key = format!("o{}", t.row.id);
-            let row = (self.name.clone(), key.clone(), t.row.kind.clone(), r.body.clone(), r.meta.to_string(), t.row.id.clone(), t.claim.clone(), r.from_owner);
+        for Prepared { row: taken, r, claim } in prepared {
+            let key = format!("o{}", taken.id);
+            let row = (self.name.clone(), key.clone(), taken.kind.clone(), r.body.clone(), r.meta.to_string(), taken.id.clone(), claim.clone(), r.from_owner);
             let id = self
                 .store
                 .call(move |c| {
@@ -1095,19 +1202,20 @@ impl Agent {
                 })
                 .await;
             match id {
-                Ok(id) => out.push(Item { id, key, body: r.body, meta: r.meta, tries: 0, claim: Some(Claim { item: t.row.id, claim: t.claim }), from_owner: r.from_owner }),
+                Ok(id) => out.push(Item { id, key, body: r.body, meta: r.meta, tries: 0, claim: Some(Claim { item: taken.id, claim }), from_owner: r.from_owner }),
                 Err(e) => {
                     // Not stored means not safe to deliver: give it back.
                     tracing::error!("{}: a taken row could not be stored: {e}", self.name);
-                    member.report(&t.row.id, &t.claim, "not_taken", json!({})).await;
+                    self.report(&Claim { item: taken.id, claim }, "not_taken", json!({})).await;
                 }
             }
         }
         out
     }
 
-    /// What can ride into the running turn now, rendered and bound to it.
-    async fn deliver_in_turn(&mut self) -> Option<String> {
+    /// What can ride into the running turn now, rendered and bound to it. `wait`: the answer may wait for Onsen here (a
+    /// turn's end); otherwise the rows still to be asked of Onsen make the answer one for later.
+    async fn deliver_in_turn(&mut self, wait: bool) -> InTurn {
         let mut items = Vec::new();
         let mut size = HEAD.encode_utf16().count();
         while let Some(next) = self.queued.front() {
@@ -1119,25 +1227,113 @@ impl Agent {
             items.extend(self.queued.pop_front());
         }
         let local: Vec<i64> = items.iter().map(|i| i.id).collect();
-        if self.queued.is_empty() {
-            let room = CONTEXT_MAX.saturating_sub(size);
-            items.extend(self.claim(true, HOOK_TAKE, room, 100, "bound").await);
+        let mut parts: Vec<String> = items.iter().map(tag).collect();
+        self.bind_now(items, local).await;
+        if !self.queued.is_empty() {
+            return InTurn::of(parts);
         }
-        if items.is_empty() {
-            return None;
+        // The person's own messages that no stream carried in: from what Onsen listed, without asking first.
+        let mut at = 0;
+        while at < self.waiting.len() {
+            let w = &self.waiting[at];
+            let person = w.r.from_owner || w.row.kind == "message";
+            let n = w.r.body.encode_utf16().count().min(BODY_MAX) + 400;
+            if !person || self.wall_refused.contains(&w.row.id) || self.direct.iter().any(|d| d.row == w.row.id) || (!parts.is_empty() && size + n > CONTEXT_MAX) {
+                at += 1;
+                continue;
+            }
+            size += n;
+            let Waiting { row, mut r } = self.waiting.remove(at);
+            self.fetch_pictures(&row.id, &mut r).await;
+            let key = format!("o{}", row.id);
+            parts.push(tag_of(&key, &r.body, &r.meta, r.from_owner));
+            self.adopt_direct(row, r, true).await;
         }
-        let text = std::iter::once(HEAD.to_string()).chain(items.iter().map(tag)).collect::<Vec<_>>().join("\n");
+        if self.may_take(true).await {
+            let ids = self.pick(true, CONTEXT_MAX.saturating_sub(size), 100);
+            if !ids.is_empty() {
+                self.waiting.retain(|w| !ids.contains(&w.row.id));
+                if !wait {
+                    return InTurn::Later(Pull { ids, parts });
+                }
+                if let Some(member) = self.deps.member.clone() {
+                    let got = fetch_taken(member, self.deps.files.clone(), self.deps.owner.clone(), ids, HOOK_TAKE, Duration::from_secs(2)).await;
+                    let taken = self.store_taken(got, "bound").await;
+                    parts.extend(taken.iter().map(tag));
+                    self.bind_now(taken, Vec::new()).await;
+                }
+            }
+        }
+        InTurn::of(parts)
+    }
+
+    /// Items that go into the running turn with a hook's answer: counted, told to Onsen, known to the end-of-turn check.
+    /// `local`: the ones whose stored state still has to follow (the answer does not wait for the disk).
+    async fn bind_now(&mut self, items: Vec<Item>, local: Vec<i64>) {
         self.delivered += items.len() as u64;
         for item in &items {
             if let Some(claim) = &item.claim {
                 self.report(claim, "in_session", json!({ "session_id": "main" })).await;
             }
+            let fact = turn_item(&item.key, &item.body, &item.meta, item.claim.as_ref().map(|c| c.item.clone()), item.from_owner);
+            if !self.turn_items.iter().any(|t| t.key == fact.key) {
+                self.turn_items.push(fact);
+            }
         }
         self.bound.extend(items);
-        // The answer must not wait for the disk: the write is ordered behind it on the store thread.
-        let store = self.store.clone();
-        tokio::spawn(async move { write_state(&store, local, "bound").await });
-        Some(text)
+        if !local.is_empty() {
+            let store = self.store.clone();
+            tokio::spawn(async move { write_state(&store, local, "bound").await });
+        }
+    }
+
+    /// A picture is fetched, briefly, so that the model gets a path it can read. One that does not come in time stays an attachment id.
+    async fn fetch_pictures(&self, row: &str, r: &mut Rendered) {
+        let (Some(member), Some(dir)) = (self.deps.member.clone(), self.deps.files.clone()) else { return };
+        pictures(&member, &dir, row, r, Duration::from_secs(2)).await;
+    }
+
+    /// A person's own message that is in the session now (pushed on the stream, or given with a hook's answer) without
+    /// Onsen having been asked: remembered across a restart, known to the turn, and Onsen is told for as long as it takes.
+    async fn adopt_direct(&mut self, row: Row, r: Rendered, in_turn: bool) {
+        self.delivered += 1;
+        let key = format!("o{}", row.id);
+        let stored = (self.name.clone(), key.clone(), row.kind.clone(), r.body.clone(), r.meta.to_string(), row.id.clone(), r.from_owner);
+        let id = self
+            .store
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO item(agent, key, kind, body, meta, state, queued_at, onsen_item, claim, from_owner) VALUES (?1, ?2, ?3, ?4, ?5, 'direct', ?6, ?7, NULL, ?8)
+                     ON CONFLICT(agent, key) DO UPDATE SET body = ?4, meta = ?5, state = 'direct', queued_at = ?6, claim = NULL",
+                    rusqlite::params![stored.0, stored.1, stored.2, stored.3, stored.4, now_ms(), stored.5, stored.6],
+                )?;
+                c.query_row("SELECT id FROM item WHERE agent = ?1 AND key = ?2", rusqlite::params![stored.0, stored.1], |r| r.get::<_, i64>(0))
+            })
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!("{}: a delivered message could not be stored: {e}", self.name);
+                0
+            });
+        let fact = turn_item(&key, &r.body, &r.meta, Some(row.id.clone()), r.from_owner);
+        if in_turn && !self.turn_items.iter().any(|t| t.key == fact.key) {
+            self.turn_items.push(fact.clone());
+        }
+        self.direct.push(Direct { item: fact, row: row.id.clone(), id, claim: None, mid: in_turn, stopped_at: None });
+        if let Some(member) = self.deps.member.clone() {
+            let (me, row) = (self.tx.clone(), row.id);
+            tokio::spawn(async move {
+                // Onsen is told for as long as it takes: the message is already where it belongs.
+                let mut wait = 1;
+                for _ in 0..40 {
+                    if let Some(t) = member.take(std::slice::from_ref(&row), Duration::from_secs(5)).await.pop() {
+                        let _ = me.send(Msg::Claimed(row, t.claim)).await;
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    wait = (wait * 2).min(30);
+                }
+            });
+        }
     }
 
     async fn bind(&mut self, items: Vec<Item>) {
@@ -1321,25 +1517,7 @@ impl Agent {
                 continue;
             }
             let Waiting { row, mut r } = self.waiting.remove(at);
-            if let (Some(member), Some(dir)) = (self.deps.member.clone(), self.deps.files.clone()) {
-                // A picture is fetched now, briefly, so that the model gets a path it can read. One that does not come in time stays an attachment id.
-                for (n, file) in std::mem::take(&mut r.photos) {
-                    let fetched = save(&member, &dir, &row.id, &n, &file, Duration::from_secs(2)).await;
-                    if let Some(meta) = r.meta.as_object_mut() {
-                        match fetched {
-                            Ok(path) => {
-                                meta.insert(format!("image_path{n}"), json!(path));
-                                for key in ["attachment_file_id", "attachment_kind", "attachment_name", "attachment_mime", "attachment_size"] {
-                                    meta.remove(&format!("{key}{n}"));
-                                }
-                            }
-                            Err(why) => {
-                                meta.insert(format!("image_error{n}"), json!(why));
-                            }
-                        }
-                    }
-                }
-            }
+            self.fetch_pictures(&row.id, &mut r).await;
             let key = format!("o{}", row.id);
             let mut meta = r.meta.as_object().cloned().unwrap_or_default();
             meta.insert("did".into(), json!(key));
@@ -1350,43 +1528,8 @@ impl Agent {
                 self.waiting.insert(at, Waiting { row, r });
                 return;
             }
-            self.delivered += 1;
-            let stored = (self.name.clone(), key, row.kind.clone(), r.body.clone(), r.meta.to_string(), row.id.clone(), r.from_owner);
-            let id = self
-                .store
-                .call(move |c| {
-                    c.execute(
-                        "INSERT INTO item(agent, key, kind, body, meta, state, queued_at, onsen_item, claim, from_owner) VALUES (?1, ?2, ?3, ?4, ?5, 'direct', ?6, ?7, NULL, ?8)
-                         ON CONFLICT(agent, key) DO UPDATE SET body = ?4, meta = ?5, state = 'direct', queued_at = ?6, claim = NULL",
-                        rusqlite::params![stored.0, stored.1, stored.2, stored.3, stored.4, now_ms(), stored.5, stored.6],
-                    )?;
-                    c.query_row("SELECT id FROM item WHERE agent = ?1 AND key = ?2", rusqlite::params![stored.0, stored.1], |r| r.get::<_, i64>(0))
-                })
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::error!("{}: a pushed message could not be stored: {e}", self.name);
-                    0
-                });
-            let fact = turn_item(&format!("o{}", row.id), &r.body, &r.meta, Some(row.id.clone()), r.from_owner);
-            if self.phase == Phase::Turn && !self.turn_items.iter().any(|t| t.key == fact.key) {
-                self.turn_items.push(fact.clone());
-            }
-            self.direct.push(Direct { item: fact, row: row.id.clone(), id, claim: None, mid: self.phase == Phase::Turn, stopped_at: None });
-            if let Some(member) = self.deps.member.clone() {
-                let (me, row) = (self.tx.clone(), row.id);
-                tokio::spawn(async move {
-                    // Onsen is told for as long as it takes: the message is already where it belongs.
-                    let mut wait = 1;
-                    for _ in 0..40 {
-                        if let Some(t) = member.take(std::slice::from_ref(&row), Duration::from_secs(5)).await.pop() {
-                            let _ = me.send(Msg::Claimed(row, t.claim)).await;
-                            return;
-                        }
-                        tokio::time::sleep(Duration::from_secs(wait)).await;
-                        wait = (wait * 2).min(30);
-                    }
-                });
-            }
+            let in_turn = self.phase == Phase::Turn;
+            self.adopt_direct(row, r, in_turn).await;
         }
     }
 
@@ -1527,11 +1670,22 @@ impl Agent {
                 tracing::info!("{}: the usage wall is over (the keeper says so)", self.name);
             }
         }
-        let item = match self.queued.iter().position(|i| self.ready(self.side(&i.meta)).is_some() && self.wall_allows(i.from_owner, i.claim.as_ref().map(|c| c.item.as_str()))) {
-            Some(at) => self.queued.remove(at),
-            None => self.claim(false, Duration::from_secs(5), usize::MAX, 1, "offered").await.pop(),
-        };
+        let item = self.queued.iter().position(|i| self.ready(self.side(&i.meta)).is_some() && self.wall_allows(i.from_owner, i.claim.as_ref().map(|c| c.item.as_str()))).and_then(|at| self.queued.remove(at));
         let Some(item) = item else {
+            // Nothing of our own to start a turn with: the next row is asked of Onsen, off the agent's queue, one request at a time.
+            if !self.claiming && self.may_take(false).await {
+                let ids = self.pick(false, usize::MAX, 1);
+                if let (false, Some(member)) = (ids.is_empty(), self.deps.member.clone()) {
+                    self.waiting.retain(|w| !ids.contains(&w.row.id));
+                    self.claiming = true;
+                    let (files, owner, me) = (self.deps.files.clone(), self.deps.owner.clone(), self.tx.clone());
+                    tokio::spawn(async move {
+                        let got = fetch_taken(member, files, owner, ids, Duration::from_secs(5), Duration::from_secs(10)).await;
+                        let _ = me.send(Msg::Taken(got)).await;
+                    });
+                    return;
+                }
+            }
             if self.wall_since.is_some() && (!self.queued.is_empty() || !self.waiting.is_empty()) {
                 // Something waits for the wall's pace or for its end: look again when the pace allows, and at the keeper's file meanwhile.
                 let pace = (self.wall_refused_at + WALL_PACE.as_millis() as i64 - now_ms()).clamp(1_000, 5_000);
@@ -1543,6 +1697,11 @@ impl Agent {
             }
             return;
         };
+        self.offer(item).await;
+    }
+
+    /// One item is written on its own connection's stream: it starts the idle session's next turn.
+    async fn offer(&mut self, item: Item) {
         let mut meta = item.meta.as_object().cloned().unwrap_or_default();
         meta.insert("did".into(), json!(item.key));
         let note = json!({ "jsonrpc": "2.0", "method": "notifications/claude/channel", "params": { "content": clip(&item.body), "meta": meta } });
@@ -1766,8 +1925,12 @@ fn clip(body: &str) -> &str {
 }
 
 fn tag(item: &Item) -> String {
+    tag_of(&item.key, &item.body, &item.meta, item.from_owner)
+}
+
+fn tag_of(key: &str, body: &str, meta: &Value, from_owner: bool) -> String {
     let mut attrs = String::new();
-    if let Some(meta) = item.meta.as_object() {
+    if let Some(meta) = meta.as_object() {
         for (k, v) in meta {
             let v = match v {
                 Value::String(s) => s.clone(),
@@ -1779,10 +1942,10 @@ fn tag(item: &Item) -> String {
             }
         }
     }
-    let owner = if item.from_owner { format!("\n{OWNER_LINE}") } else { String::new() };
+    let owner = if from_owner { format!("\n{OWNER_LINE}") } else { String::new() };
     // The model tells who speaks by this name: the conversation, or the colleagues' and programs' connection.
-    let source = if item.meta["via"] == "local-inject" { "agent-inbox" } else { "telegram" };
-    format!("<channel source=\"{source}\"{attrs} did=\"{}\">\n{}\n</channel>{owner}", item.key, clip(&item.body))
+    let source = if meta["via"] == "local-inject" { "agent-inbox" } else { "telegram" };
+    format!("<channel source=\"{source}\"{attrs} did=\"{}\">\n{}\n</channel>{owner}", key, clip(body))
 }
 
 #[cfg(test)]

@@ -335,7 +335,7 @@ async fn hook(State(node): State<Arc<Node>>, Path(agent): Path<String>, headers:
             Some(reason) => json!({ "decision": "block", "reason": reason }),
             None => json!({}),
         },
-        Answer::Nothing | Answer::Session(_) => json!({}),
+        Answer::Nothing | Answer::Session(_) | Answer::Later(_) => json!({}),
     }))
 }
 
@@ -356,7 +356,7 @@ async fn main_event(State(port): State<Arc<Port>>, headers: HeaderMap, Json(ev):
         Answer::Block(reason) => json!({ "block": reason }),
         Answer::Session(main) => json!({ "accepted": main }),
         Answer::Check(v) => v,
-        Answer::Nothing => json!({}),
+        Answer::Nothing | Answer::Later(_) => json!({}),
     }))
 }
 
