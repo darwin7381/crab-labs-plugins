@@ -171,6 +171,9 @@ describe('part 3: what changed on purpose', () => {
   test('a mode change from quota-site reaches the main at its next opportunity', () => {
     expect(d(modeCall, idle)).toMatchObject({ target: 'main_now', rule: 'quota-site-mode' })
     expect(d(modeCall, busy)).toMatchObject({ target: 'main_after_step', rule: 'quota-site-mode' })
+    // a receiver whose roster has no quota-site derives `external` (sourceKindOf)
+    expect(d({ ...modeCall, kind: 'external' }, idle)).toMatchObject({ target: 'main_now', rule: 'quota-site-mode' })
+    expect(d({ ...modeCall, kind: 'external', unverified: true }, idle).rule).not.toBe('quota-site-mode')
     expect(d(modeCall, { member: 'walled' })).toMatchObject({ target: 'held:wall', then: 'main' })
     expect(d(modeCall, { member: 'starting' })).toMatchObject({ target: 'held:starting', then: 'main' })
   })
