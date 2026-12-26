@@ -317,6 +317,8 @@ test('another Stop hook blocks the turn: the continued turn ends done exactly on
   const a = await joey('A：先查發票 4471')
   const p = P()
   await hook(g, 'UserPromptSubmit', { prompt_id: p, dids: [a] })
+  expect((await hook(g, 'Stop', { prompt_id: p })).block).toContain('A：先查發票 4471')
+  await hook(g, 'StopHeld', { prompt_id: p })
   await hook(g, 'PostToolUse', { prompt_id: p, tool_name: 'mcp__plugin_telegram-http_telegram-http__reply', tool_input: { text: '查好了：4471 已付' } })
   await hook(g, 'Stop', { prompt_id: p }); await hook(g, 'Stop', { prompt_id: p, phase: 'final' })
   expect(state(a)).toBe('done')
@@ -329,7 +331,12 @@ test('another Stop hook blocks the turn: the continued turn ends done exactly on
   expect(state(c)).toBe('queued'); expect(offers.length).toBe(k + 1)                        // nothing is offered into the continued turn
   await hook(g, 'PostToolUse', { prompt_id: p, tool_name: 'Bash' })
   expect(M().items(r => r.id === c)[0]).toMatchObject({ state: 'bound', prompt_id: p, via_pull: true })
+  const later = await hook(g, 'Stop', { prompt_id: p, stop_hook_active: true })
+  expect(later.block).toContain('C：回合進行中送到')
+  expect(later.block).not.toContain('A：先查發票 4471')
+  await hook(g, 'StopHeld', { prompt_id: p })
   const chk = await hook(g, 'Stop', { prompt_id: p, stop_hook_active: true })
+  expect(chk.block).toBeUndefined()
   expect(chk.items!.map(i => i.body)).toEqual(['A：先查發票 4471', 'C：回合進行中送到'])
   expect(chk.outputs!.map(o => o.text)).toEqual(['查好了：4471 已付'])                      // the turn's replies before the block still count for it
   await hook(g, 'Stop', { prompt_id: p, phase: 'final' })
