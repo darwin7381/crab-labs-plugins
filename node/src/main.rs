@@ -1,0 +1,47 @@
+//! onsen-node: one process per machine. Every agent on the machine is a row in
+//! the database and one task here, never a process of its own.
+//!
+//! Nothing in this program polls. Claude Code posts its hook events to us, the
+//! kernel tells us when a watched command ends, and a timer is armed only while
+//! something is actually pending.
+
+mod agent;
+mod config;
+mod http;
+mod mcp;
+mod store;
+mod tools;
+mod watch;
+
+use std::{path::PathBuf, sync::Arc};
+
+pub type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+#[tokio::main]
+async fn main() -> Res<()> {
+    tracing_subscriber::fmt().with_ansi(false).with_target(false).init();
+    let path = std::env::args().nth(1).map(PathBuf::from).ok_or("usage: onsen-node <node.toml>")?;
+    let conf = config::load(&path)?;
+    std::fs::create_dir_all(&conf.state_dir)?;
+    let store = store::Store::open(&conf.state_dir.join("node.db"))?;
+    let (watches, ended) = watch::Watches::start(store.clone(), conf.state_dir.join("watch")).await?;
+    let node = Arc::new(http::Node::start(conf.clone(), store, watches, ended).await?);
+    let listener = tokio::net::TcpListener::bind(&conf.listen).await?;
+    tracing::info!("onsen-node {} on {} with {} agent(s)", env!("CARGO_PKG_VERSION"), listener.local_addr()?, conf.agents.len());
+    // Event streams never end by themselves, so a signal ends the process; all state is already in the database.
+    tokio::select! {
+        r = axum::serve(listener, http::router(node)) => r?,
+        _ = stop_signal() => tracing::info!("stopping"),
+    }
+    Ok(())
+}
+
+async fn stop_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+    tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+}
