@@ -154,6 +154,8 @@ pub enum Msg {
     Fetched(String),
     /// Onsen answered a report of a claim.
     Acked(crate::onsen::Ack),
+    /// Is the agent's queue being worked? Answered at once.
+    Ping(oneshot::Sender<()>),
     /// The session wrote this Onsen message: it answers what the turn holds.
     Replied(String),
     /// The connection it belongs to, its session id, the port its opener connected from.
@@ -214,6 +216,12 @@ impl Handle {
     }
     pub async fn waiting(&self, rows: Vec<Row>) {
         let _ = self.tx.send(Msg::Waiting(rows)).await;
+    }
+
+    /// True when the agent answers within the guard time: what it last published is still its own, live account.
+    pub async fn alive(&self, guard: Duration) -> bool {
+        let (tx, rx) = oneshot::channel();
+        self.tx.try_send(Msg::Ping(tx)).is_ok() && tokio::time::timeout(guard, rx).await.is_ok_and(|r| r.is_ok())
     }
 
     pub async fn acked(&self, ack: crate::onsen::Ack) {
@@ -884,6 +892,9 @@ impl Agent {
                 self.pump().await;
             }
             Msg::Acked(ack) => self.acknowledged(ack).await,
+            Msg::Ping(reply) => {
+                let _ = reply.send(());
+            }
             Msg::Fetched(id) => {
                 if let Some(w) = self.waiting.iter_mut().find(|w| w.row.id == id) {
                     w.fetching = false;
@@ -963,7 +974,9 @@ impl Agent {
                     // Kept with the row, so that a restart of this program still knows the claim to report on.
                     let (id, claim) = (d.id, claimed.claim.clone());
                     let _ = self.store.call(move |c| c.execute("UPDATE item SET claim = ?2 WHERE id = ?1", rusqlite::params![id, claim])).await;
-                    self.report(&claimed, "in_session", json!({ "session_id": "main" })).await;
+                    // Told with the time it was really put into the session, not the time of this report (Onsen 0.46.2).
+                    let at = crate::onsen::iso(self.direct.iter().find(|d| d.row == row).map(|d| d.at).unwrap_or_else(now_ms));
+                    self.report(&claimed, "in_session", json!({ "session_id": "main", "at": at })).await;
                     self.publish();
                 } else if let Some(s) = self.stopped.iter_mut().find(|s| s.row == row) {
                     // Its turn ended before Onsen answered: it is completed with the others, once the session is at rest.

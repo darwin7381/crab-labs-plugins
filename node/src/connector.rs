@@ -63,9 +63,19 @@ async fn listen(member: Arc<Member>, agent: Handle, taking: Arc<AtomicBool>) {
 async fn observe(member: Arc<Member>, agent: Handle, taking: Arc<AtomicBool>) {
     let mut status = agent.status.clone();
     let mut refused = String::new();
+    // The record is the agent's own account of itself, and it renews every claim it lists. One that the agent could
+    // not have refreshed is sent once more at most (onsen-observation.ts: a beat's fallback, never a second one).
+    let mut fresh = std::time::Instant::now();
     loop {
         let now = status.borrow_and_update().clone();
-        if taking.load(Ordering::Relaxed) {
+        if agent.alive(Duration::from_millis(1000)).await {
+            fresh = std::time::Instant::now();
+        }
+        let stale = fresh.elapsed() > Duration::from_secs(16);
+        if stale {
+            tracing::warn!("{}: the agent has not answered for {} s: its status record is not sent again, so its claims are not renewed from a stale account", member.name, fresh.elapsed().as_secs());
+        }
+        if taking.load(Ordering::Relaxed) && !stale {
             match member.observation(body(&now), &now.held).await {
                 Ok((200, _)) => refused.clear(),
                 Ok((409, answer)) if code_of(&answer) == "not_current_connector" => taking.store(false, Ordering::Relaxed),
@@ -101,11 +111,20 @@ pub fn body(s: &Status) -> Value {
         // Offline is offline for every session: nothing is claimed about what it does.
         _ if !online => ("unknown", Value::Null, Value::Null, json!([])),
         "turn" => {
-            let doing = match &s.tool {
-                Some(tool) => json!({ "kind": "tool", "tool": tool, "since": time(s.tool_since) }),
-                None => json!({ "kind": "thinking", "tool": null, "since": time(s.turn_since) }),
+            // Times this program did not see (it started while the turn ran) fall back to when it first saw the turn:
+            // Onsen refuses a record with a time missing, and a refused record renews no claim.
+            let seen = match s.turn_since.max(s.since) {
+                0 => crate::now_ms(),
+                at => at,
             };
-            ("running", json!({ "id": s.turn, "started_at": time(s.turn_since), "trigger": { "kind": "other" } }), doing, json!([]))
+            let doing = match &s.tool {
+                Some(tool) => json!({ "kind": "tool", "tool": tool, "since": time(if s.tool_since > 0 { s.tool_since } else { seen }) }),
+                None => json!({ "kind": "thinking", "tool": null, "since": time(seen) }),
+            };
+            // A turn whose prompt id is not known (this program started while it ran) still has an id of its own: Onsen
+            // refuses a record whose turn has none, and a refused record renews no claim.
+            let id = s.turn.clone().unwrap_or_else(|| format!("turn-{seen}"));
+            ("running", json!({ "id": id, "started_at": time(seen), "trigger": { "kind": "other" } }), doing, json!([]))
         }
         "idle" => ("idle", Value::Null, Value::Null, json!([])),
         "walled" => (
