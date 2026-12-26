@@ -22,7 +22,7 @@
  */
 import { COUNTDOWN_MAX_MINUTES, countdownEnabled, type Countdown } from './lanes-countdown.ts'
 import { alertKinds, callKinds, canWait, deadlineWindowStart, idleDelay, personOrHalt, renderGroups, sameMatter, waitForStop, waitLimit, wakeCounts, type Handoff, type WakeCounts } from './lanes-attention.ts'
-import { checkMainTool, endedDuringRestart, onlyPrompt, turnAppend, turnMark } from './lanes-turn-transcript.ts'
+import { checkMainTool, promptState, turnAppend, turnMark } from './lanes-turn-transcript.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
 import type { Selection } from './lanes-queries.ts'
 import type { Journal, Row } from './lanes-state.ts'
@@ -371,11 +371,6 @@ export function createMain(E: MainEnv) {
     // Recover interrupted writes before migrating old receipts, including those the previous daemon retired.
     for (const batch of items(r => r.review_ids && r.state === 'queued')) groupMembers(batch)
     const receiver = E.itemReceiver?.()
-    const g = live.at(-1)
-    // Settle before boot can group answered deliveries or cut their Onsen claims.
-    const ended = g?.state === 'in_turn' && g.prompt_id && !g.stop_held &&
-      endedDuringRestart(g.turn_mark, g.transcript_path, g.session_id, g.prompt_id)
-    if (g && ended) finalStop(g, g.prompt_id)
     restoreCutReplies(boot, !!receiver)
     // Retire the old local offer before a fresh Core claim can enter the queue.
     if (receiver) for (const r of items(r => ['queued', 'offered', 'bound'].includes(r.state) && r.onsen_items?.length)) {
@@ -390,13 +385,14 @@ export function createMain(E: MainEnv) {
       if (cut || r.state !== 'queued') closeItem(r, { reason: 'daemon-restart', gen: null })
     }
     for (const g of live.slice(0, -1)) endGen(g, 'replaced')            // only one gen can be live
+    const g = live[live.length - 1]
     if (g) {
       cur = g.id
       lastEventAt.set(g.id, Date.now())
       if (g.session_id) retireStaleTaskChecks(String(g.session_id))
       if (receiver && (g.item_restart || g.item_restart_retry || g.item_restart_at != null))
         setMain(g, g.state as MainPhase, { item_restart: null, item_restart_retry: null, item_restart_at: null })
-      // Interruptions still require fresh evidence after boot.
+      // A restart observes only records appended after this daemon started.
       if (g.state === 'in_turn' || g.interrupted_prompt) startCursor(g, g.interrupted_uuid)
     }
     // A previous daemon may have collected a batch notice in the last minute before the upgrade.
@@ -411,7 +407,6 @@ export function createMain(E: MainEnv) {
     resumes.restoreLines(J())
     restoredThrough = J().lastMessage
     seq = J().messageCount
-    if (ended) void pump()
   }
 
   // ------------------------------------------------------------------ M2 queries (everything else asks these)
@@ -1943,8 +1938,29 @@ export function createMain(E: MainEnv) {
           return { ...itemStop, ...(block && { block }), items: its, outputs: outputs.get(p) ?? [], ...(w ? { context: { items: w.items, outputs: w.outputs } } : {}),
             turn: turnOf(J().get('main', g.id)!, p), ...(E.memory ? E.memory() : { proposals: [], curator: false }) }   // PL5: the memory gate's facts
         }
-        finalStop(g, p)
-        if (p) void pump()
+        E.openWorkStop?.stopped(session, p)
+        if (!p) return {}
+        { // 002v: the work this turn leaves for the next (the turn's items, or the outputs it adds to the work it carried on)
+          const mine = forPrompt(p, r => r.gen === g.id && (r.state === 'bound' || r.state === 'done') && r.kind !== 'digest')
+          for (const r of mine) if (r.carried_resume?.session === g.session_id && r.resume_told === p && r.state === 'bound') resumes.withdraw(r.carried_resume)
+          const outs = outputs.get(p) ?? [], w = work.get(g.id)
+          if (mine.length) work.set(g.id, { items: mine.map(aidItem).slice(-6), outputs: outs.slice(-12), ids: mine.map(r => r.id),
+            events: [...new Set(mine.map(r => String(r.event ?? '')).filter(Boolean))] })
+          else if (w && outs.length) w.outputs = [...w.outputs, ...outs].slice(-12)
+        }
+        E.itemReceiver?.()?.claims.finalStop(g.session_id, p)
+        finish(r => r.gen === g.id && r.prompt_id === p, { received: 'stop' })      // WO-201 case 1; if the turn goes on (turn_continued) the mark says output was there
+        releaseFailed()                                                              // WO-201 (point 4): the model answers: what failed turns left waiting goes
+        // the turn may not be over: a Stop hook other than ours can still block this Stop (continueTurn); the prompt's outputs stay for its next Stop
+        const was = J().get('main', g.id)!, since = was.wall_since as string | undefined, wmenu = was.wall_menu as string | undefined
+        openTools.delete(g.id)
+        finalStops++
+        setTurn(was, 'idle', { prompt_id: null, tool_open: null, error: null, stopped_prompt: p, cut_turn: null, resume_sent: null, ...(since ? { wall_since: null, wall_refused_at: null, wall_clear_at: null, kind: null, wall_menu: null } : {}) })
+        if (since) {
+          const n = items(r => queuedForOffer(r, was) && (!heldCut(r) || accountCut(r))).length
+          tellJoey(`主線恢復了。這次從 ${hhmmTaipei(Date.parse(since))}（台北）起不能用模型。${n ? `保留的 ${n} 則訊息等著交給它。` : ''}${wmenu ? `期間${wmenu}` : ''}`, 'main-wall-down')
+        }
+        void pump()
         return {}
       }
       case 'StopFailure': {
@@ -2004,30 +2020,6 @@ export function createMain(E: MainEnv) {
       }
     }
     return {}
-  }
-  function finalStop(g: Row, p: string): void {
-    E.openWorkStop?.stopped(g.session_id, p)
-    if (!p) return
-    { // 002v: the work this turn leaves for the next (the turn's items, or the outputs it adds to the work it carried on)
-      const mine = forPrompt(p, r => r.gen === g.id && (r.state === 'bound' || r.state === 'done') && r.kind !== 'digest')
-      for (const r of mine) if (r.carried_resume?.session === g.session_id && r.resume_told === p && r.state === 'bound') resumes.withdraw(r.carried_resume)
-      const outs = outputs.get(p) ?? [], w = work.get(g.id)
-      if (mine.length) work.set(g.id, { items: mine.map(aidItem).slice(-6), outputs: outs.slice(-12), ids: mine.map(r => r.id),
-        events: [...new Set(mine.map(r => String(r.event ?? '')).filter(Boolean))] })
-      else if (w && outs.length) w.outputs = [...w.outputs, ...outs].slice(-12)
-    }
-    E.itemReceiver?.()?.claims.finalStop(g.session_id, p)
-    finish(r => r.gen === g.id && r.prompt_id === p, { received: 'stop' })      // WO-201 case 1; if the turn goes on (turn_continued) the mark says output was there
-    releaseFailed()                                                              // WO-201 (point 4): the model answers: what failed turns left waiting goes
-    // the turn may not be over: a Stop hook other than ours can still block this Stop (continueTurn); the prompt's outputs stay for its next Stop
-    const was = J().get('main', g.id)!, since = was.wall_since as string | undefined, wmenu = was.wall_menu as string | undefined
-    openTools.delete(g.id)
-    finalStops++
-    setTurn(was, 'idle', { prompt_id: null, tool_open: null, error: null, stopped_prompt: p, cut_turn: null, resume_sent: null, ...(since ? { wall_since: null, wall_refused_at: null, wall_clear_at: null, kind: null, wall_menu: null } : {}) })
-    if (since) {
-      const n = items(r => queuedForOffer(r, was) && (!heldCut(r) || accountCut(r))).length
-      tellJoey(`主線恢復了。這次從 ${hhmmTaipei(Date.parse(since))}（台北）起不能用模型。${n ? `保留的 ${n} 則訊息等著交給它。` : ''}${wmenu ? `期間${wmenu}` : ''}`, 'main-wall-down')
-    }
   }
   function withRestartNote(r: MainReply, b: MainEvent): MainReply {
     const note = E.restartNote?.(Number(b.pid), String(b.session_id ?? ''))
@@ -2237,14 +2229,19 @@ export function createMain(E: MainEnv) {
     // blocker is the record's own (the observation names who takes it, and the wall its until): no stuck alarm is sent for it
     const m = member()
     const wall = wallDelivery(g)
-    if (g?.state === 'in_turn' && g.prompt_id && !g.tool_open && !g.stop_held && !g.item_restart &&
-        now - (lastEventAt.get(g.id) ?? now) >= 60_000 && E.screenIdle?.() &&
-        onlyPrompt(g.turn_mark, g.transcript_path, g.session_id, g.prompt_id)) {
-      // No model request ran. Return any bound work without recording a successful Stop.
-      tellClosed(settle(g, unfinished(unsettled(g, g.prompt_id)), 'no_request').capped)
-      setTurn(g, wall.active ? 'walled' : 'idle', { prompt_id: null, tool_open: null, stopped_prompt: null })
-      await pump()
-      return
+    if (g?.state === 'in_turn' && g.prompt_id && !g.stop_held && !g.item_restart &&
+        now - (lastEventAt.get(g.id) ?? now) >= 60_000 && E.screenIdle?.()) {
+      const state = promptState(g.turn_mark, g.transcript_path, g.session_id, g.prompt_id)
+      if (state === 'ended') {
+        await handleMainEvent({ event: 'Stop', phase: 'final', pid: g.pid, session_id: g.session_id, prompt_id: g.prompt_id })
+        return
+      }
+      if (state === 'not_run' && !g.tool_open) {
+        tellClosed(settle(g, unfinished(unsettled(g, g.prompt_id)), 'no_request').capped)
+        setTurn(g, wall.active ? 'walled' : 'idle', { prompt_id: null, tool_open: null, stopped_prompt: null })
+        await pump()
+        return
+      }
     }
     const held = m === 'waiting' || wall.active || !!(g && E.modelRefused?.(g.session_id))
     if (E.taskChecks && g?.state === 'idle' && !g.item_restart && !g.item_restart_retry && !held && now >= nextTaskScan && E.taskChecks.idle(g.session_id)) {

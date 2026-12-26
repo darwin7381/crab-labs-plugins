@@ -1,14 +1,14 @@
 import { mainToolUse } from './test-fixtures/main-tool.ts'
 import { stateChanges } from './lanes-retention.ts'
 // WO-157c: an Esc-held item rides a different turn, and a person's item never leads a wake.
-import { appendRow, interruptRow } from './test-fixtures/turn-interrupt.ts'
+import { appendRow, finishedTurn, interruptRow } from './test-fixtures/turn-interrupt.ts'
 import { test, expect, setSystemTime } from 'bun:test'
-import { appendFileSync, mkdtempSync, readFileSync, renameSync, truncateSync, writeFileSync } from 'fs'
+import { appendFileSync, mkdtempSync, readFileSync, renameSync, truncateSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { createMain, INTERRUPTED_LINE, MAIN_STUCK_MS, OFFER_LEASE_MS, type MainEnv } from './lanes-main.ts'
 import { Journal } from './lanes-state.ts'
-import { onlyPrompt, turnMark } from './lanes-turn-transcript.ts'
+import { promptState, turnMark } from './lanes-turn-transcript.ts'
 import { ScreenStatus } from './screen-status.ts'
 import { isClaudeCmd } from './duty-officer.ts'
 
@@ -238,46 +238,88 @@ test('300 transcript appends write main rows only at turn boundaries', async () 
   expect(edges[3].turn_mark.size).toBeGreaterThan(edges[2].turn_mark.size)
 })
 
-for (const scenario of ['ended', 'running', 'held', 'blocked summary', 'continued', 'other prompt', 'other inode', 'other session', 'partial']) {
-  test('Stop in the restart gap: ' + scenario, async () => {
-    const b = await bench(), prompt_id = 'gap'
-    writeFileSync(b.transcript, '')
-    if (scenario === 'ended') truncateSync(b.transcript, 1_400_000_000)
+for (const scenario of [
+  'ended', 'late ending', 'lost PostToolUse', 'partial then complete', 'running', 'held', 'veto', 'wrong parent',
+  'old summary', 'other prompt', 'other inode', 'other session', 'new request', 'queued prompt', 'another branch',
+  'API error', 'interruption', 'missing user', 'unknown', 'sidechain', 'oversized prompt', 'outside tail',
+]) test('tick after restart: ' + scenario, async () => {
+  let idle = true
+  const b = await bench(PID, { screenIdle: () => idle }), prompt_id = 'gap'
+  writeFileSync(b.transcript, '')
+  if (scenario === 'ended') truncateSync(b.transcript, 1_400_000_000)
+  appendFileSync(b.transcript, '\n')
+  const write = (row: object) => appendRow(b.transcript, row)
+  const [reply, summary, duration, snapshot] = finishedTurn(SID, prompt_id)
+  if (scenario !== 'missing user') write({ type: 'user', sessionId: SID, promptId: prompt_id, uuid: 'input' })
+  if (scenario === 'old summary') { write(reply); write(summary) }
+  const first = await b.send('peer', 'in progress')
+  await b.hook('UserPromptSubmit', { prompt_id, dids: [first] })
+  const next = await b.send('peer', 'please stop')
+  if (scenario === 'held') await b.hook('StopHeld', { prompt_id })
+  if (scenario === 'lost PostToolUse') {
+    write({ ...reply, uuid: 'tool', message: { content: [{ type: 'tool_use' }] } })
+    await b.hook('PreToolUse', { prompt_id, tool_name: 'Bash' })
+  }
+  await b.M.stop()
+  if (scenario === 'other inode') {
+    renameSync(b.transcript, b.transcript + '.old')
+    writeFileSync(b.transcript, readFileSync(b.transcript + '.old'))
+  }
+  if (scenario === 'lost PostToolUse') write({ type: 'user', sessionId: SID, message: { content: [{ type: 'tool_result' }] } })
+  if (scenario === 'oversized prompt') write({ type: 'user', sessionId: SID, promptId: 'B', text: 'b'.repeat(270_000) })
+  if (scenario === 'outside tail') write({ type: 'attachment', text: 'a'.repeat(1024 * 1024) })
+  if (scenario === 'interruption') write(interruptRow(SID, prompt_id))
+  if (scenario === 'unknown') write({ type: 'unknown' })
+  if (scenario === 'sidechain') write({ ...reply, isSidechain: true })
+  const finish = () => {
+    if (scenario !== 'old summary') {
+      write(scenario === 'API error' ? { ...reply, isApiErrorMessage: true } : reply)
+      if (scenario === 'running') return
+      write(scenario === 'veto' ? { ...summary, hookErrors: ['continue'] } : summary)
+    }
+    write({ ...duration, sessionId: scenario === 'other session' ? 'other' : SID,
+      parentUuid: scenario === 'wrong parent' ? 'another-summary' : summary.uuid })
+    if (scenario === 'partial then complete') appendFileSync(b.transcript, JSON.stringify(snapshot))
+    else write(snapshot)
+    if (scenario === 'new request') write({ type: 'api-request', querySource: 'repl_main_thread' })
+    if (scenario === 'queued prompt') write({ type: 'queue-operation', operation: 'enqueue', content: 'B' })
+    if (scenario === 'other prompt') write({ type: 'user', sessionId: SID, promptId: 'B' })
+    if (scenario === 'another branch') write({ ...reply, parentUuid: 'other', isSidechain: true })
+  }
+  if (scenario !== 'late ending') finish()
+  const journal = new Journal(b.E.journal.path)
+  journal.load()
+  const restored = createMain({ ...b.E, journal })
+  const start = Date.now()
+  restored.initMain()
+  await restored.pump()
+  if (scenario === 'late ending') finish()
+  const pending = () => {
+    expect(restored.currentGen()).toMatchObject({ state: 'in_turn', prompt_id })
+    expect(journal.get('msg', first)?.state).toBe('bound')
+    expect(journal.get('msg', next)?.state).toBe('queued')
+    expect(b.offers).toHaveLength(1)
+  }
+  pending()
+  await restored.tick(start + 59_999)
+  pending()
+  idle = false
+  await restored.tick(start + 61_000)
+  pending()
+  idle = true
+  await restored.tick(start + 65_000)
+  if (scenario === 'partial then complete') {
+    pending()
     appendFileSync(b.transcript, '\n')
-    const write = (data: object) => appendRow(b.transcript, { sessionId: SID, ...data })
-    write({ type: 'system', subtype: 'turn_duration', promptId: prompt_id })
-    const first = await b.send('peer', 'in progress')
-    await b.hook('UserPromptSubmit', { prompt_id, dids: [first] })
-    const next = await b.send('peer', 'please stop')
-    if (scenario === 'held') await b.hook('StopHeld', { prompt_id })
-    await b.M.stop()
-    if (scenario === 'other inode') {
-      renameSync(b.transcript, b.transcript + '.old')
-      writeFileSync(b.transcript, readFileSync(b.transcript + '.old'))
-    }
-    write({ type: 'assistant', promptId: prompt_id, message: { stop_reason: 'end_turn' } })
-    write({ type: 'system', subtype: 'stop_hook_summary', hookErrors: scenario === 'blocked summary' ? ['continue'] : [] })
-    if (scenario === 'other prompt') write({ type: 'user', promptId: 'different' })
-    if (scenario !== 'running') write({ type: 'system', subtype: 'turn_duration', sessionId: scenario === 'other session' ? 'other' : SID })
-    if (scenario === 'continued') write({ type: 'api-request', querySource: 'repl_main_thread' })
-    if (scenario === 'partial') appendFileSync(b.transcript, '{"type":"api-request"')
-    const journal = new Journal(b.E.journal.path)
-    journal.load()
-    const restored = createMain({ ...b.E, journal })
-    restored.initMain()
-    await restored.pump()
-    if (scenario === 'ended') {
-      expect(restored.currentGen()).toMatchObject({ state: 'idle', stopped_prompt: prompt_id })
-      expect(journal.get('msg', first)).toMatchObject({ state: 'done', received: 'stop' })
-      expect(b.offers.map(b.dids)).toEqual([[first], [next]])
-    } else {
-      expect(restored.currentGen()).toMatchObject({ state: 'in_turn', prompt_id })
-      expect(journal.get('msg', first)?.state).toBe('bound')
-      expect(journal.get('msg', next)?.state).toBe('queued')
-      expect(b.offers).toHaveLength(1)
-    }
-  })
-}
+    await restored.tick(start + 70_000)
+  }
+  if (['ended', 'late ending', 'lost PostToolUse', 'partial then complete'].includes(scenario)) {
+    expect(restored.currentGen()).toMatchObject({ state: 'idle', stopped_prompt: prompt_id })
+    expect(restored.currentGen()?.tool_open).toBeUndefined()
+    expect(journal.get('msg', first)).toMatchObject({ state: 'done', received: 'stop' })
+    expect(b.offers.map(b.dids)).toEqual([[first], [next]])
+  } else pending()
+})
 
 test('restart takes EOF even when an open turn has an older journal mark', async () => {
   const b = await bench(), p = 'before-restart'
@@ -508,7 +550,11 @@ const user = (time: string, promptId: string) => ({ type: 'user', sessionId: SID
 const context = (time: string) => ({ type: 'attachment', timestamp: at(time), attachment: { type: 'hook_additional_context' } })
 const endings = {
   'sandwich-duke': [
+    { type: 'api-request', timestamp: at('12:50:25.372') },
+    { type: 'assistant', timestamp: at('12:50:25.661'), isApiErrorMessage: true },
     queue('12:50:40.555'), queue('12:50:44.315'), user('12:50:44.341', 'bbcf8a50'), context('12:50:44.827'),
+    { type: 'data-flow-records' }, { type: 'last-prompt' }, { type: 'mode' }, { type: 'permission-mode' },
+    { type: 'atis-latch' }, { type: 'api-request-route' }, { type: 'api-request-route' },
     { type: 'file-history-snapshot' },
   ],
   'sandwich-master': [
@@ -557,7 +603,7 @@ for (const [agent, rows] of Object.entries(endings)) for (const active of [true,
   })
 }
 
-test('13:35 running prompt stops qualifying at the first api-request-route, including every later cut', () => {
+test('13:35 running prompt stops qualifying at api-request, including every later cut', () => {
   const path = join(mkdtempSync(join(tmpdir(), 'prompt-')), 'turn.jsonl'), mark = turnMark(path)
   const input = user('13:35:05.163', '7ad58325')
   const rows = [
@@ -569,8 +615,8 @@ test('13:35 running prompt stops qualifying at the first api-request-route, incl
   let ran = false
   for (const row of rows) {
     appendRow(path, row)
-    if (row.type === 'api-request-route') ran = true
-    expect(onlyPrompt(mark, path, SID, input.promptId), row.type).toBe(!ran)
+    if (row.type === 'api-request') ran = true
+    expect(promptState(mark, path, SID, input.promptId), row.type).toBe(ran ? undefined : 'not_run')
   }
 })
 
@@ -580,33 +626,49 @@ test('large hook attachments can exceed 256 KiB together, but the user must be i
   const mark = turnMark(path)
   const large = { type: 'attachment', attachment: { type: 'hook_additional_context', content: 'x'.repeat(56 * 1024) } }
   for (let i = 0; i < 6; i++) appendRow(path, large)
-  expect(onlyPrompt(mark, path, SID, 'bbcf8a50')).toBe(true)
+  expect(promptState(mark, path, SID, 'bbcf8a50')).toBe('not_run')
   for (let i = 0; i < 14; i++) appendRow(path, large)
-  expect(onlyPrompt(mark, path, SID, 'bbcf8a50')).toBe(false)
+  expect(promptState(mark, path, SID, 'bbcf8a50')).toBeUndefined()
 })
 
 test('metadata never hides another prompt, a sidechain, an interruption, a tool result or an uncertain tail', () => {
   const path = join(mkdtempSync(join(tmpdir(), 'prompt-')), 'turn.jsonl')
   const input = user('12:51:24.429', '920b83cd'), extra = context('12:51:24.581')
-  const check = () => onlyPrompt(turnMark(path), path, SID, input.promptId)
+  const check = () => promptState(turnMark(path), path, SID, input.promptId)
   for (const row of [
-    { type: 'unknown' }, { type: 'data-flow-records' }, { ...input, promptId: 'other' },
+    { type: 'unknown' }, { type: 'api-request-blob' }, { type: 'api-request-shape' }, { type: 'system' },
+    { type: 'call-started' }, { ...input, promptId: 'other' },
     { ...extra, promptId: 'other' }, { ...extra, sessionId: 'other' }, { ...extra, isSidechain: true },
     { ...extra, agentId: 'child' }, { ...extra, querySource: 'subagent' }, interruptRow(SID, input.promptId),
     { ...input, toolUseResult: {} }, { ...input, message: { content: [{ type: 'tool_result' }] } },
   ]) {
     writeFileSync(path, '')
     for (const r of [input, row, extra]) appendRow(path, r)
-    expect(check()).toBe(false)
+    expect(check()).toBeUndefined()
   }
   writeFileSync(path, '')
   for (const r of [input, extra, queue('12:51:25.000')]) appendRow(path, r)
-  expect(check()).toBe(true)
+  expect(check()).toBe('not_run')
   appendFileSync(path, JSON.stringify(extra))
-  expect(check()).toBe(false)
+  expect(check()).toBeUndefined()
 })
 
-for (const evidence of ['thinking', 'api-request', 'assistant', 'partial', 'busy screen', 'missing user', 'other prompt', 'tool result', 'recent hook']) {
+test('an inconclusive prompt is read again only after size or mtime changes', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'prompt-')), 'turn.jsonl')
+  const input = user('12:51:24.429', '920b83cd')
+  appendRow(path, { ...input, type: 'xxxx' })
+  utimesSync(path, 100, 100)
+  const mark = turnMark(path)
+  const check = () => promptState(mark, path, SID, input.promptId)
+  expect(check()).toBeUndefined()
+  writeFileSync(path, JSON.stringify(input) + '\n')
+  utimesSync(path, 100, 100)
+  expect(check()).toBeUndefined()
+  utimesSync(path, 101, 101)
+  expect(check()).toBe('not_run')
+})
+
+for (const evidence of ['open tool', 'thinking', 'api-request', 'assistant', 'partial', 'busy screen', 'missing user', 'other prompt', 'tool result', 'recent hook']) {
   test('keep an open prompt with ' + evidence, async () => {
     const prompt_id = 'slow', start = Date.now()
     const b = await bench(PID, { memberState: () => 'idle', screenIdle: () => !['thinking', 'busy screen'].includes(evidence) })
@@ -615,6 +677,7 @@ for (const evidence of ['thinking', 'api-request', 'assistant', 'partial', 'busy
       promptId: evidence === 'other prompt' ? 'previous' : prompt_id,
       message: { role: 'user', content: evidence === 'tool result' ? [{ type: 'tool_result' }] : 'question' } })
     if (evidence === 'api-request' || evidence === 'thinking') appendRow(b.transcript, { type: 'api-request', querySource: 'repl_main_thread' })
+    if (evidence === 'open tool') await b.hook('PreToolUse', { prompt_id, tool_name: 'Bash' })
     if (evidence === 'assistant') appendRow(b.transcript, { type: 'assistant', sessionId: SID, promptId: prompt_id })
     if (evidence === 'partial') appendFileSync(b.transcript, '{"type":"api-request"')
     b.M.checkTranscript()

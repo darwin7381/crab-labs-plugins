@@ -8,3 +8,13 @@ export function interruptRow(sessionId: string, promptId: string, tool = false) 
     ] } }
 }
 export function appendRow(path: string, row: unknown): void { appendFileSync(path, JSON.stringify(row) + '\n') }
+
+// The duration has no promptId. Its parent links it to the Stop summary.
+export function finishedTurn(sessionId: string, promptId: string) {
+  return [
+    { sessionId, promptId, type: 'assistant', uuid: 'reply', message: { stop_reason: 'end_turn' } },
+    { sessionId, type: 'system', subtype: 'stop_hook_summary', uuid: 'summary', parentUuid: 'reply', hookErrors: [] as string[] },
+    { sessionId, type: 'system', subtype: 'turn_duration', uuid: 'duration', parentUuid: 'summary' },
+    { type: 'file-history-snapshot' },
+  ] as const
+}

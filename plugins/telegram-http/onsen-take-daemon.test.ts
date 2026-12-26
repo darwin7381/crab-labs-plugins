@@ -1,3 +1,4 @@
+import { appendRow, finishedTurn } from './test-fixtures/turn-interrupt.ts'
 import { mainToolUse } from './test-fixtures/main-tool.ts'
 import { stateChanges } from './lanes-retention.ts'
 import { connectorId } from './onsen-take.ts'
@@ -430,16 +431,16 @@ test('real daemon completes an idle main person item with its reply after the fi
   expect(offers.filter(n => n.content.includes(row.id))).toHaveLength(1)
 }, 25000)
 
-test('a final Stop in the restart gap settles the bound claim once after idle', async () => {
-  const { d, row, turn, transcript, sid, registryFile, entry } = await activePerson('gap-stop')
+test('a Stop in the restart gap leaves the turn open at boot and cuts the original claim', async () => {
+  const { d, row, turn, transcript, sid } = await activePerson('gap-stop')
+  const claim = row.claim!.id
   await d.restart(() => {
-    appendFileSync(transcript, JSON.stringify({ sessionId: sid, promptId: turn, type: 'system', subtype: 'turn_duration' }) + '\n')
+    appendRow(transcript, { type: 'user', sessionId: sid, promptId: turn })
+    for (const record of finishedTurn(sid, turn)) appendRow(transcript, record)
   })
-  expect(d.journal().filter(r => r.rec === 'main').at(-1)?.state).toBe('idle')
-  await Bun.sleep(3100)
-  writeFileSync(registryFile, JSON.stringify({ ...entry, statusUpdatedAt: Date.now() }))
-  await waitFor(() => row.state === 'completed')
-  expect(d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['in_session', 'completed'])
+  await waitFor(() => d.f.history.some(h => h.body.claim_id === claim && h.body.outcome === 'cut'))
+  expect(d.journal().filter(r => r.rec === 'main').at(-1)?.state).toBe('in_turn')
+  expect(d.f.history.filter(h => h.body.claim_id === claim).map(h => h.body.outcome)).toEqual(['in_session', 'cut'])
 }, 20000)
 
 test.each(['interleaved end', 'interleaved blocked Stop', 'continued after blocked Stop'])('restart cuts the original claim regardless of transcript sequence (%s)', async scenario => {

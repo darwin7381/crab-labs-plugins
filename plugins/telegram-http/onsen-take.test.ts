@@ -1,3 +1,4 @@
+import { appendRow, finishedTurn } from './test-fixtures/turn-interrupt.ts'
 import { mainHookFields } from './test-fixtures/main-tool.ts'
 import { PeerDeliveries } from './onsen-peer-deliveries.ts'
 import { afterEach, expect, spyOn, test } from 'bun:test'
@@ -3853,4 +3854,24 @@ test('a bound Call whose prompt never ran returns to Onsen without a false compl
   await r.sync()
   expect(r.outcomes(row.id)).toEqual(['in_session', 'cut'])
   expect(r.m.mainPhase()).toBe('idle')
+})
+
+test('a lost Stop POST during normal operation settles once on the idle tick, then delivers the next Call', async () => {
+  const r = await mainRig(), row = r.f.add('lost-stop', 'call', { from: 'eve', call_id: '732' })
+  const path = join(r.dir, 'main.jsonl')
+  r.env.screenIdle = () => true
+  appendRow(path, { type: 'user', promptId: 'turn', sessionId: r.sid })
+  await r.bind(row)
+  const next = r.enqueue(r.f.add('later', 'call', { from: 'eve', call_id: '733' }))
+  for (const record of finishedTurn(r.sid, 'turn')) appendRow(path, record)
+  r.m.checkTranscript()
+  const now = Date.now()
+  await r.m.tick(now + 59_000)
+  expect(r.m.mainPhase()).toBe('in_turn')
+  await r.m.tick(now + 60_000)
+  expect(r.m.currentGen()).toMatchObject({ state: 'idle', stopped_prompt: 'turn' })
+  await until(() => r.journal.get('msg', next)?.state === 'offered')
+  r.f.advance(4000); r.status('idle'); await r.sync()
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
+  expect(r.offers).toHaveLength(2)
 })

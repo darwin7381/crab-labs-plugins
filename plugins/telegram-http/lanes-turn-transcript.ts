@@ -1,64 +1,58 @@
 import { closeSync, constants, fstatSync, openSync } from 'node:fs'
-import { appendedLines, linesBack, transcriptMark, type Mark } from './transcript-lines.ts'
+import { linesBack, transcriptMark, type Mark } from './transcript-lines.ts'
 
 export function turnMark(path?: string): Mark | null {
   try { return path ? transcriptMark(path) : null } catch { return null }
 }
 
-// A Stop hook summary can precede a veto. Only turn_duration ends a prompt.
-// It may omit promptId, so never borrow an ending across another prompt.
-export function endedDuringRestart(mark: Mark | null, path: string, session: string, prompt: string): boolean {
-  if (!mark || mark.path !== path || mark.ino == null) return false
+const SETUP = new Set(['attachment', 'file-history-snapshot', 'queue-operation', 'last-prompt', 'mode', 'permission-mode', 'atis-latch', 'data-flow-records', 'api-request-route'])
+const ACTIVITY = new Set(['api-request', 'api-request-blob', 'api-request-shape', 'assistant', 'system', 'call-started'])
+const inconclusive = new WeakMap<Mark, string>()
+
+// UserPromptSubmit can fall on either side of the user row. Both Stop records
+// must be newer than the mark, and the same prompt must own the entire suffix.
+export function promptState(mark: Mark | null, path: string, session: string, prompt: string): 'ended' | 'not_run' | undefined {
+  if (!mark || mark.path !== path) return
   let fd: number | undefined
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK)
     const stat = fstatSync(fd)
-    if (!stat.isFile() || stat.ino !== mark.ino || stat.size <= mark.size) return false
-    const cursor = { scanned: mark.size, start: mark.size }
-    let ended = false, held = false
-    for (const { text } of appendedLines(fd, stat.size, cursor, Infinity)) {
-      if (!text) { ended = false; continue }
-      const row = JSON.parse(text)
-      if (row.isSidechain || row.agentId || row.querySource && row.querySource !== 'repl_main_thread') continue
-      if (row.sessionId && row.sessionId !== session || row.promptId && row.promptId !== prompt) return false
-      if (row.type === 'system' && row.subtype === 'stop_hook_summary') held = !!row.hookErrors?.length
-      if (row.type === 'system' && row.subtype === 'turn_duration') ended = true
-      else if (['user', 'assistant', 'api-request'].includes(row.type)) ended = false
-    }
-    const end = turnMark(path)
-    return ended && !held && cursor.start === stat.size && end?.ino === stat.ino && end.size === stat.size
-  } catch { return false } finally { if (fd !== undefined) closeSync(fd) }
-}
-
-const PROMPT_METADATA = new Set(['attachment', 'file-history-snapshot', 'queue-operation', 'last-prompt', 'mode', 'permission-mode', 'atis-latch'])
-const PROMPT_TAIL_BYTES = 1024 * 1024
-
-// UserPromptSubmit can arrive on either side of the user row. Only known setup
-// records may follow it. Even api-request-route is too late to recover.
-export function onlyPrompt(mark: Mark | null, path: string, session: string, prompt: string): boolean {
-  if (!mark || mark.path !== path) return false
-  let fd: number | undefined
-  try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK)
-    const stat = fstatSync(fd)
-    if (!stat.isFile() || mark.ino != null && stat.ino !== mark.ino || stat.size < mark.size) return false
-    const from = stat.size > PROMPT_TAIL_BYTES ? stat.size - PROMPT_TAIL_BYTES + 1 : 0
-    let next = stat.size
-    for (const line of linesBack(fd, stat.size, from, PROMPT_TAIL_BYTES)) {
-      if (line.next !== next) return false // linesBack skips a partial final line
+    if (!stat.isFile() || mark.ino != null && stat.ino !== mark.ino || stat.size < mark.size) return
+    const version = [session, prompt, stat.ino, stat.size, stat.mtimeMs].join(':')
+    if (inconclusive.get(mark) === version) return
+    inconclusive.set(mark, version)
+    let next = stat.size, summaryId: string | undefined, ended = false, queued = false
+    const from = Math.max(0, stat.size - TOOL_TAIL_BYTES + 1)
+    for (const line of linesBack(fd, stat.size, from, TOOL_TAIL_BYTES)) {
+      if (line.next !== next) return // linesBack skips a partial final line
       next = line.start
       const row = JSON.parse(line.text), content = row.message?.content
       if (row.isSidechain || row.agentId || row.querySource && row.querySource !== 'repl_main_thread' ||
           row.sessionId != null && row.sessionId !== session || row.promptId != null && row.promptId !== prompt ||
-          row.interruptedMessageId != null || row.toolUseResult != null ||
-          Array.isArray(content) && content.some(b => b.type === 'tool_result')) return false
-      if (PROMPT_METADATA.has(row.type)) continue
-      if (row.type !== 'user' || row.sessionId !== session || row.promptId !== prompt) return false
+          row.interruptedMessageId != null || row.isApiErrorMessage) return
+      const tool = row.toolUseResult != null || Array.isArray(content) && content.some(b => b.type === 'tool_result')
+      if (tool && !ended) return
+      if (row.type === 'queue-operation') queued = true // a pending prompt after Stop must get its own turn
+      if (SETUP.has(row.type)) continue
+      if (summaryId && !ended) {
+        if (line.start < mark.size || row.type !== 'system' || row.subtype !== 'stop_hook_summary' ||
+            row.sessionId !== session || row.uuid !== summaryId || row.hookErrors?.length) return
+        ended = true
+        continue
+      }
+      if (row.type === 'system' && row.subtype === 'turn_duration') {
+        if (ended || queued || line.start < mark.size || row.sessionId !== session || !row.parentUuid) return
+        summaryId = row.parentUuid
+        continue
+      }
+      if (ended && (ACTIVITY.has(row.type) || row.type === 'user' && tool)) continue
+      if (row.type !== 'user' || row.sessionId !== session || row.promptId !== prompt) return
       const end = turnMark(path)
-      return end?.ino === stat.ino && end.size === stat.size
+      if (end?.ino !== stat.ino || end.size !== stat.size) return
+      inconclusive.delete(mark)
+      return ended ? 'ended' : 'not_run'
     }
-    return false
-  } catch { return false } finally { if (fd !== undefined) closeSync(fd) }
+  } catch { return } finally { if (fd !== undefined) closeSync(fd) }
 }
 
 const TOOL_TAIL_BYTES = 1024 * 1024
