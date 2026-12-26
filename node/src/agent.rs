@@ -246,6 +246,8 @@ struct Agent {
     tool_since: i64,
     queued: VecDeque<Item>,
     waiting: Vec<Waiting>,
+    /// Onsen rows this agent finished in the last seven days. One offered again is reported finished again, never delivered twice.
+    finished: std::collections::HashSet<String>,
     offered: Vec<Item>,
     offer_no: u64,
     /// An offer failed OFFER_TRIES times: wait for the next event before trying again.
@@ -264,7 +266,7 @@ pub async fn spawn(name: String, store: Store, deps: Deps) -> Res<Handle> {
     let (status, status_rx) = watch::channel(Status::default());
     let mut a = Agent {
         name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, main_pid: None, turn: None, turn_since: 0, turn_worked: false,
-        turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), offered: Vec::new(), offer_no: 0,
+        turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), finished: Default::default(), offered: Vec::new(), offer_no: 0,
         stalled: false, waking: false, bound: Vec::new(), streams: HashMap::new(), stream_no: 0, hooks: 0, delivered: 0,
     };
     a.reload().await?;
@@ -310,6 +312,16 @@ impl Agent {
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok((turn, rows))
+            })
+            .await?;
+        let name = self.name.clone();
+        self.finished = self
+            .store
+            .call(move |c| {
+                c.execute("DELETE FROM finished WHERE at < ?1", [now_ms() - 7 * 86_400_000])?;
+                let mut q = c.prepare("SELECT item FROM finished WHERE agent = ?1 ORDER BY at DESC LIMIT 5000")?;
+                let rows = q.query_map([&name], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+                Ok(rows)
             })
             .await?;
         if let Some((phase, session, tool_open, since)) = turn {
@@ -377,6 +389,14 @@ impl Agent {
                 self.pump().await;
             }
             Msg::Waiting(rows) => {
+                let (again, rows): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|row| self.finished.contains(&row.id));
+                if let (false, Some(member)) = (again.is_empty(), self.deps.member.clone()) {
+                    // Onsen offers a row this agent already finished (its report was lost, or the claim lapsed meanwhile): say so again.
+                    let ids: Vec<String> = again.iter().map(|r| r.id.clone()).collect();
+                    for t in member.take(&ids, Duration::from_secs(5)).await {
+                        member.report(&t.row.id, &t.claim, "completed", json!({ "session_id": "main" })).await;
+                    }
+                }
                 for row in rows {
                     // A row this node holds is not waiting, whatever an older listing says.
                     if self.offered.iter().chain(&self.bound).any(|i| i.claim.as_ref().is_some_and(|c| c.item == row.id)) {
@@ -615,11 +635,26 @@ impl Agent {
                 } else {
                     let replies = json!({ "session_id": "main", "response_message_ids": self.turn_replies });
                     let mut ids = Vec::new();
+                    let mut closed = Vec::new();
                     for item in std::mem::take(&mut self.bound) {
                         if let Some(claim) = &item.claim {
                             self.report(claim, "completed", replies.clone()).await;
+                            closed.push(claim.item.clone());
                         }
                         ids.push(item.id);
+                    }
+                    if !closed.is_empty() {
+                        self.finished.extend(closed.iter().cloned());
+                        let agent = self.name.clone();
+                        let r = self.store.call(move |c| {
+                            for item in closed {
+                                c.execute("INSERT OR REPLACE INTO finished(agent, item, at) VALUES (?1, ?2, ?3)", rusqlite::params![agent, item, now_ms()])?;
+                            }
+                            Ok(())
+                        }).await;
+                        if let Err(e) = r {
+                            tracing::error!("{}: finished rows could not be stored: {e}", self.name);
+                        }
                     }
                     self.mark(ids, "done").await;
                     if let Some(turn) = self.turn.take() {

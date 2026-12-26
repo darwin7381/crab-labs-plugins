@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS outbox(
   id INTEGER PRIMARY KEY, agent TEXT NOT NULL, report INTEGER NOT NULL DEFAULT 0, method TEXT NOT NULL,
   path TEXT NOT NULL, body TEXT NOT NULL, idem TEXT, created INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS outbox_next ON outbox(agent, report, id);
+CREATE TABLE IF NOT EXISTS finished(agent TEXT NOT NULL, item TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(agent, item));
 CREATE INDEX IF NOT EXISTS item_open ON item(agent, id) WHERE state IN ('queued', 'offered', 'bound');
 CREATE TABLE IF NOT EXISTS turn(
   agent TEXT PRIMARY KEY, phase TEXT NOT NULL, session TEXT, tool_open TEXT, since INTEGER NOT NULL);
