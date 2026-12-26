@@ -631,6 +631,17 @@ test('large hook attachments can exceed 256 KiB together, but the user must be i
   expect(promptState(mark, path, SID, 'bbcf8a50')).toBeUndefined()
 })
 
+test('a complete user row at byte zero is inside an exactly 1 MiB file', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'prompt-')), 'turn.jsonl')
+  const input = user('12:50:44.341', 'bbcf8a50')
+  const attachment = { type: 'attachment', text: '' }
+  const bytes = Buffer.byteLength(JSON.stringify(input) + '\n' + JSON.stringify(attachment) + '\n')
+  appendRow(path, input)
+  const mark = turnMark(path)
+  appendRow(path, { ...attachment, text: 'x'.repeat(1024 * 1024 - bytes) })
+  expect(promptState(mark, path, SID, input.promptId)).toBe('not_run')
+})
+
 test('metadata never hides another prompt, a sidechain, an interruption, a tool result or an uncertain tail', () => {
   const path = join(mkdtempSync(join(tmpdir(), 'prompt-')), 'turn.jsonl')
   const input = user('12:51:24.429', '920b83cd'), extra = context('12:51:24.581')

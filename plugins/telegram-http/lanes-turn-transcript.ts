@@ -21,7 +21,7 @@ export function promptState(mark: Mark | null, path: string, session: string, pr
     if (inconclusive.get(mark) === version) return
     inconclusive.set(mark, version)
     let next = stat.size, summaryId: string | undefined, ended = false, queued = false
-    const from = Math.max(0, stat.size - TOOL_TAIL_BYTES + 1)
+    const from = stat.size > TOOL_TAIL_BYTES ? stat.size - TOOL_TAIL_BYTES + 1 : 0
     for (const line of linesBack(fd, stat.size, from, TOOL_TAIL_BYTES)) {
       if (line.next !== next) return // linesBack skips a partial final line
       next = line.start
