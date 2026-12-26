@@ -38,7 +38,7 @@ use crate::{
 pub struct Seat {
     pub handle: Handle,
     tokens: Vec<String>,
-    workspace: Option<PathBuf>,
+    pub workspace: Option<PathBuf>,
     pub member: Option<Arc<Member>>,
     /// Chat id → Onsen conversation id, as Onsen answered it.
     pub conversations: Mutex<HashMap<String, Value>>,

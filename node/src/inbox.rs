@@ -56,6 +56,11 @@ pub async fn call(seat: &Seat, member: &Member, name: &str, args: &Value) -> Opt
         },
         "mailbox_reply" => match (text_of(&args["id"]), args["body"].as_str()) {
             (Some(id), Some(body)) => {
+                // Checked like every message to a colleague. Whom it goes to is the mail's own sender.
+                let to = member.get(&format!("/mail/{}", encode(&id)), WAIT).await.ok().and_then(|(_, m)| m["from"].as_str().map(str::to_string)).unwrap_or_default();
+                if let Some(refusal) = crate::jev::peer_check(seat.workspace.as_deref(), &member.name, &to, body, "mailbox_reply").await {
+                    return Some(Err(refusal));
+                }
                 let mut out = json!({ "body": body, "sender_session": "main" });
                 if let Some(title) = args["title"].as_str() {
                     out["title"] = json!(title);
@@ -137,6 +142,12 @@ fn mail_lines(mail: &Value, empty: &str) -> String {
 
 async fn send(seat: &Seat, member: &Member, args: &Value) -> Result<String, String> {
     let text = args["text"].as_str().filter(|t| !t.trim().is_empty()).ok_or("要填 text")?;
+    // Before anything goes to a colleague: no credential's value, no agreement to hide something from Joey.
+    if let Some(peer) = text_of(&args["to"]) {
+        if let Some(refusal) = crate::jev::peer_check(seat.workspace.as_deref(), &member.name, &peer, text, "send_to_agent").await {
+            return Err(refusal);
+        }
+    }
     let to = || text_of(&args["to"]).ok_or_else(|| "要填 to".to_string());
     match args["line"].as_str() {
         Some("feed") => {

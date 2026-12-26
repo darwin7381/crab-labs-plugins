@@ -16,6 +16,7 @@ mod config;
 mod connector;
 mod http;
 mod inbox;
+mod jev;
 mod mcp;
 mod onsen;
 mod render;
@@ -38,6 +39,8 @@ pub type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// The listening sockets handed from one process to the next: `address=fd;address=fd`.
 const INHERIT: &str = "ONSEN_NODE_FDS";
+
+pub use now_ms as main_now_ms;
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
@@ -132,6 +135,18 @@ fn main() -> Res<()> {
 
 async fn run(mut left: HashMap<String, StdListener>) -> Res<()> {
     tracing_subscriber::fmt().with_ansi(false).with_target(false).init();
+    // A self-test from the shell: `onsen-node --check-peer <workspace> <sender> <to>` reads a message from standard
+    // input and prints what the check before a send to a colleague would answer.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--check-peer") && args.len() == 5 {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+        match jev::peer_check(Some(std::path::Path::new(&args[2])), &args[3], &args[4], &text, "send_to_agent").await {
+            Some(refusal) => println!("REFUSED\n{refusal}"),
+            None => println!("PASSED"),
+        }
+        return Ok(());
+    }
     let exe = own_path()?;
     let path = std::env::args().nth(1).map(PathBuf::from).ok_or("usage: onsen-node <node.toml>")?;
     let conf = config::load(&path)?;
