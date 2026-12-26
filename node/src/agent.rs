@@ -1521,7 +1521,7 @@ impl Agent {
             let key = format!("o{}", row.id);
             let mut meta = r.meta.as_object().cloned().unwrap_or_default();
             meta.insert("did".into(), json!(key));
-            let note = json!({ "jsonrpc": "2.0", "method": "notifications/claude/channel", "params": { "content": clip(&r.body), "meta": meta } });
+            let note = json!({ "jsonrpc": "2.0", "method": "notifications/claude/channel", "params": { "content": r.body, "meta": meta } });
             // The stream is looked up at the moment of each write: it may have closed, or turned out to be another process's, while a picture was fetched.
             if !self.ready("tg").is_some_and(|stream| stream.try_send(note).is_ok()) {
                 // No stream of the main's to write to any more: the row stays for the next one.
@@ -1704,7 +1704,7 @@ impl Agent {
     async fn offer(&mut self, item: Item) {
         let mut meta = item.meta.as_object().cloned().unwrap_or_default();
         meta.insert("did".into(), json!(item.key));
-        let note = json!({ "jsonrpc": "2.0", "method": "notifications/claude/channel", "params": { "content": clip(&item.body), "meta": meta } });
+        let note = json!({ "jsonrpc": "2.0", "method": "notifications/claude/channel", "params": { "content": item.body, "meta": meta } });
         let sent = self.ready(self.side(&item.meta)).is_some_and(|stream| stream.try_send(note).is_ok());
         if !sent {
             match &item.claim {
@@ -1917,6 +1917,8 @@ fn dids(prompt: &str) -> Vec<&str> {
 }
 
 /// At most BODY_MAX characters, cut between characters, never inside one.
+/// The cut for a body that rides into a running turn with a hook's answer (the per-agent daemon's `BODY_MAX`). A message
+/// written on the stream, which starts a turn or is queued by Claude Code, goes whole.
 fn clip(body: &str) -> &str {
     match body.char_indices().nth(BODY_MAX) {
         Some((at, _)) => &body[..at],
