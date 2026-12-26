@@ -12,6 +12,7 @@
 //! in the database, so the next process simply goes on.
 
 mod agent;
+mod commands;
 mod config;
 mod connector;
 mod http;

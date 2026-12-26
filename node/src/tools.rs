@@ -154,7 +154,7 @@ async fn message(member: &Member, conversation: &Value, chat: &str, number: &str
 }
 
 /// The reason of an answer that is not a success (onsen-connector.ts `why`).
-fn why(status: u16, body: &Value) -> String {
+pub fn why(status: u16, body: &Value) -> String {
     let said = body["error"]["message"].as_str().or(body["error"].as_str()).or(body["message"].as_str()).unwrap_or("");
     if said.is_empty() { format!("HTTP {status}") } else { format!("HTTP {status}: {said}") }
 }
