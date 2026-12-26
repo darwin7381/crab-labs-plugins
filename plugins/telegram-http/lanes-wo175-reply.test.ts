@@ -16,6 +16,7 @@ import { programView } from './screen-status.ts'
 import { Journal } from './lanes-state.ts'
 import { sendToAgent, type FleetDeps } from './fleet-mail.ts'
 import { fakeItems } from './test-fixtures/onsen-items.ts'
+import { mainToolUse } from './test-fixtures/main-tool.ts'
 import { itemRef } from './onsen-items.ts'
 import { TakeMode } from './onsen-take.ts'
 import { ItemReceiver } from './onsen-receive.ts'
@@ -214,4 +215,69 @@ test('a send to another agent that names the event: no Call (an answer goes back
   expect(L.callAnswered('eve', ev.id)).toBeNull()
   expect(L.callAnswered('chiron', ev.id)).toEqual({ kind: 'peer_call', id: '426' })
   await end(lane)
+})
+
+test('same sender reaches one main turn at each boundary and only the addressed Call gets an answer', async () => {
+  const f = fakeItems()
+  const client = new OnsenClient({ dir, agent: 'adam', record: true, base: f.base, credential: () => 'test-member', log: () => {} })
+  const take = new TakeMode('adam', client.request.bind(client), () => {}, () => {}, 'mac-mini')
+  const claims = new Claims(join(dir, 'turn-claims.json'), client, () => {}, () => {}, f.now)
+  client.watchItemReports(line => claims.replay(line), (...args) => claims.acknowledged(...args))
+  const main = L.__main(), prompt = { pid: process.pid, prompt_id: 'same-sender', transcript_path: join(dir, 'turn.jsonl') }
+  const tool = async () => {
+    await client.syncNow(true)
+    return L.__mainEvent({ ...prompt, event: 'PostToolUse', tool_name: 'Read', ...mainToolUse(prompt.transcript_path) })
+  }
+  const add = (id: string, from = 'chiron', no_reply = false) => {
+    const ev = item({ from, btcc: '70' + id, call_id: id })
+    const row = f.add(id, 'call', { from, call_id: id, payload: { text: ev.text, no_reply } })
+    ev.meta.no_reply = String(no_reply)
+    L.toMainDirect({ ...ev, no_reply, onsen_items: [itemRef(row)] })
+    return ev.id
+  }
+  const sent: string[] = []
+  const answer = (to: string, reply_to?: string) => sendToAgent({ line: 'call', to, reply_to, text: '計算結果是 46。' }, {
+    callReply: L.resolveMainCall,
+    async call(peer, text, ref, noReply, _op, call) {
+      expect(noReply).toBe(true)
+      sent.push(call!)
+      await L.mainSentTo(peer, null, ref, text, String(sent.length))
+      return 'delivered'
+    },
+  } as FleetDeps, false)
+  try {
+    await take.probe()
+    L.useItemReceiver(new ItemReceiver(take, claims, () => {}))
+    await L.__mainEvent({ ...prompt, event: 'UserPromptSubmit' })
+    const first = add('401')
+    expect((await tool()).additionalContext).toContain('70401')
+    const second = add('402'), other = add('403', 'eve')
+    expect((await tool()).additionalContext).toContain('70402')
+    await expect(answer('chiron')).rejects.toThrow('請寫明')
+    const notice = add('404', 'chiron', true)
+    add('405', 'eve', true)
+    expect((await tool()).additionalContext).toContain('70404')
+    expect(claims.callsInTurn('main', prompt.prompt_id).map(c => c.call)).toEqual(['401', '402', '403', '404', '405'])
+    await expect(answer('chiron')).rejects.toThrow('請寫明')
+    await answer('chiron', '70402')
+    await answer('eve')
+    expect(sent).toEqual(['402', '403'])
+    L.mainReplied(null, 81)
+    const owed = (id: string) => L.__events().mainObs(id).some(o => o.kind === 'peer')
+    expect([first, second, other, notice].map(owed)).toEqual([true, false, false, false])
+    const stop = await L.__mainEvent({ ...prompt, event: 'Stop' })
+    expect(stop.block).toContain('70401')
+    expect(stop.block).not.toContain('70402')
+    await answer('chiron', '401')
+    expect(owed(first)).toBe(false)
+    expect(sent).toEqual(['402', '403', '401'])
+    await L.__mainEvent({ ...prompt, event: 'Stop', phase: 'final' })
+    f.advance(4000)
+    claims.statusRecord(main.currentGen()!.session_id, 'idle', () => 0, 4000)
+    await client.syncNow(true)
+    for (const row of f.rows.values()) {
+      const reports = f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)
+      expect(reports).toEqual(row.id === '401' ? ['in_session', 'owed', 'completed'] : ['in_session', 'completed'])
+    }
+  } finally { L.useItemReceiver(undefined); claims.stop(); take.stop(); client.stop(); await f.stop() }
 })
