@@ -73,47 +73,58 @@ impl Node {
         let machine = conf.machine.clone().unwrap_or_else(hostname);
         let mut seats = HashMap::new();
         for a in &conf.agents {
-            let mut tokens = Vec::new();
-            if let Some(path) = &a.token_file {
-                tokens.push(std::fs::read_to_string(path).map_err(|e| format!("{}: token file: {e}", a.name))?.trim().to_string());
-            }
-            for port in [a.tg_port, a.inbox_port].into_iter().flatten() {
-                tokens.push(port_token(&conf.token_dir(), port)?);
-            }
-            let member = match (&net, &a.credential_file) {
-                (Some(net), Some(credential)) => {
-                    let id_file = a.connector_id_file.clone().unwrap_or_else(|| conf.state_dir.join(format!("connector-{}", a.name)));
-                    // Created once. A file that is there and cannot be read, or holds something else, is an error: writing a
-                    // new id over it would make this installation a second connector to Onsen.
-                    let suffix = match std::fs::read_to_string(&id_file) {
-                        Ok(text) if text.trim().len() >= 8 && text.trim().bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') => text.trim().to_string(),
-                        Ok(_) => return Err(format!("{}: {} does not hold a connector id", a.name, id_file.display()).into()),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            let fresh = onsen::uuid();
-                            if let Some(dir) = id_file.parent() {
-                                std::fs::create_dir_all(dir)?;
-                            }
-                            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&id_file).map_err(|e| format!("{}: connector id file: {e}", a.name))?;
-                            std::io::Write::write_all(&mut f, fresh.as_bytes())?;
-                            fresh
-                        }
-                        Err(e) => return Err(format!("{}: {}: {e}", a.name, id_file.display()).into()),
-                    };
-                    let name = a.member.as_deref().unwrap_or(&a.name);
-                    Some(Member::new(name, onsen::connector(&machine, name, &suffix), net.clone(), credential.clone(), store.clone()))
+            // One agent's trouble (a file that cannot be read, an id file that holds something else) keeps that agent
+            // out and is said loudly; the others are served.
+            let seat: Res<Seat> = async {
+                let mut tokens = Vec::new();
+                if let Some(path) = &a.token_file {
+                    tokens.push(std::fs::read_to_string(path).map_err(|e| format!("{}: token file: {e}", a.name))?.trim().to_string());
                 }
-                _ => None,
-            };
-            // Files live with the agent, where the per-agent daemon kept them.
-            let files = match &a.workspace {
-                Some(ws) => ws.join(".telegram-state/inbox"),
-                None => conf.state_dir.join("inbox").join(&a.name),
-            };
-            let handle = agent::spawn(a.name.clone(), store.clone(), Deps { member: member.clone(), owner: a.owner.clone(), files: Some(files.clone()), workspace: a.workspace.clone(), inbox: a.inbox_port.is_some(), tmux: Some(a.tmux.clone().unwrap_or_else(|| format!("claude-{}", a.name))) }).await?;
-            if let Some(member) = &member {
-                connector::start(member.clone(), handle.clone());
+                for port in [a.tg_port, a.inbox_port].into_iter().flatten() {
+                    tokens.push(port_token(&conf.token_dir(), port)?);
+                }
+                let member = match (&net, &a.credential_file) {
+                    (Some(net), Some(credential)) => {
+                        let id_file = a.connector_id_file.clone().unwrap_or_else(|| conf.state_dir.join(format!("connector-{}", a.name)));
+                        // Created once. A file that is there and cannot be read, or holds something else, is an error: writing a
+                        // new id over it would make this installation a second connector to Onsen.
+                        let suffix = match std::fs::read_to_string(&id_file) {
+                            Ok(text) if text.trim().len() >= 8 && text.trim().bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') => text.trim().to_string(),
+                            Ok(_) => return Err(format!("{}: {} does not hold a connector id", a.name, id_file.display()).into()),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                let fresh = onsen::uuid();
+                                if let Some(dir) = id_file.parent() {
+                                    std::fs::create_dir_all(dir)?;
+                                }
+                                let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&id_file).map_err(|e| format!("{}: connector id file: {e}", a.name))?;
+                                std::io::Write::write_all(&mut f, fresh.as_bytes())?;
+                                fresh
+                            }
+                            Err(e) => return Err(format!("{}: {}: {e}", a.name, id_file.display()).into()),
+                        };
+                        let name = a.member.as_deref().unwrap_or(&a.name);
+                        Some(Member::new(name, onsen::connector(&machine, name, &suffix), net.clone(), credential.clone(), store.clone()))
+                    }
+                    _ => None,
+                };
+                // Files live with the agent, where the per-agent daemon kept them.
+                let files = match &a.workspace {
+                    Some(ws) => ws.join(".telegram-state/inbox"),
+                    None => conf.state_dir.join("inbox").join(&a.name),
+                };
+                let handle = agent::spawn(a.name.clone(), store.clone(), Deps { member: member.clone(), owner: a.owner.clone(), files: Some(files.clone()), workspace: a.workspace.clone(), inbox: a.inbox_port.is_some(), tmux: Some(a.tmux.clone().unwrap_or_else(|| format!("claude-{}", a.name))) }).await?;
+                if let Some(member) = &member {
+                    connector::start(member.clone(), handle.clone());
+                }
+                Ok(Seat { handle, tokens, workspace: a.workspace.clone(), member, conversations: Mutex::default(), files })
             }
-            seats.insert(a.name.clone(), Seat { handle, tokens, workspace: a.workspace.clone(), member, conversations: Mutex::default(), files });
+            .await;
+            match seat {
+                Ok(seat) => {
+                    seats.insert(a.name.clone(), seat);
+                }
+                Err(e) => tracing::error!("{}: NOT SERVED: {e}", a.name),
+            }
         }
         // A watch that ended is a message for its agent, delivered like any other.
         let handles: HashMap<String, Handle> = seats.iter().map(|(name, seat)| (name.clone(), seat.handle.clone())).collect();
@@ -235,7 +246,7 @@ impl Node {
 
     pub fn routers(self: &Arc<Self>) -> Vec<(String, Router)> {
         let mut out = vec![(self.conf.listen.clone(), router(self.clone()))];
-        for a in &self.conf.agents {
+        for a in self.conf.agents.iter().filter(|a| self.seats.contains_key(&a.name)) {
             for (port, role) in [(a.tg_port, "tg"), (a.inbox_port, "inbox")] {
                 if let Some(port) = port {
                     out.push((format!("127.0.0.1:{port}"), port_router(Arc::new(Port { node: self.clone(), agent: a.name.clone(), role }))));
@@ -383,6 +394,7 @@ async fn health(State(node): State<Arc<Node>>) -> Json<Value> {
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"), "uptime_seconds": node.started.elapsed().as_secs(),
         "watches_running": node.watches.running(), "agents": agents,
+        "not_served": node.conf.agents.iter().filter(|a| !node.seats.contains_key(&a.name)).map(|a| a.name.clone()).collect::<Vec<_>>(),
         "ports_waiting": node.ports_waiting.lock().unwrap().iter().cloned().collect::<Vec<_>>(),
     }))
 }

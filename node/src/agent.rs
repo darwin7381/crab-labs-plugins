@@ -675,7 +675,8 @@ impl Agent {
                 if let Some(port) = peer {
                     let (me, key) = (self.tx.clone(), session.clone());
                     tokio::spawn(async move {
-                        if let Ok(Some(pid)) = tokio::task::spawn_blocking(move || peer_pid(port)).await {
+                        // Bounded: a lookup that hangs on a loaded machine must not use up the threads other agents need.
+                        if let Ok(Ok(Some(pid))) = tokio::time::timeout(Duration::from_secs(3), tokio::task::spawn_blocking(move || peer_pid(port))).await {
                             let _ = me.send(Msg::StreamPeer(key, no, pid)).await;
                         }
                     });
@@ -1524,8 +1525,9 @@ impl Agent {
             let note = json!({ "jsonrpc": "2.0", "method": "notifications/claude/channel", "params": { "content": r.body, "meta": meta } });
             // The stream is looked up at the moment of each write: it may have closed, or turned out to be another process's, while a picture was fetched.
             if !self.ready("tg").is_some_and(|stream| stream.try_send(note).is_ok()) {
-                // No stream of the main's to write to any more: the row stays for the next one.
+                // No stream of the main's to write to at this moment (closed, or full): the row stays, and is tried again shortly.
                 self.waiting.insert(at, Waiting { row, r });
+                self.wake_in(Duration::from_millis(500));
                 return;
             }
             let in_turn = self.phase == Phase::Turn;
@@ -1664,7 +1666,7 @@ impl Agent {
                     tracing::warn!("{}: inside a usage wall (the keeper says so)", self.name);
                 }
                 self.wall_refused_at = self.wall_refused_at.max(k.last_wall.unwrap_or(0));
-            } else if self.wall_since.is_some() && k.cleared.is_some_and(|at| at >= self.wall_refused_at) {
+            } else if self.wall_since.is_some() && k.cleared.is_some_and(|at| at / 1000 >= self.wall_refused_at / 1000) {
                 self.wall_since = None;
                 self.wall_refused.clear();
                 tracing::info!("{}: the usage wall is over (the keeper says so)", self.name);

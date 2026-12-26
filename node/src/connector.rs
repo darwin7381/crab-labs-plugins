@@ -31,10 +31,8 @@ async fn listen(member: Arc<Member>, agent: Handle, taking: Arc<AtomicBool>) {
         taking.store(true, Ordering::Relaxed);
         let mut changed_after: Option<String> = None;
         'pass: while taking.load(Ordering::Relaxed) {
-            // What this node still owes Onsen goes out before it looks at anything new.
-            while member.reports_pending().await {
-                let _ = tokio::time::timeout(Duration::from_secs(5), member.reports_sent.notified()).await;
-            }
+            // Looking is never held back: a person's message is delivered from what is listed here, whatever is still owed
+            // to Onsen (the owner's ruling). Asking Onsen for a program's row is what waits for the reports (`may_take`).
             let (mut cursor, mut first): (Option<String>, Option<String>) = (None, None);
             loop {
                 match member.peek(changed_after.as_deref(), cursor.as_deref()).await {

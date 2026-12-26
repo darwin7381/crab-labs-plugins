@@ -21,7 +21,8 @@ use crate::{http::Node, tools};
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const SESSION: &str = "mcp-session-id";
 fn session_of(headers: &HeaderMap) -> Option<String> {
-    headers.get(SESSION).and_then(|v| v.to_str().ok()).filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_string)
+    // Whatever is sent counts as an id: one we cannot know (too long, odd characters) is answered 404 like any unknown one.
+    headers.get(SESSION).map(|v| v.to_str().unwrap_or("?").chars().take(200).collect::<String>()).filter(|s| !s.is_empty())
 }
 
 /// `role`: which of the agent's two connections this is ("tg" or "inbox"), or "all" on the node's own address.
