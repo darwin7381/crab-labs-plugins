@@ -69,7 +69,7 @@ for n in names:
     threading.Thread(target=stream, args=(n, sid), daemon=True).start()
     call("POST", f"/a/{n}/hook", {"hook_event_name": "SessionStart", "session_id": "s-" + n})
 for i in range(W):
-    st, r, _, _ = call("POST", f"/a/{names[i % N]}/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "watch_keep", "arguments": {"name": f"w{i}", "command": "while :; do sleep 30; done", "timeout": "1h"}}})
+    st, r, _, _ = call("POST", f"/a/{names[i % N]}/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "watch_keep", "arguments": {"name": f"w{i}", "command": "while :; do sleep 30; done", "timeout": "1h"}}}, {"mcp-session-id": sessions[names[i % N]]})
     assert st == 200 and not r["result"].get("isError"), r
 
 lat, retries, events = [], 0, 0

@@ -53,6 +53,8 @@ pub struct Node {
     /// Agent ports another process still holds; the node takes each the moment it is free.
     pub ports_waiting: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     sessions_file: std::sync::Mutex<()>,
+    /// Session ids this node issued or found on the per-agent daemons' lists, by agent and connection.
+    sessions: std::sync::Mutex<HashMap<String, std::collections::HashSet<String>>>,
 }
 
 /// One of an agent's own ports: which agent, and which of its two MCP connections.
@@ -81,13 +83,21 @@ impl Node {
             let member = match (&net, &a.credential_file) {
                 (Some(net), Some(credential)) => {
                     let id_file = a.connector_id_file.clone().unwrap_or_else(|| conf.state_dir.join(format!("connector-{}", a.name)));
+                    // Created once. A file that is there and cannot be read, or holds something else, is an error: writing a
+                    // new id over it would make this installation a second connector to Onsen.
                     let suffix = match std::fs::read_to_string(&id_file) {
-                        Ok(text) if !text.trim().is_empty() => text.trim().to_string(),
-                        _ => {
+                        Ok(text) if text.trim().len() >= 8 && text.trim().bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') => text.trim().to_string(),
+                        Ok(_) => return Err(format!("{}: {} does not hold a connector id", a.name, id_file.display()).into()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                             let fresh = onsen::uuid();
-                            std::fs::write(&id_file, &fresh).map_err(|e| format!("{}: connector id file: {e}", a.name))?;
+                            if let Some(dir) = id_file.parent() {
+                                std::fs::create_dir_all(dir)?;
+                            }
+                            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&id_file).map_err(|e| format!("{}: connector id file: {e}", a.name))?;
+                            std::io::Write::write_all(&mut f, fresh.as_bytes())?;
                             fresh
                         }
+                        Err(e) => return Err(format!("{}: {}: {e}", a.name, id_file.display()).into()),
                     };
                     let name = a.member.as_deref().unwrap_or(&a.name);
                     Some(Member::new(name, onsen::connector(&machine, name, &suffix), net.clone(), credential.clone(), store.clone()))
@@ -122,7 +132,7 @@ impl Node {
                     .await;
             }
         });
-        Ok(Self { conf, watches, seats, started: Instant::now(), ports_waiting: Default::default(), sessions_file: Default::default() })
+        Ok(Self { conf, watches, seats, started: Instant::now(), ports_waiting: Default::default(), sessions_file: Default::default(), sessions: Default::default() })
     }
 
     /// The agent's seat, once the caller has shown one of that agent's tokens.
@@ -162,6 +172,15 @@ impl Node {
     /// keeps its id when the server behind the port changes, and gives up on its event stream when the new server
     /// refuses the id: moved back to that daemon without this, the session would go on sending and stop receiving.
     pub fn remember_session(&self, agent: &str, role: &str, id: &str) {
+        self.sessions.lock().unwrap().entry(agent.to_string()).or_default().insert(id.to_string());
+        // The node's own copy: an agent that never had a per-agent daemon has no other list.
+        let own = self.conf.state_dir.join("sessions");
+        let _ = std::fs::create_dir_all(&own);
+        let path = own.join(format!("{agent}.json"));
+        let mut ids: Vec<String> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        ids.retain(|known| known != id);
+        ids.push(id.to_string());
+        let _ = std::fs::write(&path, serde_json::to_string(&ids[ids.len().saturating_sub(128)..]).unwrap_or_default());
         let Some(dir) = self.conf.agents.iter().find(|a| a.name == agent).and_then(|a| a.daemon_state(role)).filter(|d| d.is_dir()) else { return };
         let _one = self.sessions_file.lock().unwrap();
         let path = dir.join("mcp-sessions.json");
@@ -176,6 +195,24 @@ impl Node {
         if let Err(e) = written {
             tracing::warn!("{agent}: {} could not be updated: {e}", path.display());
         }
+    }
+
+    /// Is this a session id this node issued, or one the agent's per-agent daemon issued before the agent moved here
+    /// (server.ts 4434-4464: issued ids are resumed, any other gets 404 so that the client starts a new session)?
+    pub fn session_known(&self, agent: &str, id: &str) -> bool {
+        if self.sessions.lock().unwrap().get(agent).is_some_and(|ids| ids.contains(id)) {
+            return true;
+        }
+        // Not in memory: this process may be new, or the per-agent daemon issued the id. The lists on disk say.
+        let mut files = vec![self.conf.state_dir.join("sessions").join(format!("{agent}.json"))];
+        if let Some(a) = self.conf.agents.iter().find(|a| a.name == agent) {
+            files.extend(["tg", "inbox"].iter().filter_map(|role| a.daemon_state(role)).map(|dir| dir.join("mcp-sessions.json")));
+        }
+        let listed: std::collections::HashSet<String> =
+            files.iter().filter_map(|f| std::fs::read_to_string(f).ok()).filter_map(|t| serde_json::from_str::<Vec<String>>(&t).ok()).flatten().collect();
+        let known = listed.contains(id);
+        self.sessions.lock().unwrap().entry(agent.to_string()).or_default().extend(listed);
+        known
     }
 
     pub fn routers(self: &Arc<Self>) -> Vec<(String, Router)> {

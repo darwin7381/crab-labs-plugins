@@ -57,7 +57,7 @@ pub async fn call(node: &Node, agent: &str, seat: &Seat, name: &str, args: &Valu
     }
     match name {
         "watch_keep" => watch_keep(node, agent, args).await,
-        "reply" => reply(agent, seat, member()?, args).await,
+        "reply" => reply(node, agent, seat, member()?, args).await,
         "react" => {
             let (id, emoji) = (target(seat, member()?, args).await?, args["emoji"].as_str().ok_or("要填 emoji")?);
             done(member()?.request(Method::POST, &format!("/v1/messages/{id}/reactions"), Some(&json!({ "emojis": [emoji] })), None, SHORT).await, "reacted")
@@ -132,7 +132,7 @@ async fn target(seat: &Seat, member: &Member, args: &Value) -> Result<String, St
     message(member, &cid, &chat, &number).await.ok_or_else(|| format!("Onsen 找不到這一則：{number}"))
 }
 
-async fn reply(agent: &str, seat: &Seat, member: &Member, args: &Value) -> Result<String, String> {
+async fn reply(node: &Node, agent: &str, seat: &Seat, member: &Member, args: &Value) -> Result<String, String> {
     let chat = text_of(&args["chat_id"]).ok_or("要填 chat_id")?;
     let text = args["text"].as_str().unwrap_or("");
     let files: Vec<&str> = args["files"].as_array().map(|f| f.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
@@ -142,6 +142,18 @@ async fn reply(agent: &str, seat: &Seat, member: &Member, args: &Value) -> Resul
     let cid = conversation(seat, member, &chat).await?;
     let stamp = now_ms();
     let mut file_ids = Vec::new();
+    for path in &files {
+        // The channel's own state (tokens, credentials, queues) is never sent out; what arrived in its inbox may be (server.ts `assertSendable`).
+        let Ok(real) = std::fs::canonicalize(path) else { continue };
+        let mut private: Vec<std::path::PathBuf> = ["tg", "inbox"].iter().filter_map(|role| node.conf.agents.iter().find(|a| a.name == agent)?.daemon_state(role)).collect();
+        private.push(node.conf.state_dir.clone());
+        private.push(node.conf.token_dir());
+        for dir in private.iter().filter_map(|d| std::fs::canonicalize(d).ok()) {
+            if real.starts_with(&dir) && !real.starts_with(dir.join("inbox")) {
+                return Err(format!("refusing to send channel state: {path}"));
+            }
+        }
+    }
     for (i, path) in files.iter().enumerate() {
         let (owned, key) = (path.to_string(), format!("c:{agent}:{chat}:file:{stamp}:{i}"));
         let bytes = tokio::task::spawn_blocking(move || std::fs::read(owned)).await.map_err(|e| e.to_string())?.map_err(|e| format!("讀不到檔案 {path}：{e}"))?;

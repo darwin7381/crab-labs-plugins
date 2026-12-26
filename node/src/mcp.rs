@@ -35,6 +35,20 @@ pub async fn post(node: &Node, agent: &str, role: &'static str, headers: &Header
         Value::Array(list) => list,
         one => vec![one],
     };
+    // An id this node does not know gets 404: the client's signal to start a new session (a 400 left it stuck). No id at
+    // all, and not an initialize: 400 (server.ts 6349-6356).
+    let starting = messages.iter().any(|m| m["method"] == "initialize");
+    match &session {
+        Some(id) if !starting && !node.session_known(agent, id) => {
+            let body = json!({ "jsonrpc": "2.0", "error": { "code": -32001, "message": "Session not found" }, "id": null });
+            return (StatusCode::NOT_FOUND, Json(body)).into_response();
+        }
+        None if !starting => {
+            let body = json!({ "jsonrpc": "2.0", "error": { "code": -32000, "message": "Missing session id; not an initialize request" }, "id": null });
+            return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+        }
+        _ => {}
+    }
     // A session that calls tools and has had no event stream for a while is one whose Claude Code gave up on the
     // stream: it sends and no longer receives. A tool call answered 404 is what makes it start over.
     if let (true, Some(id), Ok(seat)) = (role != "all" && messages.iter().any(|m| m["method"] == "tools/call"), &session, node.seat(agent, headers)) {
@@ -123,7 +137,11 @@ pub async fn stream(node: &Node, agent: &str, role: &'static str, headers: &Head
         Ok(seat) => seat,
         Err(refusal) => return refusal,
     };
-    let session = session_of(headers).unwrap_or_else(|| crate::http::random_hex(16));
+    // 404 for an id we do not know (the client then starts over), 400 when none was sent (server.ts 6366-6370).
+    let Some(session) = session_of(headers) else { return (StatusCode::BAD_REQUEST, "missing session id\n").into_response() };
+    if !node.session_known(agent, &session) {
+        return (StatusCode::NOT_FOUND, "session not found\n").into_response();
+    }
     let Some(rx) = seat.handle.stream(role, session, peer).await else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
     let events = ReceiverStream::new(rx).map(|msg| Ok::<_, Infallible>(Event::default().event("message").data(msg.to_string())));
     Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(30))).into_response()
