@@ -512,11 +512,14 @@ impl Agent {
             Msg::Waiting(rows) => {
                 let (again, rows): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|row| self.finished.contains(&row.id));
                 if let (false, Some(member)) = (again.is_empty(), self.deps.member.clone()) {
-                    // Onsen offers a row this agent already finished (its report was lost, or the claim lapsed meanwhile): say so again.
+                    // Onsen offers a row this agent already finished (its report was lost, or the claim lapsed meanwhile): say
+                    // so again. Off to the side: the rows that are new, a person's first of all, are not kept waiting for it.
                     let ids: Vec<String> = again.iter().map(|r| r.id.clone()).collect();
-                    for t in member.take(&ids, Duration::from_secs(5)).await {
-                        member.report(&t.row.id, &t.claim, "completed", json!({ "session_id": "main" })).await;
-                    }
+                    tokio::spawn(async move {
+                        for t in member.take(&ids, Duration::from_secs(5)).await {
+                            member.report(&t.row.id, &t.claim, "completed", json!({ "session_id": "main" })).await;
+                        }
+                    });
                 }
                 for row in rows {
                     // A row this node holds is not waiting, whatever an older listing says.
@@ -1306,7 +1309,9 @@ impl Agent {
                 }
             }
         }
-        let Some(stream) = self.ready("tg") else { return };
+        if self.ready("tg").is_none() {
+            return;
+        }
         let mut at = 0;
         while at < self.waiting.len() {
             let w = &self.waiting[at];
@@ -1339,8 +1344,9 @@ impl Agent {
             let mut meta = r.meta.as_object().cloned().unwrap_or_default();
             meta.insert("did".into(), json!(key));
             let note = json!({ "jsonrpc": "2.0", "method": "notifications/claude/channel", "params": { "content": clip(&r.body), "meta": meta } });
-            if stream.try_send(note).is_err() {
-                // The stream went away under us: the row stays for the next one.
+            // The stream is looked up at the moment of each write: it may have closed, or turned out to be another process's, while a picture was fetched.
+            if !self.ready("tg").is_some_and(|stream| stream.try_send(note).is_ok()) {
+                // No stream of the main's to write to any more: the row stays for the next one.
                 self.waiting.insert(at, Waiting { row, r });
                 return;
             }

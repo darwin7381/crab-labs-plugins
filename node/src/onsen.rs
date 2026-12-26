@@ -228,7 +228,7 @@ impl Member {
     }
 
     /// Claims the rows the session can receive right now. Only rows that come back with a claim are ours.
-    pub async fn take(&self, ids: &[String], budget: Duration) -> Vec<Taken> {
+    pub async fn take(self: &Arc<Self>, ids: &[String], budget: Duration) -> Vec<Taken> {
         if ids.is_empty() {
             return Vec::new();
         }
@@ -244,21 +244,22 @@ impl Member {
                 tracing::warn!("{}: take refused: {status} {}", self.name, code_of(&answer));
                 Vec::new()
             }
-            // The answer was lost: Onsen may have given the rows. The same key asks again for the same answer.
-            Err(_) => match self.request(Method::POST, &path, Some(&body), Some(&key), Duration::from_secs(15)).await {
-                Ok((200, answer)) => {
-                    let late: Vec<Taken> = answer["data"]["items"]
-                        .as_array()
-                        .map(|rows| rows.iter().filter_map(|raw| Some(Taken { claim: raw["claim"]["id"].as_str()?.to_string(), row: row_of(raw)? })).collect())
-                        .unwrap_or_default();
-                    // Too late for the moment they were taken for: give them back.
-                    for t in &late {
-                        self.report(&t.row.id, &t.claim, "not_taken", json!({})).await;
+            // The answer was lost: Onsen may have given the rows. The same key asks again for the same answer, off to the
+            // side: the caller (a hook that must answer within its own budget, or the agent's one queue) is not kept
+            // waiting. What turns out to have been given is too late for the moment it was taken for and goes back.
+            Err(_) => {
+                let (me, path, body, key) = (self.clone(), path.clone(), body.clone(), key.clone());
+                tokio::spawn(async move {
+                    if let Ok((200, answer)) = me.request(Method::POST, &path, Some(&body), Some(&key), Duration::from_secs(15)).await {
+                        for raw in answer["data"]["items"].as_array().into_iter().flatten() {
+                            if let (Some(claim), Some(row)) = (raw["claim"]["id"].as_str(), row_of(raw)) {
+                                me.report(&row.id, claim, "not_taken", json!({})).await;
+                            }
+                        }
                     }
-                    Vec::new()
-                }
-                _ => Vec::new(),
-            },
+                });
+                Vec::new()
+            }
         }
     }
 
