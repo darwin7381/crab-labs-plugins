@@ -21,6 +21,7 @@ mod onsen;
 mod render;
 mod store;
 mod tools;
+mod wake;
 mod watch;
 
 use std::{
