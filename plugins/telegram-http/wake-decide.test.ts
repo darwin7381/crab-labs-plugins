@@ -167,6 +167,28 @@ describe('part 3: what changed on purpose', () => {
     expect(d({ kind: 'peer_call', urgency: 'silent' }, idle)).toMatchObject({ target: 'ledger', rule: 'record-only' })
     expect(d({ kind: 'peer_mail', no_reply: true }, idle)).toMatchObject({ target: 'lane:mail' })
   })
+  const modeCall = { kind: 'peer_call', sender: 'quota-site', no_reply: true }
+  test('a mode change from quota-site reaches the main at its next opportunity', () => {
+    expect(d(modeCall, idle)).toMatchObject({ target: 'main_now', rule: 'quota-site-mode' })
+    expect(d(modeCall, busy)).toMatchObject({ target: 'main_after_step', rule: 'quota-site-mode' })
+    // a receiver whose roster has no quota-site derives `external` (sourceKindOf)
+    expect(d({ ...modeCall, kind: 'external' }, idle)).toMatchObject({ target: 'main_now', rule: 'quota-site-mode' })
+    expect(d({ ...modeCall, kind: 'external', unverified: true }, idle).rule).not.toBe('quota-site-mode')
+    expect(d(modeCall, { member: 'walled' })).toMatchObject({ target: 'held:wall', then: 'main' })
+    expect(d(modeCall, { member: 'starting' })).toMatchObject({ target: 'held:starting', then: 'main' })
+  })
+  test('quota-site calls respect gates and lanes-off and take precedence over owner and silent routing', () => {
+    expect(d(modeCall, { ...idle, gate: 'peer_hold' })).toMatchObject({ target: 'ledger', rule: 'gate' })
+    expect(d(modeCall, { ...idle, lanes_off: true })).toMatchObject({ target: 'main_now', rule: 'lanes-off' })
+    expect(d(modeCall, { ...idle, owner: 'reflex' })).toMatchObject({ target: 'main_now', rule: 'quota-site-mode' })
+    expect(d({ ...modeCall, urgency: 'silent' }, idle)).toMatchObject({ target: 'main_now', rule: 'quota-site-mode' })
+    expect(d({ ...modeCall, no_reply: false }, idle)).toMatchObject({ target: 'main_now', rule: 'quota-site-mode' })
+  })
+  test('other senders and unverified quota-site calls keep their usual routes', () => {
+    expect(d({ ...modeCall, sender: 'eve' }, idle)).toMatchObject({ target: 'ledger', rule: 'peer-no-reply' })
+    expect(d({ ...modeCall, unverified: true }, idle)).toMatchObject({ target: 'ledger', rule: 'peer-no-reply' })
+    expect(d({ ...modeCall, unverified: true, no_reply: false }, idle)).toMatchObject({ target: 'main_now', rule: 'unverified' })
+  })
   test('a program outside the roster with no urgency (the Iris case): a reflex lane, not the ledger', () => {
     expect(d({ kind: 'external', sender: 'iris-slack', no_reply: true }, busy)).toMatchObject({ target: 'lane:reflex', urgency: 'ordered', rule: 'external' })
     expect(d({ kind: 'external', sender: 'reply-watch', urgency: 'silent' }, busy)).toMatchObject({ target: 'ledger', rule: 'record-only' })
