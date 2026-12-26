@@ -49,6 +49,10 @@ impl Store {
         if !versioned {
             conn.execute_batch("ALTER TABLE finished ADD COLUMN version INTEGER")?;
         }
+        // A queued reply's notice of delay was given.
+        if !conn.prepare("SELECT 1 FROM pragma_table_info('outbox') WHERE name = 'notified'")?.exists([])? {
+            conn.execute_batch("ALTER TABLE outbox ADD COLUMN notified INTEGER NOT NULL DEFAULT 0")?;
+        }
         // What a stopped turn answered with, kept until its claims are completed.
         if !conn.prepare("SELECT 1 FROM pragma_table_info('item') WHERE name = 'replies'")?.exists([])? {
             conn.execute_batch("ALTER TABLE item ADD COLUMN replies TEXT; ALTER TABLE item ADD COLUMN session TEXT")?;

@@ -96,7 +96,14 @@ pub struct Member {
     pub reports_sent: Notify,
     /// Where each report's answer goes, once Onsen has given one.
     acks: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Ack>>>,
+    /// Where a notice about a queued reply goes: its key and what to tell the session.
+    notices: Mutex<Option<tokio::sync::mpsc::UnboundedSender<(String, String)>>>,
+    /// Replies Onsen refused for good are kept here, one JSON line each.
+    rejected: PathBuf,
 }
+
+/// A queued reply not confirmed after this long is said to the session, once (onsen-client.ts `MESSAGE_NOTICE_MS`).
+const MESSAGE_NOTICE_MS: i64 = 5 * 60_000;
 
 /// Onsen's answer to one report of a claim (onsen-claims.ts `acknowledged`).
 #[derive(Debug)]
@@ -112,8 +119,8 @@ pub struct Ack {
 }
 
 impl Member {
-    pub fn new(name: &str, connector: String, net: Arc<Net>, credential_file: PathBuf, store: Store) -> Arc<Self> {
-        Arc::new(Self { name: name.to_string(), connector, net, credential_file, cached: Mutex::new(None), store, acks: Mutex::new(None), kick: Notify::new(), reports_sent: Notify::new() })
+    pub fn new(name: &str, connector: String, net: Arc<Net>, credential_file: PathBuf, store: Store, rejected: PathBuf) -> Arc<Self> {
+        Arc::new(Self { name: name.to_string(), connector, net, credential_file, cached: Mutex::new(None), store, acks: Mutex::new(None), notices: Mutex::new(None), rejected, kick: Notify::new(), reports_sent: Notify::new() })
     }
 
     /// Read again whenever the file changed. The value never leaves this module.
@@ -331,6 +338,65 @@ impl Member {
         rx
     }
 
+    /// Notices about this member's queued replies (one not confirmed in five minutes; one refused for good).
+    pub fn notices(&self) -> tokio::sync::mpsc::UnboundedReceiver<(String, String)> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *self.notices.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    fn notify(&self, key: String, text: String) -> bool {
+        self.notices.lock().unwrap().as_ref().is_some_and(|tx| tx.send((key, text)).is_ok())
+    }
+
+    /// Queued replies not confirmed for five minutes are said to the session, each once, whatever holds them back
+    /// (onsen-client.ts `notifyMessage`).
+    async fn notice_delays(&self) {
+        let agent = self.name.clone();
+        let due = self
+            .store
+            .call(move |c| {
+                let mut q = c.prepare("SELECT id, body FROM outbox WHERE agent = ?1 AND report = 0 AND path = '/v1/messages' AND notified = 0 AND created <= ?2")?;
+                let rows = q.query_map(rusqlite::params![agent, now_ms() - MESSAGE_NOTICE_MS], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap_or_default();
+        for (id, body) in due {
+            let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let key = format!("message:{}", body["idem_key"].as_str().unwrap_or("?"));
+            let text = format!("{} 於 {} 的訊息（{}）：Onsen 超過 5 分鐘仍未確認收件，會繼續重送，請勿重複傳送。", body["sender"].as_str().unwrap_or(""), body["sent_at"].as_str().unwrap_or(""), body["idem_key"].as_str().unwrap_or("?"));
+            if self.notify(key.clone(), text) {
+                tracing::warn!("{}: {key} Onsen 超過 5 分鐘仍未確認收件，會繼續重送", self.name);
+                let _ = self.store.call(move |c| c.execute("UPDATE outbox SET notified = 1 WHERE id = ?1", [id])).await;
+            }
+        }
+    }
+
+    /// A reply Onsen refused for good: kept in the rejected file, and said to the session with its text, so that it
+    /// can be said again (onsen-client.ts 843-848, `reject`, `notifyMessage`).
+    fn refused(&self, body: &Value, status: u16) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let line = json!({ "at": iso(now_ms()), "why": format!("HTTP {status}"), "line": { "k": "message", "r": body } });
+        if let Some(dir) = self.rejected.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(&self.rejected) {
+            let _ = std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes());
+        }
+        let said = body["body"].as_str().unwrap_or("");
+        let head: String = said.chars().take(500).collect();
+        let key = body["idem_key"].as_str().unwrap_or("?");
+        let text = format!(
+            "{} 於 {} 的訊息（{key}）：Onsen 拒絕重送（HTTP {status}），這則訊息未送達，已停止重送。若仍有需要，請重新傳送。\n完整紀錄：{}\n原文：{head}{}",
+            body["sender"].as_str().unwrap_or(""),
+            body["sent_at"].as_str().unwrap_or(""),
+            self.rejected.display(),
+            if said.chars().count() > 500 { "…" } else { "" }
+        );
+        self.notify(format!("refused:message:{key}"), text);
+    }
+
     /// Completions written but not answered yet: the row and its claim. Read at start, so that a row whose report is
     /// still on its way is not taken for a new one.
     pub async fn closing(&self) -> Vec<(String, String)> {
@@ -367,6 +433,7 @@ impl Member {
                     .optional()
                 })
                 .await;
+            self.notice_delays().await;
             let Ok(Some((id, report, method, path, body, idem))) = next else {
                 self.reports_sent.notify_waiters();
                 self.kick.notified().await;
@@ -402,15 +469,34 @@ impl Member {
                     b.remove("_chat");
                     b.remove("_reply_to");
                 }
+                // One that waited more than a minute before it could first be sent says so in its text, once.
+                let age = body["sent_at"].as_str().and_then(crate::render::parse_iso).map(|at| now_ms() - at).unwrap_or(0);
+                if age > 60_000 && body["meta"]["delayed_seconds"].is_null() {
+                    let at = body["sent_at"].as_str().and_then(|t| t.get(11..16)).unwrap_or("").to_string();
+                    body["body"] = json!(format!("（延遲送達，原本 {at}Z）{}", body["body"].as_str().unwrap_or("")));
+                    body["meta"]["delayed_seconds"] = json!(age / 1000);
+                }
                 let kept = body.to_string();
                 let _ = self.store.call(move |c| c.execute("UPDATE outbox SET body = ?2 WHERE id = ?1", rusqlite::params![id, kept])).await;
+            } else if !report && path == "/v1/messages" {
+                let age = body["sent_at"].as_str().and_then(crate::render::parse_iso).map(|at| now_ms() - at).unwrap_or(0);
+                if age > 60_000 && body["meta"]["delayed_seconds"].is_null() {
+                    body["meta"]["delayed_seconds"] = json!(age / 1000);
+                    let kept = body.to_string();
+                    let _ = self.store.call(move |c| c.execute("UPDATE outbox SET body = ?2 WHERE id = ?1", rusqlite::params![id, kept])).await;
+                }
             }
             let verdict = match self.request(method, &path, Some(&body), idem.as_deref(), Duration::from_secs(15)).await {
                 Ok((status, answer)) if (200..300).contains(&status) => Ok((true, answer)),
-                Ok((status, answer)) if retryable(status, &answer) => Err(format!("{status} {}", code_of(&answer))),
+                // A queued reply is given up on any refusal of the request itself (4xx, not 408); other writes are tried
+                // again on the statuses that pass.
+                Ok((status, answer)) if if !report && path == "/v1/messages" { !((400..500).contains(&status) && status != 408) } else { retryable(status, &answer) } => Err(format!("{status} {}", code_of(&answer))),
                 // Refused for good: keeping it would hold everything behind it for ever.
                 Ok((status, answer)) => {
                     tracing::error!("{}: Onsen refused {path} for good: {status} {} {}", self.name, code_of(&answer), answer["error"]["message"].as_str().unwrap_or(""));
+                    if !report && path == "/v1/messages" {
+                        self.refused(&body, status);
+                    }
                     Ok((false, answer))
                 }
                 Err(e) => Err(e.to_string()),

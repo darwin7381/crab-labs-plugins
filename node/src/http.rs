@@ -105,7 +105,9 @@ impl Node {
                             Err(e) => return Err(format!("{}: {}: {e}", a.name, id_file.display()).into()),
                         };
                         let name = a.member.as_deref().unwrap_or(&a.name);
-                        Some(Member::new(name, onsen::connector(&machine, name, &suffix), net.clone(), credential.clone(), store.clone()))
+                        // Where the per-agent daemon kept what Onsen refused.
+                        let rejected = a.daemon_state("tg").map(|d| d.join("onsen/rejected.jsonl")).unwrap_or_else(|| conf.state_dir.join(format!("rejected-{name}.jsonl")));
+                        Some(Member::new(name, onsen::connector(&machine, name, &suffix), net.clone(), credential.clone(), store.clone(), rejected))
                     }
                     _ => None,
                 };
@@ -117,6 +119,15 @@ impl Node {
                 let handle = agent::spawn(a.name.clone(), store.clone(), Deps { member: member.clone(), owner: a.owner.clone(), files: Some(files.clone()), workspace: a.workspace.clone(), inbox: a.inbox_port.is_some(), tmux: Some(a.tmux.clone().unwrap_or_else(|| format!("claude-{}", a.name))), btcc_base: conf.btcc_base.clone(), access: a.daemon_state("tg").map(|d| d.join("access.json")) }).await?;
                 if let Some(member) = &member {
                     connector::start(member.clone(), handle.clone());
+                    // A queued reply that stays unconfirmed, or is refused for good, is said to the session (server.ts
+                    // `messageNotice`): a notice that asks for no reply.
+                    let (mut notices, to) = (member.notices(), handle.clone());
+                    tokio::spawn(async move {
+                        while let Some((key, text)) = notices.recv().await {
+                            let key = format!("onsen-notice-{}", key.replace(|c: char| !(c.is_ascii_alphanumeric() || c == '-'), "-"));
+                            to.enqueue(NewItem { key, kind: "onsen_notice".into(), body: text, meta: json!({ "chat_id": "onsen", "user": "onsen", "no_reply": "true" }) }).await;
+                        }
+                    });
                     // Onsen's answers to this member's reports go to its agent.
                     let (mut acks, to) = (member.acks(), handle.clone());
                     tokio::spawn(async move {
