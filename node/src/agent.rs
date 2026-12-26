@@ -90,6 +90,8 @@ pub struct HookEvent {
     pub tool_input: Option<Value>,
     pub tool_response: Option<Value>,
     pub tool_error: Option<Value>,
+    /// SessionEnd: clear, resume (a switch inside the process), logout, prompt_input_exit, other (the process ends).
+    pub reason: Option<String>,
     /// SessionStart: startup, resume, clear or compact. Some arrive with none.
     pub source: Option<String>,
     /// Stop, phase `check`: Claude Code is already continuing because of a Stop hook.
@@ -687,24 +689,37 @@ impl Agent {
 
     /// Is this event from the agent's main session? Only the main drives the turn state and receives messages.
     fn is_main(&mut self, name: &str, ev: &HookEvent) -> bool {
-        let Some(session) = ev.session_id.as_deref() else { return true };
-        if self.session.as_deref() == Some(session) {
+        let expected = self.deps.workspace.as_ref().and_then(|ws| std::fs::read_to_string(ws.join(".lanes/main-expected")).ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let same_process = ev.pid.is_some() && ev.pid == self.main_pid;
+        let main_alive = self.main_pid.is_some_and(|pid| pid > 1 && unsafe { libc::kill(pid as i32, 0) } == 0);
+        let Some(session) = ev.session_id.as_deref() else {
+            // No session named: only the main's own process is believed, or anything where no launcher names a main at all.
+            return same_process || (expected.is_none() && self.main_pid.is_none());
+        };
+        let named = expected.as_deref() == Some(session);
+        if name == "SessionStart" {
+            // lanes-main.ts 2036-2045: the launcher named this session, or the main's own process starts another one (a
+            // /clear, a /resume). A launcher's session id is a UUID and comes with its process id; anything else is refused.
+            let well_formed = session.len() == 36 && session.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') && ev.pid.is_some();
+            let ok = if expected.is_some() { well_formed && (named || same_process) } else { true };
+            if ok && same_process && !named {
+                if let Some(ws) = &self.deps.workspace {
+                    // The launcher resumes the session named here: keep it the one the main really runs.
+                    let _ = std::fs::write(ws.join(".lanes/main-expected"), format!("{session}\n"));
+                }
+            }
+            return ok;
+        }
+        // Any other event. From the main's own process: the main's. From another process while the main's is alive: not
+        // the main's, whatever session it names. With no live main: the session we hold, or the one the launcher named
+        // (its SessionStart was lost: lanes-main.ts `adopt`), or anything where no launcher is in use.
+        if same_process {
             return true;
         }
-        let same_process = ev.pid.is_some() && ev.pid == self.main_pid;
-        let expected = self.deps.workspace.as_ref().and_then(|ws| std::fs::read_to_string(ws.join(".lanes/main-expected")).ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let named = expected.as_deref() == Some(session);
-        // A session start may change the main: the launcher named it, or the same process began a new session.
-        // Any other event from a session we do not know is the main's only when the launcher named that session
-        // (the node started while it was running), or when no launcher is in use at all.
-        let ok = named || (expected.is_none() && (name == "SessionStart" || self.session.is_none())) || (name == "SessionStart" && same_process);
-        if ok && same_process && !named {
-            if let Some(ws) = &self.deps.workspace {
-                // The launcher resumes the session named here: keep it the one the main really runs.
-                let _ = std::fs::write(ws.join(".lanes/main-expected"), format!("{session}\n"));
-            }
+        if ev.pid.is_some() && main_alive {
+            return false;
         }
-        ok
+        self.session.as_deref() == Some(session) || named || (expected.is_none() && self.session.is_none())
     }
 
     /// The node took this agent over while its session ran: no hook event has said what the session is doing.
@@ -970,10 +985,18 @@ impl Agent {
                 Answer::Nothing
             }
             "SessionEnd" => {
+                // What the ended session held is cut either way. A /clear or a /resume is a switch inside the process, which
+                // stays the main and starts its next session at once; any other reason is the process ending
+                // (lanes-main.ts 2005-2020).
                 self.give_back("cut").await;
+                self.drop_direct("cut").await;
                 self.turn = None;
                 self.tool_open = None;
                 self.set_phase(Phase::Unknown);
+                if !matches!(ev.reason.as_deref(), Some("clear" | "resume")) {
+                    self.main_pid = None;
+                    self.session = None;
+                }
                 Answer::Nothing
             }
             _ => Answer::Nothing,

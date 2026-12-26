@@ -230,17 +230,25 @@ impl Node {
 
 /// The loopback token of a port: the file Claude Code's header helper and the hook script already read.
 fn port_token(dir: &FsPath, port: u16) -> Res<String> {
+    use std::os::unix::fs::PermissionsExt;
     let path = dir.join(port.to_string());
+    // The directory and the file are this user's alone: repaired when found otherwise.
+    std::fs::create_dir_all(dir)?;
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     if let Ok(text) = std::fs::read_to_string(&path) {
         let text = text.trim().to_string();
         if (32..=128).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
             return Ok(text);
         }
     }
-    std::fs::create_dir_all(dir)?;
+    // A new token is written beside the old file and renamed over it: a reader never sees half of one.
     let token = random_hex(32);
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+    let tmp = dir.join(format!(".{port}.{}.tmp", std::process::id()));
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
     std::io::Write::write_all(&mut f, token.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, &path)?;
     Ok(token)
 }
 

@@ -93,6 +93,10 @@ pub fn load(path: &Path) -> Res<Config> {
         if !ok || !seen.insert(a.name.as_str()) {
             return Err(format!("agent name {:?} is invalid or repeated", a.name).into());
         }
+        // Port 0 would bind whatever port the system picks: never what an agent's Claude Code connects to.
+        if a.tg_port == Some(0) || a.inbox_port == Some(0) {
+            return Err(format!("agent {:?}: port 0 is not a port", a.name).into());
+        }
     }
     Ok(conf)
 }
