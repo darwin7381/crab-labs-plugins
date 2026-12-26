@@ -254,6 +254,8 @@ struct Agent {
     stalled: bool,
     /// A task is already waiting to wake this agent once its reports have gone out.
     waking: bool,
+    /// The session's own record was read once for this stream to learn whether a turn is open.
+    probed: bool,
     bound: Vec<Item>,
     streams: HashMap<String, (u64, i64, &'static str, mpsc::Sender<Value>)>,
     stream_no: u64,
@@ -267,7 +269,7 @@ pub async fn spawn(name: String, store: Store, deps: Deps) -> Res<Handle> {
     let mut a = Agent {
         name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, main_pid: None, turn: None, turn_since: 0, turn_worked: false,
         turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), finished: Default::default(), offered: Vec::new(), offer_no: 0,
-        stalled: false, waking: false, bound: Vec::new(), streams: HashMap::new(), stream_no: 0, hooks: 0, delivered: 0,
+        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), stream_no: 0, hooks: 0, delivered: 0,
     };
     a.reload().await?;
     a.publish();
@@ -421,6 +423,7 @@ impl Agent {
                 self.stream_no += 1;
                 let (no, me, gone, session) = (self.stream_no, self.tx.clone(), tx.clone(), format!("{role}:{session}"));
                 self.streams.insert(session.clone(), (no, now_ms(), role, tx));
+                self.probed = false;
                 tokio::spawn(async move {
                     gone.closed().await;
                     let _ = me.send(Msg::StreamClosed(session, no)).await;
@@ -527,6 +530,22 @@ impl Agent {
             }
         }
         ok
+    }
+
+    /// The node took this agent over while its session ran: no hook event has said what the session is doing.
+    /// Claude Code's own record of the session says whether a turn is open. Read once, when a stream connects.
+    async fn learn_phase(&mut self) {
+        let Some(ws) = self.deps.workspace.clone() else { return };
+        let named = std::fs::read_to_string(ws.join(".lanes/main-expected")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let Some(session) = self.session.clone().or(named) else { return };
+        let slug: String = ws.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/projects").join(slug).join(format!("{session}.jsonl"));
+        if tokio::task::spawn_blocking(move || turn_closed(&path)).await.unwrap_or(false) {
+            tracing::info!("{}: taken over while idle (its last turn is closed in its own record)", self.name);
+            self.session = Some(session);
+            self.set_phase(Phase::Idle);
+            self.save_turn().await;
+        }
     }
 
     fn set_phase(&mut self, phase: Phase) {
@@ -849,6 +868,10 @@ impl Agent {
 
     /// Idle with something waiting: start a turn with the oldest item. The rest follows at the turn's first boundary.
     async fn pump(&mut self) {
+        if self.phase == Phase::Unknown && !self.probed && !self.streams.is_empty() {
+            self.probed = true;
+            self.learn_phase().await;
+        }
         if self.phase != Phase::Idle || self.stalled || !self.offered.is_empty() {
             return;
         }
@@ -968,6 +991,36 @@ async fn write_state(store: &Store, ids: Vec<i64>, state: &'static str) {
     }
 }
 
+/// Does the session's record end with a closed turn? Walking back from the end, the first record that is a prompt,
+/// an answer or the end-of-turn mark decides. Anything unreadable means "not known", which is not "closed".
+fn turn_closed(path: &std::path::Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let from = len.saturating_sub(1024 * 1024);
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(from)).is_err() || f.read_to_end(&mut buf).is_err() || !buf.ends_with(b"\n") {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        let Ok(row) = serde_json::from_str::<Value>(line) else { return false };
+        if row["isSidechain"] == true || !row["agentId"].is_null() {
+            continue;
+        }
+        // A slash command typed at the prompt (/mcp, /model…) leaves user records of its own. They are not a turn.
+        let typed = row["message"]["content"].as_str().unwrap_or("").trim_start();
+        let local = row["isMeta"] == true || ["<local-command-", "<command-name>", "<command-message>"].iter().any(|mark| typed.starts_with(mark));
+        match (row["type"].as_str(), row["subtype"].as_str()) {
+            (Some("system"), Some("turn_duration")) => return true,
+            (Some("user"), _) if local => {}
+            (Some("user" | "assistant"), _) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The ids of our own messages inside a prompt: every `did="…"` attribute.
 fn dids(prompt: &str) -> Vec<&str> {
     prompt.split("did=\"").skip(1).filter_map(|rest| rest.split('"').next()).collect()
@@ -1008,6 +1061,34 @@ mod tests {
         let body = "停".repeat(BODY_MAX - 1) + "🔴🔴";
         assert!(clip(&body).ends_with("🔴"));
         assert_eq!(clip(&body).chars().count(), BODY_MAX);
+    }
+
+    #[test]
+    fn a_closed_turn_is_read_from_the_record() {
+        let dir = std::env::temp_dir().join(format!("onsen-node-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let end = r#"{"type":"assistant","message":{"content":[]}}
+{"type":"system","subtype":"stop_hook_summary"}
+{"type":"system","subtype":"turn_duration"}
+{"type":"file-history-snapshot"}
+"#;
+        std::fs::write(&path, end).unwrap();
+        assert!(turn_closed(&path));
+        // The three records a slash command leaves do not open a turn.
+        let slash = r#"{"type":"user","promptId":"p","isMeta":true,"message":{"content":"<local-command-caveat>x"}}
+{"type":"user","promptId":"p","message":{"content":"<command-name>/mcp</command-name>"}}
+{"type":"user","promptId":"p","message":{"content":"<local-command-stdout>Reconnected"}}
+"#;
+        std::fs::write(&path, format!("{end}{slash}")).unwrap();
+        assert!(turn_closed(&path));
+        // A real prompt does, and so does an answer under way; a half-written last line decides nothing.
+        std::fs::write(&path, format!("{end}{{\"type\":\"user\",\"promptId\":\"q\",\"message\":{{\"content\":\"hello\"}}}}\n")).unwrap();
+        assert!(!turn_closed(&path));
+        std::fs::write(&path, format!("{end}{{\"type\":\"sys")).unwrap();
+        assert!(!turn_closed(&path));
+        assert!(!turn_closed(&dir.join("absent.jsonl")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

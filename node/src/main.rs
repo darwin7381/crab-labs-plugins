@@ -58,6 +58,19 @@ fn inherited() -> HashMap<String, StdListener> {
     out
 }
 
+/// The path this process was started by. Not `current_exe`: that names the file that was running, and a new
+/// build replaces and removes exactly that file, which is the one moment a hand-over is wanted.
+fn own_path() -> Res<PathBuf> {
+    let arg0 = PathBuf::from(std::env::args_os().next().ok_or("no program name")?);
+    if arg0.is_absolute() {
+        Ok(arg0)
+    } else if arg0.components().count() > 1 {
+        Ok(std::env::current_dir()?.join(arg0))
+    } else {
+        Ok(std::env::current_exe()?)
+    }
+}
+
 fn main() -> Res<()> {
     // Read before any thread exists, and gone from the environment of everything this process starts.
     let left = inherited();
@@ -69,6 +82,7 @@ fn main() -> Res<()> {
 
 async fn run(mut left: HashMap<String, StdListener>) -> Res<()> {
     tracing_subscriber::fmt().with_ansi(false).with_target(false).init();
+    let exe = own_path()?;
     let path = std::env::args().nth(1).map(PathBuf::from).ok_or("usage: onsen-node <node.toml>")?;
     let conf = config::load(&path)?;
     std::fs::create_dir_all(&conf.state_dir)?;
@@ -112,11 +126,19 @@ async fn run(mut left: HashMap<String, StdListener>) -> Res<()> {
 
     use tokio::signal::unix::{signal, SignalKind};
     let (mut term, mut hup) = (signal(SignalKind::terminate())?, signal(SignalKind::hangup())?);
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
-        _ = hup.recv() => {
-            tracing::info!("handing over to the binary on disk");
+    loop {
+        tokio::select! {
+            _ = term.recv() => break,
+            _ = tokio::signal::ctrl_c() => break,
+            _ = hup.recv() => {}
+        }
+        // Checked before anything is stopped: a hand-over that cannot happen must cost nothing.
+        if !std::fs::metadata(&exe).is_ok_and(|m| m.is_file()) {
+            tracing::error!("no hand-over: {} is not there; this process goes on serving", exe.display());
+            continue;
+        }
+        {
+            tracing::info!("handing over to {}", exe.display());
             // No new request is accepted; the ones in flight finish; event streams are ended so their connections close.
             let _ = stop.send(true);
             node.end_streams().await;
@@ -126,7 +148,6 @@ async fn run(mut left: HashMap<String, StdListener>) -> Res<()> {
                 close_on_exec(fd, false);
                 format!("{address}={fd}")
             }).collect();
-            let exe = std::env::current_exe()?;
             let failed = std::process::Command::new(&exe).args(std::env::args_os().skip(1)).env(INHERIT, fds.join(";")).exec();
             // Only reached when the new binary could not be started. Exiting lets launchd or systemd start a fresh one.
             return Err(format!("could not start {}: {failed}", exe.display()).into());
