@@ -44,8 +44,13 @@ const STREAM_READY: Duration = Duration::from_millis(2500);
 const ACCOUNT_WALL: [&str; 6] = ["rate_limit", "billing_error", "account_on_hold", "authentication_failed", "oauth_org_not_allowed", "cloud_credential_error"];
 /// Under a usage wall a fresh item that is not the person's may measure the account once in this long after the last refusal (usage-wall.ts:19-21).
 const WALL_PACE: Duration = Duration::from_secs(60);
-/// How long after a turn's end a message pushed during it counts as read in it, when no turn follows.
-const DIRECT_GRACE: Duration = Duration::from_secs(5);
+/// A message written into the session is taken as read when its tag is in the main's transcript and the model has
+/// written since (server.ts 1533-1610, receipt.ts, liveness.ts). Looked for every 30 s. Not there after 90 s, or there
+/// with no later output after 600 s: written again, three writes in all; then it is set aside and said loudly.
+const DIRECT_SWEEP: Duration = Duration::from_secs(30);
+const RECEIPT_GRACE_MS: i64 = 90_000;
+const CONSUME_GRACE_MS: i64 = 600_000;
+const MAX_WRITES: u32 = 3;
 /// The keeper's state file is believed only while it is this fresh (usage-wall.ts `FRESH_MS`).
 const WALL_FILE_FRESH_MS: i64 = 180_000;
 /// A session that still calls tools this long after it was first seen without an event stream has lost the stream for good.
@@ -369,10 +374,16 @@ struct Direct {
     id: i64,
     /// The claim, once Onsen has given it.
     claim: Option<String>,
-    /// Pushed while a turn was running: it is read in that turn, or it opens the next one.
-    mid: bool,
-    /// When the turn that was running at the push ended.
-    stopped_at: Option<i64>,
+    /// When it was written into the session (the clock its receipt and the model's later output are measured from).
+    at: i64,
+    /// Its tag was seen in the main's own transcript: Claude Code has it.
+    received: bool,
+    /// Writes so far, the first included.
+    attempts: u32,
+    /// What was written, to write it again.
+    note: Value,
+    /// The turn whose prompt named it: done at that turn's end.
+    bound: Option<String>,
 }
 
 struct Waiting {
@@ -456,6 +467,7 @@ struct Agent {
     keeper_read_at: i64,
     /// A row has been asked of Onsen to start a turn with, and the answer is not in yet.
     claiming: bool,
+    direct_swept_at: i64,
     stream_no: u64,
     hooks: u64,
     delivered: u64,
@@ -467,7 +479,7 @@ pub async fn spawn(name: String, store: Store, deps: Deps) -> Res<Handle> {
     let mut a = Agent {
         name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, transcript: None, main_pid: None, turn: None, turn_since: 0, turn_worked: false,
         turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), finished: Default::default(), offered: Vec::new(), offer_no: 0,
-        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), stream_peers: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), direct: Vec::new(), turn_items: Vec::new(), turn_outputs: Vec::new(), turn_calls: VecDeque::new(), prev_turn_since: None, carried: (Vec::new(), Vec::new()), owed_hold: None, turn_watched: false, keeper: None, keeper_read_at: 0, claiming: false, stream_no: 0, hooks: 0, delivered: 0,
+        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), stream_peers: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), direct: Vec::new(), turn_items: Vec::new(), turn_outputs: Vec::new(), turn_calls: VecDeque::new(), prev_turn_since: None, carried: (Vec::new(), Vec::new()), owed_hold: None, turn_watched: false, keeper: None, keeper_read_at: 0, claiming: false, direct_swept_at: 0, stream_no: 0, hooks: 0, delivered: 0,
     };
     a.reload().await?;
     a.publish();
@@ -866,15 +878,84 @@ impl Agent {
         if tool_use_id.is_empty() {
             return "missing_id";
         }
-        let path = self.transcript.clone().or_else(|| {
-            // Not registered by a hook yet: the place Claude Code keeps this workspace's sessions, by the session we hold.
+        let Some(path) = self.main_transcript() else { return "no_transcript" };
+        let (id, session, prompt) = (tool_use_id.to_string(), self.session.clone(), self.turn.clone());
+        tokio::task::spawn_blocking(move || main_tool_use(&path, session.as_deref(), prompt.as_deref(), &id)).await.unwrap_or("unreadable")
+    }
+
+    /// The main session's own record: the path a hook registered, else the place Claude Code keeps this workspace's
+    /// sessions, by the session we hold.
+    fn main_transcript(&self) -> Option<std::path::PathBuf> {
+        self.transcript.clone().or_else(|| {
             let (ws, session) = (self.deps.workspace.as_ref()?, self.session.as_ref()?);
             let slug: String = ws.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
             Some(std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/projects").join(slug).join(format!("{session}.jsonl")))
+        })
+    }
+
+    /// Which of the messages written straight into the session have been read. `at_stop`: a turn just ended well.
+    async fn sweep_direct(&mut self, replies: Value, at_stop: bool) {
+        self.direct_swept_at = now_ms();
+        if self.direct.is_empty() {
+            return;
+        }
+        let keys: Vec<String> = self.direct.iter().map(|d| d.item.key.clone()).collect();
+        let evidence = match self.main_transcript() {
+            Some(path) => tokio::task::spawn_blocking(move || transcript_evidence(&path, &keys)).await.ok().flatten(),
+            None => None,
+        };
+        let now = now_ms();
+        for mut d in std::mem::take(&mut self.direct) {
+            let Some((seen, newest)) = &evidence else {
+                // No record to look in: a turn that ended well after the write is taken as having read it.
+                if at_stop && d.at <= self.turn_since.max(d.at) && self.turn_since > 0 {
+                    self.finish_direct(d, replies.clone()).await;
+                } else {
+                    self.direct.push(d);
+                }
+                continue;
+            };
+            d.received |= seen.contains(&d.item.key);
+            if d.received && *newest > d.at {
+                self.finish_direct(d, replies.clone()).await;
+                continue;
+            }
+            let grace = if d.received { CONSUME_GRACE_MS } else { RECEIPT_GRACE_MS };
+            if now - d.at > grace {
+                if d.attempts >= MAX_WRITES {
+                    self.set_aside(d).await;
+                    continue;
+                }
+                if self.ready("tg").is_some_and(|stream| stream.try_send(d.note.clone()).is_ok()) {
+                    tracing::warn!("{}: a message written {} s ago is not {} in the session's record: written again ({} of {MAX_WRITES})", self.name, (now - d.at) / 1000, if d.received { "followed by any output" } else { "seen" }, d.attempts + 1);
+                    d.attempts += 1;
+                    d.at = now;
+                    d.received = false;
+                }
+            }
+            self.direct.push(d);
+        }
+        if !self.direct.is_empty() {
+            self.wake_in(DIRECT_SWEEP);
+        }
+    }
+
+    /// Written three times and never seen to be read: taken out of automatic delivery, its last copy kept for a person
+    /// to recover, and said loudly (server.ts 1583-1604). Onsen is not told it was read.
+    async fn set_aside(&mut self, d: Direct) {
+        let dir = self.deps.files.clone().map(|f| f.join("undeliverable"));
+        let name = format!("{}-capped.json", crate::onsen::iso(now_ms()).replace([':', '.'], "-"));
+        let kept = dir.as_ref().and_then(|dir| {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::create_dir_all(dir).ok()?;
+            let path = dir.join(&name);
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).ok()?;
+            std::io::Write::write_all(&mut f, d.note.to_string().as_bytes()).ok()?;
+            Some(path)
         });
-        let Some(path) = path else { return "no_transcript" };
-        let (id, session, prompt) = (tool_use_id.to_string(), self.session.clone(), self.turn.clone());
-        tokio::task::spawn_blocking(move || main_tool_use(&path, session.as_deref(), prompt.as_deref(), &id)).await.unwrap_or("unreadable")
+        tracing::error!("{}: a message was written {MAX_WRITES} times and never read; it is set aside in {} and not delivered again by itself", self.name, kept.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(could not be saved)".into()));
+        self.finished.insert(d.row.clone());
+        self.mark(vec![d.id], "done").await;
     }
 
     /// The node took this agent over while its session ran: no hook event has said what the session is doing.
@@ -1014,8 +1095,11 @@ impl Agent {
                     }
                 }
                 self.bind(taken).await;
-                for d in &self.direct {
-                    if ids.iter().any(|k| *k == d.item.key) && !self.turn_items.iter().any(|t| t.key == d.item.key) {
+                let turn = self.turn.clone();
+                for d in self.direct.iter_mut().filter(|d| ids.iter().any(|k| *k == d.item.key)) {
+                    d.bound = turn.clone();
+                    d.received = true;
+                    if !self.turn_items.iter().any(|t| t.key == d.item.key) {
                         self.turn_items.push(d.item.clone());
                     }
                 }
@@ -1111,22 +1195,16 @@ impl Agent {
                         }
                     }
                     self.mark(ids, "done").await;
-                    // The person's messages pushed straight in. One pushed before this turn began was its prompt: done. One
-                    // pushed while it ran was read in it or opens the next turn: it is done at that turn's end, or a little
-                    // after this one if no turn follows.
-                    let mut waits = false;
-                    for mut d in std::mem::take(&mut self.direct) {
-                        if d.mid && d.stopped_at.is_none() {
-                            d.stopped_at = Some(now_ms());
-                            waits = true;
-                            self.direct.push(d);
-                        } else {
+                    // The person's messages written straight in. One that this turn's prompt named is done with the turn. Any
+                    // other is done when the main's own record shows it arrived and the model wrote after it.
+                    for d in std::mem::take(&mut self.direct) {
+                        if d.bound.is_some() && d.bound == self.turn {
                             self.finish_direct(d, replies.clone()).await;
+                        } else {
+                            self.direct.push(d);
                         }
                     }
-                    if waits {
-                        self.wake_in(DIRECT_GRACE + Duration::from_millis(200));
-                    }
+                    self.sweep_direct(replies.clone(), true).await;
                     self.close_turn_facts();
                     if let Some(turn) = self.turn.take() {
                         self.last_turn = Some((turn, "done", now_ms()));
@@ -1352,6 +1430,9 @@ impl Agent {
     /// A person's own message that is in the session now (pushed on the stream, or given with a hook's answer) without
     /// Onsen having been asked: remembered across a restart, known to the turn, and Onsen is told for as long as it takes.
     async fn adopt_direct(&mut self, row: Row, r: Rendered, in_turn: bool) {
+        let mut tagged = r.meta.as_object().cloned().unwrap_or_default();
+        tagged.insert("did".into(), json!(format!("o{}", row.id)));
+        let note = json!({ "jsonrpc": "2.0", "method": "notifications/claude/channel", "params": { "content": r.body, "meta": tagged } });
         self.delivered += 1;
         let key = format!("o{}", row.id);
         let stored = (self.name.clone(), key.clone(), row.kind.clone(), r.body.clone(), r.meta.to_string(), row.id.clone(), r.from_owner);
@@ -1374,7 +1455,8 @@ impl Agent {
         if in_turn && !self.turn_items.iter().any(|t| t.key == fact.key) {
             self.turn_items.push(fact.clone());
         }
-        self.direct.push(Direct { item: fact, row: row.id.clone(), id, claim: None, mid: in_turn, stopped_at: None });
+        self.direct.push(Direct { item: fact, row: row.id.clone(), id, claim: None, at: now_ms(), received: false, attempts: 1, note, bound: None });
+        self.wake_in(DIRECT_SWEEP);
         if let Some(member) = self.deps.member.clone() {
             let (me, row) = (self.tx.clone(), row.id);
             tokio::spawn(async move {
@@ -1550,17 +1632,6 @@ impl Agent {
     /// told afterwards. What stays: the connection has to be there and ready, and a row this very process refused at a
     /// usage wall is not typed in again.
     async fn push_persons(&mut self) {
-        // One pushed while a turn ran, whose turn ended and no turn followed: it was read in that turn.
-        if self.phase != Phase::Turn {
-            let now = now_ms();
-            for d in std::mem::take(&mut self.direct) {
-                if d.stopped_at.is_some_and(|t| now - t >= DIRECT_GRACE.as_millis() as i64) {
-                    self.finish_direct(d, json!({ "session_id": "main" })).await;
-                } else {
-                    self.direct.push(d);
-                }
-            }
-        }
         if self.ready("tg").is_none() {
             return;
         }
@@ -1702,6 +1773,9 @@ impl Agent {
     /// Idle with something waiting: start a turn with the oldest item. The rest follows at the turn's first boundary.
     async fn pump(&mut self) {
         self.push_persons().await;
+        if !self.direct.is_empty() && now_ms() - self.direct_swept_at >= DIRECT_SWEEP.as_millis() as i64 {
+            self.sweep_direct(json!({ "session_id": "main" }), false).await;
+        }
         if self.phase == Phase::Unknown && !self.probed && !self.streams.is_empty() {
             self.probed = true;
             self.learn_phase().await;
@@ -1871,6 +1945,35 @@ fn wall_allows(walled: bool, refused_by_this_process: bool, person: bool, since_
         return false;
     }
     person || since_last_refusal_ms >= WALL_PACE.as_millis() as i64
+}
+
+/// What the main's own record shows of messages written into the session: which of their tags (`did="<key>"`) appear in
+/// it (the last 4 MiB), and when the model last wrote (a genuine assistant record in the last 64 KiB: not an API error's
+/// stand-in, not a synthetic one), in milliseconds, 0 for never. None: the record cannot be read.
+fn transcript_evidence(path: &std::path::Path, keys: &[String]) -> Option<(std::collections::HashSet<String>, i64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut bytes = Vec::new();
+    file.seek(SeekFrom::Start(len.saturating_sub(4 * 1024 * 1024))).ok()?;
+    file.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    // In the record the tag sits inside a JSON string: its quotes are escaped.
+    let seen = keys.iter().filter(|key| text.contains(&format!("did=\\\"{key}\\\""))).cloned().collect();
+    let tail_from = bytes.len().saturating_sub(64 * 1024);
+    let tail = &bytes[tail_from..];
+    let tail = if tail_from > 0 { tail.iter().position(|b| *b == b'\n').map(|at| &tail[at + 1..]).unwrap_or(&[]) } else { tail };
+    let mut newest = 0;
+    for line in tail.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let Ok(row) = serde_json::from_slice::<Value>(line) else { continue };
+        if row["type"] != "assistant" || row["isApiErrorMessage"] == true || row["message"]["model"] == "<synthetic>" {
+            continue;
+        }
+        if let Some(at) = row["timestamp"].as_str().and_then(crate::render::parse_iso) {
+            newest = newest.max(at);
+        }
+    }
+    Some((seen, newest))
 }
 
 /// Looks, from the end of the main's transcript backwards, for the assistant record that made this tool call. At most
@@ -2070,6 +2173,25 @@ mod tests {
         // What this very process already refused is not typed in again: it waits for another process or the end, the person's too.
         assert!(!wall_allows(true, true, true, 3_600_000));
         assert!(!wall_allows(true, true, false, 3_600_000));
+    }
+
+    #[test]
+    fn a_written_message_is_read_when_its_tag_is_recorded_and_the_model_wrote_after() {
+        let dir = std::env::temp_dir().join(format!("onsen-node-evidence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("main.jsonl");
+        let queued = r#"{"type":"queue-operation","content":"<channel source=\"plugin:telegram-http:telegram-http\" chat_id=\"7\" did=\"o81\">hi</channel>"}"#;
+        let model = |at: &str, extra: &str| format!(r#"{{"type":"assistant","timestamp":"{at}"{extra},"message":{{"model":"claude-x","content":[]}}}}"#);
+        let keys = vec!["o81".to_string(), "o82".to_string()];
+        std::fs::write(&path, format!("{queued}\n{}\n", model("2026-12-26T12:00:05.000Z", ""))).unwrap();
+        let (seen, newest) = transcript_evidence(&path, &keys).unwrap();
+        assert!(seen.contains("o81") && !seen.contains("o82"));
+        assert_eq!(Some(newest), crate::render::parse_iso("2026-12-26T12:00:05.000Z"));
+        // An API error's stand-in and a synthetic record are not the model writing.
+        std::fs::write(&path, format!("{queued}\n{}\n{}\n", model("2026-12-26T12:00:06.000Z", r#","isApiErrorMessage":true"#), r#"{"type":"assistant","timestamp":"2026-12-26T12:00:07.000Z","message":{"model":"<synthetic>","content":[]}}"#)).unwrap();
+        assert_eq!(transcript_evidence(&path, &keys).unwrap().1, 0);
+        assert!(transcript_evidence(&dir.join("absent.jsonl"), &keys).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
