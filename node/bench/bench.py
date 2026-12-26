@@ -106,9 +106,15 @@ def inject():
         time.sleep(random.uniform(0.05, 0.4))
 
 def usage(pid):
-    f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
-    roll = dict(l.split(":") for l in open(f"/proc/{pid}/smaps_rollup") if ":" in l and "kB" in l)
-    return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK"), int(roll["Rss"].split()[0]) / 1024, int(roll["Pss"].split()[0]) / 1024, int(f[17])
+    """CPU seconds so far, RSS MB, PSS MB, threads."""
+    if os.path.exists(f"/proc/{pid}/stat"):
+        f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+        roll = dict(l.split(":") for l in open(f"/proc/{pid}/smaps_rollup") if ":" in l and "kB" in l)
+        return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK"), int(roll["Rss"].split()[0]) / 1024, int(roll["Pss"].split()[0]) / 1024, int(f[17])
+    rss, cpu = subprocess.run(["ps", "-o", "rss=,time=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
+    m, sec = cpu.split(":")           # macOS: minutes:seconds.hundredths
+    threads = len(subprocess.run(["ps", "-M", "-p", str(pid)], capture_output=True, text=True).stdout.splitlines()) - 1
+    return int(m) * 60 + float(sec), int(rss) / 1024, float("nan"), threads
 
 threads = [threading.Thread(target=drive, daemon=True), threading.Thread(target=inject, daemon=True)]
 for t in threads: t.start()
@@ -116,8 +122,11 @@ time.sleep(8)
 cpu0, _, _, _ = usage(node.pid); t0 = time.time(); e0 = events
 time.sleep(SECS / 2)
 cpu1, rss, pss, nthreads = usage(node.pid); dt = time.time() - t0; rate = (events - e0) / dt
-kids = int(subprocess.run(["pgrep", "-c", "-P", str(node.pid)], capture_output=True, text=True).stdout or 0)
+kids = len(subprocess.run(["pgrep", "-P", str(node.pid)], capture_output=True, text=True).stdout.split())
 print(f"{N} agents, {W} watches, {rate:.0f} hook events/s: RSS {rss:.1f} MB, PSS {pss:.1f} MB, CPU {100 * (cpu1 - cpu0) / dt:.2f}% of one core, {nthreads} threads, {kids} child processes (one sh per watch)")
+node.send_signal(signal.SIGHUP); time.sleep(1.5)        # hand-over: the same pid goes on as a new process image
+c = http.client.HTTPConnection("127.0.0.1", PORT); c.request("GET", "/healthz"); h = json.loads(c.getresponse().read())
+print(f"SIGHUP hand-over: pid alive {node.poll() is None}, uptime {h['uptime_seconds']} s, watches {h['watches_running']}, hooks retried so far {retries}")
 node.send_signal(signal.SIGKILL); node.wait(); gap = time.time(); node = start()
 print(f"SIGKILL, back after {1000 * (time.time() - gap):.0f} ms; watches adopted: {json.loads(http.client.HTTPConnection('127.0.0.1', PORT).request('GET', '/healthz') or 'null') if False else ''}", end="")
 c = http.client.HTTPConnection("127.0.0.1", PORT); c.request("GET", "/healthz"); h = json.loads(c.getresponse().read()); print(h["watches_running"])
@@ -141,6 +150,6 @@ for line in open(os.path.join(tmp, "node.log")):
     if "ERROR" in line or "panicked" in line: print("LOG", line.strip()[:200])
 node.terminate(); node.wait()
 subprocess.run(["pkill", "-f", f"ONSEN_WATCH_EXIT"], capture_output=True)
-left = subprocess.run("pgrep -fc 'while :; do sleep 30; done'", shell=True, capture_output=True, text=True).stdout.strip()
+left = len(subprocess.run("pgrep -f 'while :; do sleep 30; done'", shell=True, capture_output=True, text=True).stdout.split())
 print("watch commands still running after the node stopped (they outlive it by design):", left)
 subprocess.run("pkill -f 'while :; do sleep 30; done'", shell=True); subprocess.run(["rm", "-rf", tmp])

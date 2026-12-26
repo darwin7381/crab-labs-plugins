@@ -4,6 +4,12 @@
 //! Nothing in this program polls. Claude Code posts its hook events to us, the
 //! kernel tells us when a watched command ends, and a timer is armed only while
 //! something is actually pending.
+//!
+//! A new version or a changed configuration takes over without closing a door:
+//! on SIGHUP the process stops accepting, lets the requests in flight finish,
+//! and replaces itself with the binary on disk, which inherits every listening
+//! socket. Connections made meanwhile wait in the kernel's queue. All state is
+//! in the database, so the next process simply goes on.
 
 mod agent;
 mod config;
@@ -17,21 +23,51 @@ mod store;
 mod tools;
 mod watch;
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    net::TcpListener as StdListener,
+    os::fd::{FromRawFd, IntoRawFd},
+    os::unix::process::CommandExt,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// The listening sockets handed from one process to the next: `address=fd;address=fd`.
+const INHERIT: &str = "ONSEN_NODE_FDS";
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-fn main() -> Res<()> {
-    // The work is waiting on sockets, not computing: a few threads serve any number of agents.
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(4);
-    tokio::runtime::Builder::new_multi_thread().worker_threads(threads).max_blocking_threads(8).enable_all().build()?.block_on(run())
+fn close_on_exec(fd: i32, on: bool) {
+    unsafe { libc::fcntl(fd, libc::F_SETFD, if on { libc::FD_CLOEXEC } else { 0 }) };
 }
 
-async fn run() -> Res<()> {
+/// The sockets a previous process left for this one. They are closed for the commands this process starts.
+fn inherited() -> HashMap<String, StdListener> {
+    let mut out = HashMap::new();
+    for pair in std::env::var(INHERIT).unwrap_or_default().split(';') {
+        if let Some((address, fd)) = pair.split_once('=').and_then(|(a, fd)| Some((a, fd.parse::<i32>().ok()?))) {
+            close_on_exec(fd, true);
+            out.insert(address.to_string(), unsafe { StdListener::from_raw_fd(fd) });
+        }
+    }
+    out
+}
+
+fn main() -> Res<()> {
+    // Read before any thread exists, and gone from the environment of everything this process starts.
+    let left = inherited();
+    unsafe { std::env::remove_var(INHERIT) };
+    // The work is waiting on sockets, not computing: a few threads serve any number of agents.
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(4);
+    tokio::runtime::Builder::new_multi_thread().worker_threads(threads).max_blocking_threads(8).enable_all().build()?.block_on(run(left))
+}
+
+async fn run(mut left: HashMap<String, StdListener>) -> Res<()> {
     tracing_subscriber::fmt().with_ansi(false).with_target(false).init();
     let path = std::env::args().nth(1).map(PathBuf::from).ok_or("usage: onsen-node <node.toml>")?;
     let conf = config::load(&path)?;
@@ -39,28 +75,64 @@ async fn run() -> Res<()> {
     let store = store::Store::open(&conf.state_dir.join("node.db"))?;
     let (watches, ended) = watch::Watches::start(store.clone(), conf.state_dir.join("watch")).await?;
     let node = Arc::new(http::Node::start(conf.clone(), store, watches, ended).await?);
-    // Every address is bound before any is served: a port that cannot be had is an error, not half a start.
+
+    // Every address is had before any is served: a port that cannot be had is an error, not half a start.
+    let took_over = !left.is_empty();
+    let mut kept = Vec::new();
     let mut serving = Vec::new();
     for (address, router) in node.routers() {
-        let listener = tokio::net::TcpListener::bind(&address).await.map_err(|e| format!("cannot listen on {address}: {e}"))?;
-        serving.push((listener, router));
+        let listener = match left.remove(&address) {
+            Some(listener) => listener,
+            None => StdListener::bind(&address).map_err(|e| format!("cannot listen on {address}: {e}"))?,
+        };
+        listener.set_nonblocking(true)?;
+        // A second handle on the same socket: it stays open while the accepting side is shut for a hand-over.
+        kept.push((address, listener.try_clone()?));
+        serving.push((tokio::net::TcpListener::from_std(listener)?, router));
     }
-    tracing::info!("onsen-node {} with {} agent(s) on {} address(es), first {}", env!("CARGO_PKG_VERSION"), conf.agents.len(), serving.len(), conf.listen);
+    // An address no agent uses any more is closed here, by dropping what was inherited for it.
+    drop(left);
+    tracing::info!(
+        "onsen-node {} with {} agent(s) on {} address(es), first {}{}",
+        env!("CARGO_PKG_VERSION"), conf.agents.len(), serving.len(), conf.listen, if took_over { " (took over from the previous process)" } else { "" }
+    );
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let mut tasks = Vec::new();
     for (listener, router) in serving {
-        tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, router).await {
+        let mut stopped = stopped.clone();
+        tasks.push(tokio::spawn(async move {
+            let until = async move {
+                let _ = stopped.wait_for(|s| *s).await;
+            };
+            if let Err(e) = axum::serve(listener, router).with_graceful_shutdown(until).await {
                 tracing::error!("a listener stopped: {e}");
             }
-        });
+        }));
     }
-    // Event streams never end by themselves, so a signal ends the process; all state is already in the database.
-    stop_signal().await;
-    tracing::info!("stopping");
-    Ok(())
-}
 
-async fn stop_signal() {
     use tokio::signal::unix::{signal, SignalKind};
-    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
-    tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+    let (mut term, mut hup) = (signal(SignalKind::terminate())?, signal(SignalKind::hangup())?);
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+        _ = hup.recv() => {
+            tracing::info!("handing over to the binary on disk");
+            // No new request is accepted; the ones in flight finish; event streams are ended so their connections close.
+            let _ = stop.send(true);
+            node.end_streams().await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), async { for task in tasks { let _ = task.await; } }).await;
+            let fds: Vec<String> = kept.into_iter().map(|(address, listener)| {
+                let fd = listener.into_raw_fd();
+                close_on_exec(fd, false);
+                format!("{address}={fd}")
+            }).collect();
+            let exe = std::env::current_exe()?;
+            let failed = std::process::Command::new(&exe).args(std::env::args_os().skip(1)).env(INHERIT, fds.join(";")).exec();
+            // Only reached when the new binary could not be started. Exiting lets launchd or systemd start a fresh one.
+            return Err(format!("could not start {}: {failed}", exe.display()).into());
+        }
+    }
+    tracing::info!("stopping");
+    drop(kept);
+    Ok(())
 }

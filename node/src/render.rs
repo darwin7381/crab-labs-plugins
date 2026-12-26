@@ -13,6 +13,8 @@ pub struct Rendered {
     pub not_before: Option<i64>,
     /// Written by the person this agent answers to.
     pub from_owner: bool,
+    /// Pictures to fetch before delivery: the attribute suffix ("" or "_2"…) and the file to ask Onsen for.
+    pub photos: Vec<(String, String)>,
 }
 
 /// Attribute names the node sets itself: a bridge's own keys never replace them.
@@ -41,6 +43,7 @@ pub fn render(row: &Row, owner: Option<&str>) -> Rendered {
     let person = row.kind == "message" || !raw["message_id"].is_null();
     let mut meta = Map::new();
     let mut body = String::new();
+    let mut photos = Vec::new();
     if let Some(note) = raw["note"].as_str().filter(|s| !s.is_empty()) {
         body.push_str(note);
         body.push('\n');
@@ -100,6 +103,9 @@ pub fn render(row: &Row, owner: Option<&str>) -> Rendered {
             let n = if i == 0 { String::new() } else { format!("_{}", i + 1) };
             let id = file["url"].as_str().and_then(|u| u.rsplit('/').next()).map(|id| format!("onsen:{id}")).or(text_of(&file["client_ref"]));
             if let Some(id) = id {
+                if file["kind"] == "photo" || file["mime"].as_str().is_some_and(|m| m.starts_with("image/")) {
+                    photos.push((n.clone(), id.clone()));
+                }
                 meta.insert(format!("attachment_file_id{n}"), json!(id));
             }
             put(&mut meta, &format!("attachment_kind{n}"), &file["kind"]);
@@ -147,6 +153,7 @@ pub fn render(row: &Row, owner: Option<&str>) -> Rendered {
         in_turn: (person && from_kind != "agent") || row.kind == "call",
         not_before: raw["not_before"].as_str().and_then(parse_iso),
         from_owner: person && owner.is_some_and(|o| o == from),
+        photos,
     }
 }
 

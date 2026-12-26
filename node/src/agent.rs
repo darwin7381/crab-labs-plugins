@@ -64,6 +64,8 @@ pub struct HookEvent {
     #[serde(default)]
     pub sub: bool,
     pub session_id: Option<String>,
+    /// The process id of the Claude Code that sent the event, when the hook script knows it.
+    pub pid: Option<i64>,
     pub prompt_id: Option<String>,
     pub prompt: Option<String>,
     pub tool_name: Option<String>,
@@ -103,6 +105,8 @@ pub enum Msg {
     StreamClosed(String, u64),
     OfferExpired(u64),
     Wake,
+    /// The process is being replaced: every stream is ended so that its connection closes. Claude Code connects again at once.
+    EndStreams(oneshot::Sender<()>),
     Snapshot(oneshot::Sender<Value>),
 }
 
@@ -151,6 +155,9 @@ impl Handle {
     }
     pub async fn snapshot(&self) -> Value {
         self.ask(Msg::Snapshot).await.unwrap_or(Value::Null)
+    }
+    pub async fn end_streams(&self) {
+        let _ = self.ask(Msg::EndStreams).await;
     }
 }
 
@@ -211,6 +218,10 @@ pub struct Deps {
     pub member: Option<Arc<Member>>,
     /// The member name of the person this agent answers to.
     pub owner: Option<String>,
+    /// Where files that arrive with a message are put for the model to read.
+    pub files: Option<std::path::PathBuf>,
+    /// The agent's workspace. Its `.lanes/main-expected` names the session that is the agent's main.
+    pub workspace: Option<std::path::PathBuf>,
 }
 
 struct Agent {
@@ -222,6 +233,8 @@ struct Agent {
     phase: Phase,
     since: i64,
     session: Option<String>,
+    /// The process of the main session, while known. Another session of the same process (after /clear, after compaction) is still the main.
+    main_pid: Option<i64>,
     turn: Option<String>,
     turn_since: i64,
     /// A tool ran in this turn: a cut leaves it half done.
@@ -250,7 +263,7 @@ pub async fn spawn(name: String, store: Store, deps: Deps) -> Res<Handle> {
     let (tx, mut rx) = mpsc::channel(256);
     let (status, status_rx) = watch::channel(Status::default());
     let mut a = Agent {
-        name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, turn: None, turn_since: 0, turn_worked: false,
+        name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, main_pid: None, turn: None, turn_since: 0, turn_worked: false,
         turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), offered: Vec::new(), offer_no: 0,
         stalled: false, waking: false, bound: Vec::new(), streams: HashMap::new(), stream_no: 0, hooks: 0, delivered: 0,
     };
@@ -425,6 +438,10 @@ impl Agent {
                 self.waking = false;
                 self.pump().await
             }
+            Msg::EndStreams(reply) => {
+                self.streams.clear();
+                let _ = reply.send(());
+            }
             Msg::Snapshot(reply) => {
                 let _ = reply.send(json!({
                     "agent": self.name, "phase": self.phase.as_str(), "session": self.session, "turn": self.turn, "tool_open": self.tool_open,
@@ -470,6 +487,28 @@ impl Agent {
         }
     }
 
+    /// Is this event from the agent's main session? Only the main drives the turn state and receives messages.
+    fn is_main(&mut self, name: &str, ev: &HookEvent) -> bool {
+        let Some(session) = ev.session_id.as_deref() else { return true };
+        if self.session.as_deref() == Some(session) {
+            return true;
+        }
+        let same_process = ev.pid.is_some() && ev.pid == self.main_pid;
+        let expected = self.deps.workspace.as_ref().and_then(|ws| std::fs::read_to_string(ws.join(".lanes/main-expected")).ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let named = expected.as_deref() == Some(session);
+        // A session start may change the main: the launcher named it, or the same process began a new session.
+        // Any other event from a session we do not know is the main's only when the launcher named that session
+        // (the node started while it was running), or when no launcher is in use at all.
+        let ok = named || (expected.is_none() && (name == "SessionStart" || self.session.is_none())) || (name == "SessionStart" && same_process);
+        if ok && same_process && !named {
+            if let Some(ws) = &self.deps.workspace {
+                // The launcher resumes the session named here: keep it the one the main really runs.
+                let _ = std::fs::write(ws.join(".lanes/main-expected"), format!("{session}\n"));
+            }
+        }
+        ok
+    }
+
     fn set_phase(&mut self, phase: Phase) {
         if self.phase != phase {
             self.phase = phase;
@@ -492,9 +531,13 @@ impl Agent {
         if ev.agent_id.is_some() || ev.sub {
             return Answer::Nothing;
         }
+        let name = if ev.hook_event_name.is_empty() { ev.event.as_str() } else { ev.hook_event_name.as_str() };
+        if !self.is_main(name, &ev) {
+            return if name == "SessionStart" { Answer::Session(false) } else { Answer::Nothing };
+        }
+        self.main_pid = ev.pid.or(self.main_pid);
         self.stalled = false;
         let before = (self.phase, self.session.clone(), self.tool_open.clone());
-        let name = if ev.hook_event_name.is_empty() { ev.event.as_str() } else { ev.hook_event_name.as_str() };
         let answer = match name {
             "SessionStart" => {
                 // A new session knows nothing of the old turn: what it held is delivered again.
@@ -651,7 +694,27 @@ impl Agent {
         self.waiting.retain(|w| !ids.contains(&w.row.id));
         let mut out = Vec::new();
         for t in taken {
-            let r = render(&t.row, self.deps.owner.as_deref());
+            let mut r = render(&t.row, self.deps.owner.as_deref());
+            // A picture is fetched now, so that the model gets a path it can read. One that does not come in time stays an attachment id.
+            for (n, file) in std::mem::take(&mut r.photos) {
+                let fetched = match &self.deps.files {
+                    Some(dir) => save(&member, dir, &t.row.id, &n, &file, if in_turn { Duration::from_secs(2) } else { Duration::from_secs(10) }).await,
+                    None => Err("no place for files".to_string()),
+                };
+                if let Some(meta) = r.meta.as_object_mut() {
+                    match fetched {
+                        Ok(path) => {
+                            meta.insert(format!("image_path{n}"), json!(path));
+                            for key in ["attachment_file_id", "attachment_kind", "attachment_name", "attachment_mime", "attachment_size"] {
+                                meta.remove(&format!("{key}{n}"));
+                            }
+                        }
+                        Err(why) => {
+                            meta.insert(format!("image_error{n}"), json!(why));
+                        }
+                    }
+                }
+            }
             let key = format!("o{}", t.row.id);
             let row = (self.name.clone(), key.clone(), t.row.kind.clone(), r.body.clone(), r.meta.to_string(), t.row.id.clone(), t.claim.clone(), r.from_owner);
             let id = self
@@ -832,6 +895,22 @@ impl Agent {
             tracing::error!("{}: the turn state could not be stored: {e}", self.name);
         }
     }
+}
+
+/// Fetches one file of a row into the agent's files directory and returns its path.
+pub async fn save(member: &Member, dir: &std::path::Path, item: &str, n: &str, file: &str, timeout: Duration) -> Result<String, String> {
+    let (bytes, kind) = member.download(file, timeout).await?;
+    let name: String = format!("{item}{n}-{}", file.rsplit([':', '/']).next().unwrap_or("file")).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(80).collect();
+    let path = dir.join(format!("{name}.{}", crate::onsen::extension(&kind, "")));
+    let to = path.clone();
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(to.parent().unwrap_or(std::path::Path::new(".")))?;
+        std::fs::write(&to, bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 async fn write_state(store: &Store, ids: Vec<i64>, state: &'static str) {

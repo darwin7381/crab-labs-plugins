@@ -42,6 +42,7 @@ pub struct Seat {
     pub member: Option<Arc<Member>>,
     /// Chat id → Onsen conversation id, as Onsen answered it.
     pub conversations: Mutex<HashMap<String, Value>>,
+    pub files: PathBuf,
 }
 
 pub struct Node {
@@ -90,11 +91,16 @@ impl Node {
                 }
                 _ => None,
             };
-            let handle = agent::spawn(a.name.clone(), store.clone(), Deps { member: member.clone(), owner: a.owner.clone() }).await?;
+            // Files live with the agent, where the per-agent daemon kept them.
+            let files = match &a.workspace {
+                Some(ws) => ws.join(".telegram-state/inbox"),
+                None => conf.state_dir.join("inbox").join(&a.name),
+            };
+            let handle = agent::spawn(a.name.clone(), store.clone(), Deps { member: member.clone(), owner: a.owner.clone(), files: Some(files.clone()), workspace: a.workspace.clone() }).await?;
             if let Some(member) = &member {
                 connector::start(member.clone(), handle.clone());
             }
-            seats.insert(a.name.clone(), Seat { handle, tokens, workspace: a.workspace.clone(), member, conversations: Mutex::default() });
+            seats.insert(a.name.clone(), Seat { handle, tokens, workspace: a.workspace.clone(), member, conversations: Mutex::default(), files });
         }
         // A watch that ended is a message for its agent, delivered like any other.
         let handles: HashMap<String, Handle> = seats.iter().map(|(name, seat)| (name.clone(), seat.handle.clone())).collect();
@@ -132,6 +138,12 @@ impl Node {
             }
         }
         Ok(seat)
+    }
+
+    pub async fn end_streams(&self) {
+        for seat in self.seats.values() {
+            seat.handle.end_streams().await;
+        }
     }
 
     pub fn workspace(&self, name: &str) -> Option<&FsPath> {
@@ -229,12 +241,17 @@ async fn hook(State(node): State<Arc<Node>>, Path(agent): Path<String>, headers:
         Err(refusal) => return refusal,
     };
     let name = ev.hook_event_name.clone();
-    Json(match seat.handle.hook(ev).await {
+    once(Json(match seat.handle.hook(ev).await {
         Answer::Context(text) => json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": text } }),
         Answer::Block(reason) => json!({ "decision": "block", "reason": reason }),
         Answer::Nothing | Answer::Session(_) => json!({}),
-    })
-    .into_response()
+    }))
+}
+
+/// A hook answer closes its connection. A hook client that kept one open could write its next event into a
+/// connection this process has just closed for a hand-over, and a hook is not sent twice.
+fn once(body: Json<Value>) -> Response {
+    ([(axum::http::header::CONNECTION, "close")], body).into_response()
 }
 
 /// The per-agent daemon's hook script posts here: the same events, in that script's own words.
@@ -244,15 +261,14 @@ async fn main_event(State(port): State<Arc<Port>>, headers: HeaderMap, Json(ev):
         Err(refusal) => return refusal,
     };
     let checking = ev.event == "Stop" && ev.phase.as_deref() == Some("check");
-    Json(match seat.handle.hook(ev).await {
+    once(Json(match seat.handle.hook(ev).await {
         Answer::Context(text) => json!({ "additionalContext": text }),
         Answer::Block(reason) => json!({ "block": reason }),
         Answer::Session(main) => json!({ "accepted": main }),
         // Nothing to hold the Stop for: the script goes on to report the final Stop.
         Answer::Nothing if checking => json!({ "item_stop": "done" }),
         Answer::Nothing => json!({}),
-    })
-    .into_response()
+    }))
 }
 
 /// Lab only: a message without Onsen.

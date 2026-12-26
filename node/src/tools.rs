@@ -53,6 +53,11 @@ pub fn list(seat: &Seat, role: &str) -> Value {
                     "chat_id": { "type": "string" }, "message_id": { "type": "string" }, "text": { "type": "string", "description": TEXT_FORMAT } } }
             }),
             json!({
+                "name": "download_attachment",
+                "description": "Fetch an attachment of a message: pass the attachment_file_id of its <channel> tag. Returns a local path; Read it.",
+                "inputSchema": { "type": "object", "required": ["file_id"], "properties": { "file_id": { "type": "string" } } }
+            }),
+            json!({
                 "name": "chat_history",
                 "description": "查之前講過什麼：你和對方在這裡的每一則問答都在 Onsen。不帶參數是最新 20 則。用 since/until 選時間（ISO 或 30m、2h、3d），from 或 direction 選誰說的，q 搜內容，id 取某一則全文（純數字或 tg:N 是訊息編號，#N 是 Onsen 編號）。",
                 "inputSchema": { "type": "object", "properties": {
@@ -86,6 +91,10 @@ pub async fn call(node: &Node, agent: &str, seat: &Seat, name: &str, args: &Valu
             done(member()?.request(Method::PUT, &format!("/v1/messages/{id}"), Some(&json!({ "text": text })), None, SHORT).await, "edited")
         }
         "chat_history" => chat_history(agent, node.owner_chat(agent), member()?, args).await,
+        "download_attachment" => {
+            let file = args["file_id"].as_str().ok_or("要填 file_id")?;
+            crate::agent::save(member()?, &seat.files, "dl", "", file, Duration::from_secs(20)).await.map_err(|why| format!("沒有取到這個檔案：{why}"))
+        }
         _ => Err(format!("沒有這個工具：{name}")),
     }
 }

@@ -154,6 +154,39 @@ impl Member {
         Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
     }
 
+    /// The bytes of a file kept by Onsen, and its type. `file` is `onsen:<id>` or a URL under Onsen's own base; nothing else is fetched.
+    pub async fn download(&self, file: &str, timeout: Duration) -> Result<(Vec<u8>, String), String> {
+        const LIMIT: usize = 25 * 1024 * 1024;
+        let url = match file.strip_prefix("onsen:") {
+            Some(id) => format!("{}/v1/files/{}", self.net.base, encode(id)),
+            None if file.starts_with(&format!("{}/", self.net.base)) => file.to_string(),
+            None => return Err("只取 Onsen 裡的檔案".into()),
+        };
+        let credential = self.credential().ok_or("這個成員沒有可用的憑證檔")?;
+        let resp = self
+            .net
+            .http
+            .get(url)
+            .bearer_auth(credential)
+            .header("User-Agent", format!("onsen-telegram/{}", self.name))
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| e.without_url().to_string())?;
+        if resp.status().as_u16() != 200 {
+            return Err(format!("Onsen 回 {}", resp.status().as_u16()));
+        }
+        if resp.content_length().is_some_and(|n| n as usize > LIMIT) {
+            return Err("檔案超過 25 MB".into());
+        }
+        let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").split(';').next().unwrap_or("").trim().to_string();
+        let bytes = resp.bytes().await.map_err(|e| e.without_url().to_string())?;
+        if bytes.len() > LIMIT {
+            return Err("檔案超過 25 MB".into());
+        }
+        Ok((bytes.to_vec(), kind))
+    }
+
     pub async fn get(&self, path: &str, timeout: Duration) -> Result<(u16, Value), Fail> {
         self.request(Method::GET, path, None, None, timeout).await
     }
@@ -347,6 +380,28 @@ pub fn hex(bytes: usize) -> String {
 pub fn uuid() -> String {
     let h = hex(16);
     format!("{}-{}-4{}-a{}-{}", &h[0..8], &h[8..12], &h[13..16], &h[17..20], &h[20..32])
+}
+
+/// A file name ending for a content type, for files saved where the model will read them.
+pub fn extension(content_type: &str, name: &str) -> String {
+    if let Some((_, ext)) = name.rsplit_once('.') {
+        if (1..=8).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return ext.to_ascii_lowercase();
+        }
+    }
+    match content_type {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "application/pdf" => "pdf",
+        "audio/ogg" => "ogg",
+        "audio/mpeg" => "mp3",
+        "video/mp4" => "mp4",
+        "text/plain" => "txt",
+        _ => "bin",
+    }
+    .to_string()
 }
 
 /// Milliseconds since 1970 as an ISO time in UTC.

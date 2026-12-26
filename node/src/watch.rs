@@ -272,12 +272,17 @@ async fn wait_exit(pid: i32) {
         return;
     }
     let kq = unsafe { OwnedFd::from_raw_fd(kq) };
-    let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
-    ev.ident = pid as libc::uintptr_t;
-    ev.filter = libc::EVFILT_PROC;
-    ev.flags = libc::EV_ADD | libc::EV_ONESHOT;
-    ev.fflags = libc::NOTE_EXIT;
-    if unsafe { libc::kevent(kq.as_raw_fd(), &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
+    // The event record holds a raw pointer: it must be gone before this task sleeps, or the task could not move between threads.
+    let registered = {
+        let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
+        ev.ident = pid as libc::uintptr_t;
+        ev.filter = libc::EVFILT_PROC;
+        ev.flags = libc::EV_ADD | libc::EV_ONESHOT;
+        ev.fflags = libc::NOTE_EXIT;
+        let r = unsafe { libc::kevent(kq.as_raw_fd(), &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+        r >= 0
+    };
+    if !registered {
         return;
     }
     if let Ok(ready) = tokio::io::unix::AsyncFd::with_interest(kq, tokio::io::Interest::READABLE) {
