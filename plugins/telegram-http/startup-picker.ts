@@ -15,6 +15,7 @@
 // Modeled 1:1 on startLoginExpiredWatchdog (channel-bot-control.ts): a per-tick
 // pane poll over the same WatchTarget list, with a per-tmux debounce so one
 // picker episode surfaces exactly once.
+import { tmuxTarget } from './tmux-target.ts'
 import { spawn } from 'node:child_process'
 import { tmuxHash6 } from './channel-bot-control.ts'
 
@@ -47,7 +48,7 @@ export type PickerTarget = { label: string; tmux: string }
 
 /** The text of a tmux pane now ('' when it cannot be read). */
 export async function capturePane(tmux: string): Promise<string> {
-  const { stdout } = await runCommand(['tmux', 'capture-pane', '-t', tmux, '-p'])
+  const { stdout } = await runCommand(['tmux', 'capture-pane', '-t', tmuxTarget(tmux), '-p'])
   return stdout
 }
 
@@ -204,7 +205,7 @@ export async function driveStartupPicker(tmux: string, idx: number, expectKey: s
   const start = cursor(pane)
   const distance = idx - (Number(start?.[1] ?? 1) - 1)
   for (let i = 0; i < Math.abs(distance); i++) {
-    await runCommand(['tmux', 'send-keys', '-t', tmux, distance < 0 ? 'Up' : 'Down'])
+    await runCommand(['tmux', 'send-keys', '-t', tmuxTarget(tmux), distance < 0 ? 'Up' : 'Down'])
     await new Promise((r) => setTimeout(r, 100))
   }
   await new Promise((r) => setTimeout(r, 150))
@@ -214,7 +215,7 @@ export async function driveStartupPicker(tmux: string, idx: number, expectKey: s
   if (detectStartupPicker(ready)?.key !== expectKey) return 'gone'
   const selected = cursor(ready)
   if (start && (Number(selected?.[1]) !== idx + 1 || selected?.[2] !== live.options[idx])) return 'stuck'
-  await runCommand(['tmux', 'send-keys', '-t', tmux, 'Enter'])
+  await runCommand(['tmux', 'send-keys', '-t', tmuxTarget(tmux), 'Enter'])
   for (let attempt = 0; attempt < 6; attempt++) {
     await new Promise((r) => setTimeout(r, 400))
     let after: string
@@ -225,7 +226,7 @@ export async function driveStartupPicker(tmux: string, idx: number, expectKey: s
 }
 /** capture-pane that throws when tmux fails (its stdout is then empty, which would read as "no picker") */
 async function captureOrThrow(tmux: string): Promise<string> {
-  const { exitCode, stdout, stderr } = await runCommand(['tmux', 'capture-pane', '-t', tmux, '-p'])
+  const { exitCode, stdout, stderr } = await runCommand(['tmux', 'capture-pane', '-t', tmuxTarget(tmux), '-p'])
   if (exitCode !== 0) throw new Error(`capture-pane ${tmux} failed (${exitCode}): ${stderr.trim().slice(0, 120)}`)
   return stdout
 }
@@ -394,7 +395,7 @@ export async function handleStartupPickerCallback(
 
   // Confirm the SAME picker is still on the pane (guards a stale tap driving a
   // different picker or the normal prompt).
-  const { stdout: pane } = await runCommand(['tmux', 'capture-pane', '-t', target.tmux, '-p'])
+  const { stdout: pane } = await runCommand(['tmux', 'capture-pane', '-t', tmuxTarget(target.tmux), '-p'])
   const live = detectStartupPicker(pane)
   if (!live || hash6(live.key) !== keyHash) {
     await reply(`⚠️ 這個選單已經不在了（可能已在別處選過、逾時、或畫面已變）— 沒有動作。看一下 ${target.label} 現在的畫面`)

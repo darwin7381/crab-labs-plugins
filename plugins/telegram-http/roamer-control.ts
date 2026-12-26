@@ -21,6 +21,7 @@
 import { readFileSync, writeFileSync, mkdirSync, statSync, renameSync, readdirSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { homedir } from 'node:os'
+import { tmuxTarget } from './tmux-target.ts'
 import { spawn } from 'node:child_process'
 import {
   forwardSharedTuiSlash, type ClearHooks,
@@ -163,7 +164,7 @@ export function pidAlive(pid: number): boolean {
 }
 
 async function tmuxSessionExists(name: string): Promise<boolean> {
-  const r = await runCommand(['tmux', 'has-session', '-t', name], 3000)
+  const r = await runCommand(['tmux', 'has-session', '-t', tmuxTarget(name, 'session')], 3000)
   return r.exitCode === 0
 }
 
@@ -709,7 +710,7 @@ async function spawnTmuxWithChannelClaude(
   if (!launch) return { ok: false, hasHistory: false, resumedSid: null, replayed: [], replaySkipped: [] }
   const newRes = await runCommand(['tmux', 'new-session', '-d', '-s', tmuxName], 5000)
   if (newRes.exitCode !== 0) return { ok: false, hasHistory: launch.hasHistory, resumedSid: null, replayed: [], replaySkipped: [] }
-  const sendRes = await runCommand(['tmux', 'send-keys', '-t', tmuxName, launch.cmd, 'Enter'], 5000)
+  const sendRes = await runCommand(['tmux', 'send-keys', '-t', tmuxTarget(tmuxName), launch.cmd, 'Enter'], 5000)
   return { ok: sendRes.exitCode === 0, hasHistory: launch.hasHistory, resumedSid: launch.resumedSid, replayed: launch.replayed, replaySkipped: launch.replaySkipped }
 }
 
@@ -734,10 +735,10 @@ async function respawnPaneWithChannelClaude(
   if (!launch) return { ok: false, hasHistory: false, resumedSid: null, replayed: [], replaySkipped: [] }
   // Target the session's first pane (mirrors findClaudePidInTmux's assumption
   // that roamer targets are single-pane sessions).
-  const panes = await runCommand(['tmux', 'list-panes', '-t', tmuxName, '-F', '#{pane_id}'], 3000)
+  const panes = await runCommand(['tmux', 'list-panes', '-t', tmuxTarget(tmuxName), '-F', '#{pane_id}'], 3000)
   const paneId = panes.exitCode === 0 ? (panes.stdout.trim().split('\n')[0] ?? '') : ''
   if (!paneId) return { ok: false, hasHistory: launch.hasHistory, resumedSid: null, replayed: [], replaySkipped: [] }
-  const res = await runCommand(['tmux', 'respawn-pane', '-k', '-t', paneId, launch.cmd], 5000)
+  const res = await runCommand(['tmux', 'respawn-pane', '-k', '-t', tmuxTarget(paneId), launch.cmd], 5000)
   return { ok: res.exitCode === 0, hasHistory: launch.hasHistory, resumedSid: launch.resumedSid, replayed: launch.replayed, replaySkipped: launch.replaySkipped }
 }
 
@@ -759,7 +760,7 @@ async function sigintWait(pid: number, timeoutMs = 4000): Promise<boolean> {
 
 async function findClaudePidInTmux(tmuxName: string): Promise<number | null> {
   const r = await runCommand(
-    ['tmux', 'list-panes', '-t', tmuxName, '-F', '#{pane_pid}'],
+    ['tmux', 'list-panes', '-t', tmuxTarget(tmuxName), '-F', '#{pane_pid}'],
     3000,
   )
   if (r.exitCode !== 0) return null
@@ -1113,7 +1114,7 @@ async function handleChannelBotCommandsForCurrentTarget(
       // Full recreate: kill the old session (exit code ignored — it may already
       // be dead), then spawn a fresh same-named session with a bridged claude.
       // #4: replay the whitelisted argv flags captured at takeover/discovery.
-      await runCommand(['tmux', 'kill-session', '-t', targetTmux], 3000)
+      await runCommand(['tmux', 'kill-session', '-t', tmuxTarget(targetTmux, 'session')], 3000)
       await new Promise(r => setTimeout(r, 500))
       const spawned = await spawnTmuxWithChannelClaude(targetTmux, target.cwd, target.session_id, target.argv_flags)
       if (!spawned.ok) {

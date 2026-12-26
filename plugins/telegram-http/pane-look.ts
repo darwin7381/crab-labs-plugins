@@ -10,6 +10,7 @@
 //   listeners             every look is handed to the status record (screen-status.ts ScreenStatus.sample), whoever asked for it
 //
 // Roamer panes are not read here (Chiron 05:24:56Z: the record is not extended to them; their readers stay as they are).
+import { tmuxTarget } from './tmux-target.ts'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import { procFactsFor } from './lanes-proc.ts'
@@ -50,8 +51,9 @@ export function splitVisible(out: string, height: number): { scrollback: string;
 export function snapPaneLook(tmux: string, o: { scrollback?: number; timeoutMs?: number; socket?: string } = {}): Promise<Snap | null> {
   const scrollback = o.scrollback ?? 60, timeoutMs = o.timeoutMs ?? 3000
   const pre = o.socket ? ['-S', o.socket] : []
-  const argv = [...pre, '-u', 'display-message', '-p', '-t', tmux, '#{pane_current_command}\t#{pane_in_mode}\t#{pane_current_path}\t#{pane_height}\t#{pane_id}\t#{pane_pid}\t#{session_name}\t#{pane_width}\t#{synchronize-panes}', ';',
-    'capture-pane', '-p', '-e', ...(scrollback > 0 ? ['-S', `-${scrollback}`] : []), '-t', tmux]
+  const target = tmuxTarget(tmux)
+  const argv = [...pre, '-u', 'display-message', '-p', '-t', target, '#{pane_current_command}\t#{pane_in_mode}\t#{pane_current_path}\t#{pane_height}\t#{pane_id}\t#{pane_pid}\t#{session_name}\t#{pane_width}\t#{synchronize-panes}', ';',
+    'capture-pane', '-p', '-e', ...(scrollback > 0 ? ['-S', `-${scrollback}`] : []), '-t', target]
   return new Promise(resolve => {
     let out = '', done = false
     let p: ReturnType<typeof spawn>
@@ -89,9 +91,10 @@ export class MainPaneBinding {
 
   async sendKeys(pane: string, ...keys: string[]): Promise<void> {
     // The format and send run in the target tmux server. A change after capture must also block a confirmation or cursor key.
-    const quoted = [pane, ...keys].map(arg => "'" + arg.replaceAll("'", "'\\''") + "'")
+    const target = tmuxTarget(pane)
+    const quoted = [target, ...keys].map(arg => "'" + arg.replaceAll("'", "'\\''") + "'")
     const args = this.socket ? ['-S', this.socket] : []
-    const { stdout } = await execTmux('tmux', [...args, 'if-shell', '-F', '-t', pane, '#{==:#{synchronize-panes},0}',
+    const { stdout } = await execTmux('tmux', [...args, 'if-shell', '-F', '-t', target, '#{==:#{synchronize-panes},0}',
       'send-keys -t ' + quoted.join(' '), 'display-message -p synchronize-panes'], { timeout: 3000 })
     if (stdout.trim() === 'synchronize-panes') throw new Error(SYNC_INPUT)
   }
@@ -104,7 +107,7 @@ export class MainPaneBinding {
       let listing: string
       try {
         const args = this.socket ? ['-S', this.socket] : []
-        const result = await execTmux('tmux', [...args, '-u', 'list-panes', '-s', '-t', `=${this.tmux}:`, '-F', '#{session_name}\t#{pane_id}\t#{pane_pid}'], {timeout:3000})
+        const result = await execTmux('tmux', [...args, '-u', 'list-panes', '-s', '-t', tmuxTarget(this.tmux), '-F', '#{session_name}\t#{pane_id}\t#{pane_pid}'], {timeout:3000})
         listing = result.stdout
       } catch { return null }
       const panes = new Map<number, string>()
