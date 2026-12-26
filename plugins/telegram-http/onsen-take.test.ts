@@ -3875,3 +3875,76 @@ test('a lost Stop POST during normal operation settles once on the idle tick, th
   expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
   expect(r.offers).toHaveLength(2)
 })
+
+for (const notes of [false, true]) test('size the whole tool reply before claiming three long Calls, notes=' + notes, async () => {
+  const r = await mainRig()
+  await r.bind(r.f.add('lead', 'call', { from: 'eve' }))
+  r.status('busy')
+  if (notes) {
+    r.env.info = () => ({ text: 'digest' + '摘'.repeat(100), fields: {} })
+    r.env.crawlHint = () => 'hint' + '提'.repeat(100)
+    r.env.restartNote = () => 'restart' + '重'.repeat(100)
+  }
+  const calls = ['401', '402', '403'].map(id => r.f.add(id, 'call', { from: 'eve', call_id: id,
+    payload: { text: id + '字'.repeat(4200) + 'end-' + id } }))
+  const ids = calls.map(row => r.enqueue(row))
+  const takes = () => r.f.calls.filter(c => c.path.endsWith('/take')).slice(1).map(c => c.body.item_ids)
+  const batches = notes ? [['401'], ['402'], ['403']] : [['401', '402'], ['403']]
+  const seen: string[] = []
+  for (const batch of batches) {
+    await r.sync()
+    const { additionalContext: text } = await r.hook('PostToolUse', { tool_name: 'Bash' })
+    expect(text!.length).toBeLessThanOrEqual(9000)
+    if (notes) expect(text).toMatch(/digest[\s\S]*hint[\s\S]*restart/)
+    expect(Array.from(text!.matchAll(/end-(\d+)/g), m => m[1])).toEqual(batch)
+    seen.push(...batch)
+    expect(takes().flat()).toEqual(seen)
+    for (const [i, row] of calls.entries()) {
+      expect(text!.includes(row.payload.text)).toBe(batch.includes(row.id))
+      expect(r.journal.get('msg', ids[i]!)?.state).toBe(seen.includes(row.id) ? 'bound' : 'queued')
+      expect(!!row.claim).toBe(seen.includes(row.id))
+    }
+  }
+  expect(takes()).toEqual(batches)
+  await r.hook('Stop', { phase: 'final' })
+  r.f.advance(4000); r.status('idle'); await r.sync()
+  for (const row of calls) expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
+})
+
+test('a person first in a tool batch stays first even when /take adds more history than fits', async () => {
+  const r = await mainRig()
+  await r.hook('UserPromptSubmit'); r.status('busy')
+  const person = r.f.add('urgent')
+  r.f.contextAtTake.set(person.id, { context: [{ message_id: 'old', from: 'joey', created_at: '2026-12-26T01:02:00Z', preview: 'a'.repeat(5500) }] })
+  r.enqueue(person)
+  r.enqueue(r.f.add('second', 'call', { from: 'eve', payload: { text: 'b'.repeat(4000) } }))
+  r.enqueue(r.f.add('third', 'call', { from: 'eve', payload: { text: 'c'.repeat(5000) } }))
+  const { additionalContext: text } = await r.hook('PostToolUse')
+  expect(text!.length).toBeLessThanOrEqual(9000)
+  expect(text).toMatch(/urgent[\s\S]*b{4000}/)
+  expect(r.f.calls.find(c => c.path.endsWith('/take'))?.body.item_ids).toEqual(['urgent', 'second'])
+})
+
+test('the Stop block reason still pulls all long Calls in order', async () => {
+  const r = await mainRig()
+  await r.hook('UserPromptSubmit'); r.status('busy')
+  for (const id of ['401', '402', '403']) r.enqueue(r.f.add(id, 'call', { from: 'eve', payload: { text: id + '字'.repeat(3900) } }))
+  const stop = await r.hook('Stop')
+  expect(stop.block!.length).toBeGreaterThan(10_000)
+  expect(stop.block).toMatch(/401[\s\S]*402[\s\S]*403/)
+  expect(r.f.calls.find(c => c.path.endsWith('/take'))?.body.item_ids).toEqual(['401', '402', '403'])
+})
+
+test('a single item larger than the tool budget still goes first with its existing preview', async () => {
+  const r = await mainRig()
+  await r.hook('UserPromptSubmit'); r.status('busy')
+  r.enqueue(r.f.add('huge', 'call', { from: 'eve', payload: { text: '語'.repeat(12_000) } }))
+  const next = r.f.add('small', 'call', { from: 'eve' })
+  r.enqueue(next)
+  const first = await r.hook('PostToolUse')
+  expect(first.additionalContext).toContain('語'.repeat(4000))
+  expect(first.additionalContext!.length).toBeLessThanOrEqual(9000)
+  expect(next.claim).toBeNull()
+  await r.sync()
+  expect((await r.hook('PostToolUse')).additionalContext).toContain('small')
+})

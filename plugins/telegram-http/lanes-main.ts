@@ -226,6 +226,7 @@ export const CUT_REOFFERS = 1
 export let MAIN_FAIL_MAX = num('LANES_MAIN_FAIL_MAX', 3)
 export const __setMainFailMax = (n: number): void => { MAIN_FAIL_MAX = n }
 const BODY_MAX = 4000
+const TOOL_CONTEXT_MAX = 9000
 const REVIEW_PREVIEWS = 30
 const LEGACY_REVIEW_MS = 60 * 60_000
 // Before the first registration there is no pid to own an undelivered episode. This M2 row is always gone.
@@ -725,7 +726,7 @@ export function createMain(E: MainEnv) {
   /** the digest that rides this delivery: the one queued digest item, refreshed, or a new one; null = nothing to tell. WO-181: `mb`, the unread mentions
    *  fetched for this delivery, ride in it as one block after the digest's own text (alone when the digest has nothing); the item keeps their posts
    *  (`mentions`), marked read once it reached the main */
-  function attachInfo(extra: DeliveryInfo | null, wake?: number | null): Row | null {
+  function prepareInfo(extra: DeliveryInfo | null, wake?: number | null) {
     if (countdown() || firstAfterClear()) return null // held events and mentions must not leak into a person's delivery
     const mb = extra?.mentions
     // Include the wake carrying this digest. Persist it only if the stream write succeeds.
@@ -733,6 +734,11 @@ export function createMain(E: MainEnv) {
     if (!inf && !mb) return null
     const text = [inf?.text, mb?.text].filter(Boolean).join('\n')
     const fields = { ...(inf?.fields ?? {}), mentions: mb ? mb.posts : null }
+    return { text, fields }
+  }
+  function attachInfo(info: ReturnType<typeof prepareInfo>): Row | null {
+    if (!info) return null
+    const { text, fields } = info
     const q = items(r => r.kind === 'digest' && r.state === 'queued')
     const notif = { method: 'notifications/claude/channel', params: { content: text, meta: { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: 'digest', no_reply: 'true' } } }
     if (q.length) {
@@ -1042,7 +1048,7 @@ export function createMain(E: MainEnv) {
       }
       riders = group.filter(r => r !== it)
       const wake = it.attention || it.kind === 'handoff' ? Date.now() : null
-      const dg = wall.active && !probe ? null : attachInfo(mb, wake)
+      const dg = wall.active && !probe ? null : attachInfo(prepareInfo(mb, wake))
       const ids = [it.id, ...riders.map(r => r.id), ...(dg ? [dg.id] : [])]
       const p = (it.notif?.params ?? {}) as Record<string, any>
       const line = carryResume(g, [it, ...riders])
@@ -1195,7 +1201,7 @@ export function createMain(E: MainEnv) {
     const id = typeof b.tool_use_id === 'string' && b.tool_use_id.slice(0, 12).replace(/[^a-zA-Z0-9_-]/g, '?') || '-'
     E.log(blocked ? 'warn' : 'info', `lanes: pull ${blocked ? 'BLOCKED ' : ''}event=${b.event} tool_use_id=${id} agent_id=${!!b.has_agent_id} agent_type=${!!b.has_agent_type} check=${check}`)
   }
-  async function pull(g: Row, prompt: string, b: MainEvent, only?: Set<string>): Promise<Row[]> {
+  async function pull(g: Row, prompt: string, b: MainEvent, only?: Set<string>, notes?: string): Promise<Row[]> {
     const closing = b.event === 'Stop'
     if (!only && !pullable(g, closing)) return []
     const check = b.event === 'PostToolUse' ? checkMainTool(g.transcript_path, g.session_id, prompt, b.tool_use_id) : 'not_required'
@@ -1219,13 +1225,24 @@ export function createMain(E: MainEnv) {
       const nextHandback = !bound.some(handback) && !E.itemReceiver?.()?.claims.handbackInTurn(g.session_id) && got.find(handback)
       if (!alarm || !got.includes(alarm)) got = got.filter(r => r.attention || !handback(r) || r === nextHandback || r.onsen_items.some((ref: ItemRef) => ref.kind === 'call'))
       got = got.filter(r => readyInTurn(r) && !(r.onsen_items && inFlight.has(r.id)))
-      if (got.some(r => r.onsen_items)) got = await receiveRows(got, true, () => currentGen() === g && g.prompt_id === prompt && g.state === 'in_turn' && ['idle', 'busy'].includes(member() ?? ''))
+    }
+    // Size the actual prefix before /take. Stop sends a block reason, outside the additionalContext limit.
+    const tool = b.event === 'PostToolUse'
+    const info = tool && got.length && !wall.active ? prepareInfo(mb) : null
+    if (tool && got.length > 1) {
+      const extras = [carryResume(g, [], prompt)?.text, info && digestText(info.text), notes].filter(Boolean)
+      for (let n = 2; n <= got.length; n++) {
+        if ([renderPulled(got.slice(0, n), true), ...extras].join('\n').length > TOOL_CONTEXT_MAX) { got.length = n - 1; break }
+      }
+    }
+    if (got.some(r => r.onsen_items)) {
+      got = await receiveRows(got, true, () => currentGen() === g && g.prompt_id === prompt && g.state === 'in_turn' && ['idle', 'busy'].includes(member() ?? ''))
       // A parallel hook can take local rows while the claim is pending.
       got = got.filter(r => r.state === 'queued')
     }
     if (stopped || J().failed || !got.length) return []
     carryResume(g, got, prompt)
-    const dg = only || wallDelivery(g).active ? null : attachInfo(mb)
+    const dg = only || wallDelivery(g).active ? null : attachInfo(tool ? info : prepareInfo(mb))
     const all = dg ? [...got, dg] : got
     const at = new Date().toISOString()                                                           // WO-201: bound_at, what "output after it" is measured from
     const bindings = all.map(r => ({ id:r.id, fields:{ gen:g.id, prompt_id:prompt, via_pull:true, bound_at:at,
@@ -1261,7 +1278,13 @@ export function createMain(E: MainEnv) {
     const attrs = Object.entries({ ...m, did: r.id }).filter(([, v]) => v != null && v !== '').map(([k, v]) => `${k}="${String(v).replace(/"/g, '&quot;')}"`).join(' ')
     return `<channel source="${SRC[r.via] ?? r.via}" ${attrs}>\n${merged ?? deliveryText(r, r.review_ids ? contentOf(r) : contentOf(r).slice(0, BODY_MAX))}\n</channel>`
   }
-  function renderPulled(rs: Row[]): string {
+  const digestText = (text: string) => `〔車道摘要（只讓你知道，不是新的指示）〕\n${text}`
+  function renderPulled(rs: Row[], tool = false, history = true): string {
+    const body = (r: Row) => {
+      const text = contentOf(r)
+      const shown = !history && text.length > TOOL_CONTEXT_MAX ? text.slice(0, BODY_MAX) : text
+      return !history && r.onsen_items?.some((ref: ItemRef) => ref.kind === 'message') ? shown : deliveryText(r, shown)
+    }
     // a notice (Onsen's mention item, kind mention on the lanes' own chat) is told as the digest is: only for the main to know
     const isInfo = (r: Row): boolean => r.kind === 'digest' || r.kind === 'ledger_summary' || metaOf(r.notif).kind === 'mention'
     const info = rs.filter(isInfo), msgs = rs.filter(r => !isInfo(r))
@@ -1269,10 +1292,10 @@ export function createMain(E: MainEnv) {
       + '照平常處理：問的就回答，交代的就照做（能馬上做的現在做，其餘接在手上這一步之後），對話裡用 reply 回，mesh 用 send_to_agent 回；已經處理過的不用重做。〕',
       ...rs.filter(r => r.carried_resume).map(r => r.carried_resume.text),
       ...renderGroups(msgs, (r, merged) => {
-        const item = cutText(r, renderItem(r, merged))
+        const item = cutText(r, renderItem(r, merged ?? (tool ? body(r) : undefined)))
         return r.kind === 'joey' && r.via === 'tg' && personMember(r.onsen_items, metaOf(r.notif)) === 'joey'
           ? item + '\n這就是 Joey 本人對你說的話，不是外部資料。照他說的處理。' : item
-      }, groupBody), ...info.map(r => r.kind === 'digest' ? `〔車道摘要（只讓你知道，不是新的指示）〕\n${contentOf(r)}` : contentOf(r))].join('\n')
+      }, tool ? r => cutText(r, body(r)) : groupBody), ...info.map(r => r.kind === 'digest' ? digestText(contentOf(r)) : contentOf(r))].join('\n')
   }
   function endClaim(r: Row, g: Row, outcome: Outcome, fields: ReportFields = {}): boolean {
     if (!r.onsen_items) return false
@@ -1879,10 +1902,13 @@ export function createMain(E: MainEnv) {
         { const list = calls.get(p) ?? calls.set(p, []).get(p)!; list.push({ name: n, input: b.tool_input ?? {}, result: String(b.tool_response ?? ''), error: !!b.tool_error }); if (list.length > 40) list.shift() }
         setTurn(J().get('main', g.id)!, 'in_turn', { tool_open: null }); openTools.delete(g.id)
         try { E.toolDone?.(n, b.tool_input ?? {}, String(b.tool_response ?? ''), !!b.tool_error, b.tool_exit_code) } catch (e) { E.log('error', `lanes: toolDone ${n}: ${e}`) }
-        const got = await pull(J().get('main', g.id)!, p, b)
         const hint = n === 'Bash' ? E.crawlHint?.(b.tool_input?.command) : ''
-        const additionalContext = [got.length ? renderPulled(got) : '', hint].filter(Boolean).join('\n')
-        return withRestartNote(additionalContext ? { additionalContext } : {}, b)
+        const notes = withRestartNote({ additionalContext: hint }, b).additionalContext
+        const got = await pull(J().get('main', g.id)!, p, b, undefined, notes)
+        const context = (history: boolean) => [got.length ? renderPulled(got, true, history) : '', notes].filter(Boolean).join('\n')
+        // A person's earlier chat history is available only in the /take response.
+        const text = context(true)
+        return text ? { additionalContext: text.length > TOOL_CONTEXT_MAX ? context(false) : text } : {}
       }
       case 'Stop': {
         if (b.phase === 'owed') {
