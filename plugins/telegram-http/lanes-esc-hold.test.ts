@@ -268,12 +268,11 @@ for (const scenario of [
   if (scenario === 'lost PostToolUse') write({ type: 'user', sessionId: SID, message: { content: [{ type: 'tool_result' }] } })
   if (scenario === 'oversized prompt') write({ type: 'user', sessionId: SID, promptId: 'B', text: 'b'.repeat(270_000) })
   if (scenario === 'outside tail') write({ type: 'attachment', text: 'a'.repeat(1024 * 1024) })
-  if (scenario === 'interruption') write(interruptRow(SID, prompt_id))
   if (scenario === 'unknown') write({ type: 'unknown' })
-  if (scenario === 'sidechain') write({ ...reply, isSidechain: true })
   const finish = () => {
     if (scenario !== 'old summary') {
-      write(scenario === 'API error' ? { ...reply, isApiErrorMessage: true } : reply)
+      write(scenario === 'API error' ? { ...reply, isApiErrorMessage: true } : scenario === 'interruption' ? interruptRow(SID, prompt_id) :
+        scenario === 'sidechain' ? { ...reply, isSidechain: true } : reply)
       if (scenario === 'running') return
       write(scenario === 'veto' ? { ...summary, hookErrors: ['continue'] } : summary)
     }
@@ -313,7 +312,7 @@ for (const scenario of [
     appendFileSync(b.transcript, '\n')
     await restored.tick(start + 70_000)
   }
-  if (['ended', 'late ending', 'lost PostToolUse', 'partial then complete'].includes(scenario)) {
+  if (['ended', 'late ending', 'lost PostToolUse', 'partial then complete', 'outside tail', 'oversized prompt', 'missing user', 'unknown'].includes(scenario)) {
     expect(restored.currentGen()).toMatchObject({ state: 'idle', stopped_prompt: prompt_id })
     expect(restored.currentGen()?.tool_open).toBeUndefined()
     expect(journal.get('msg', first)).toMatchObject({ state: 'done', received: 'stop' })

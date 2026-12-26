@@ -6,10 +6,10 @@ export function turnMark(path?: string): Mark | null {
 }
 
 const SETUP = new Set(['attachment', 'file-history-snapshot', 'queue-operation', 'last-prompt', 'mode', 'permission-mode', 'atis-latch', 'data-flow-records', 'api-request-route'])
-const ACTIVITY = new Set(['api-request', 'api-request-blob', 'api-request-shape', 'assistant', 'system', 'call-started'])
 const inconclusive = new WeakMap<Mark, string>()
 // UserPromptSubmit can fall on either side of the user row. Both Stop records
-// must be newer than the mark, and the same prompt must own the entire suffix.
+// must be newer than the mark and follow the main's own answer. That is proof
+// enough: a turn can be 20 MB, so its start is not looked for.
 export function promptState(mark: Mark | null, path: string, session: string, prompt: string): 'ended' | 'not_run' | undefined {
   if (!mark || mark.path !== path) return
   let fd: number | undefined
@@ -20,7 +20,7 @@ export function promptState(mark: Mark | null, path: string, session: string, pr
     const version = [session, prompt, stat.ino, stat.size, stat.mtimeMs].join(':')
     if (inconclusive.get(mark) === version) return
     inconclusive.set(mark, version)
-    let next = stat.size, summaryId: string | undefined, ended = false, queued = false
+    let next = stat.size, summaryId: string | undefined, stopped = false, queued = false
     const from = stat.size > TOOL_TAIL_BYTES ? stat.size - TOOL_TAIL_BYTES + 1 : 0
     for (const line of linesBack(fd, stat.size, from, TOOL_TAIL_BYTES)) {
       if (line.next !== next) return // linesBack skips a partial final line
@@ -29,27 +29,25 @@ export function promptState(mark: Mark | null, path: string, session: string, pr
       if (row.isSidechain || row.agentId || row.querySource && row.querySource !== 'repl_main_thread' ||
           row.sessionId != null && row.sessionId !== session || row.promptId != null && row.promptId !== prompt ||
           row.interruptedMessageId != null || row.isApiErrorMessage) return
-      const tool = row.toolUseResult != null || Array.isArray(content) && content.some(b => b.type === 'tool_result')
-      if (tool && !ended) return
+      if (row.toolUseResult != null || Array.isArray(content) && content.some(b => b.type === 'tool_result')) return
       if (row.type === 'queue-operation') queued = true // a pending prompt after Stop must get its own turn
       if (SETUP.has(row.type)) continue
-      if (summaryId && !ended) {
+      if (summaryId && !stopped) {
         if (line.start < mark.size || row.type !== 'system' || row.subtype !== 'stop_hook_summary' ||
             row.sessionId !== session || row.uuid !== summaryId || row.hookErrors?.length) return
-        ended = true
+        stopped = true
         continue
       }
-      if (row.type === 'system' && row.subtype === 'turn_duration') {
-        if (ended || queued || line.start < mark.size || row.sessionId !== session || !row.parentUuid) return
+      if (!stopped && row.type === 'system' && row.subtype === 'turn_duration') {
+        if (queued || line.start < mark.size || row.sessionId !== session || !row.parentUuid) return
         summaryId = row.parentUuid
         continue
       }
-      if (ended && (ACTIVITY.has(row.type) || row.type === 'user' && tool)) continue
-      if (row.type !== 'user' || row.sessionId !== session || row.promptId !== prompt) return
+      if (row.sessionId !== session || (stopped ? row.type !== 'assistant' || line.start < mark.size : row.type !== 'user' || row.promptId !== prompt)) return
       const end = turnMark(path)
       if (end?.ino !== stat.ino || end.size !== stat.size) return
       inconclusive.delete(mark)
-      return ended ? 'ended' : 'not_run'
+      return stopped ? 'ended' : 'not_run'
     }
   } catch { return } finally { if (fd !== undefined) closeSync(fd) }
 }
