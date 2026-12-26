@@ -99,7 +99,7 @@ impl Node {
                 Some(ws) => ws.join(".telegram-state/inbox"),
                 None => conf.state_dir.join("inbox").join(&a.name),
             };
-            let handle = agent::spawn(a.name.clone(), store.clone(), Deps { member: member.clone(), owner: a.owner.clone(), files: Some(files.clone()), workspace: a.workspace.clone(), inbox: a.inbox_port.is_some() }).await?;
+            let handle = agent::spawn(a.name.clone(), store.clone(), Deps { member: member.clone(), owner: a.owner.clone(), files: Some(files.clone()), workspace: a.workspace.clone(), inbox: a.inbox_port.is_some(), tmux: Some(a.tmux.clone().unwrap_or_else(|| format!("claude-{}", a.name))) }).await?;
             if let Some(member) = &member {
                 connector::start(member.clone(), handle.clone());
             }

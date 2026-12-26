@@ -199,7 +199,9 @@ impl Member {
     pub async fn probe(&self) -> Probe {
         match self.get(&self.items_path("limit=1"), Duration::from_secs(5)).await {
             Ok((200, body)) if body["items"].is_array() && body["changed_after"].as_str().is_some_and(|s| !s.is_empty()) => Probe::Take,
-            Ok((409, body)) if code_of(&body) == "not_current_connector" => Probe::NotYet(Duration::from_secs(45)),
+            // Another connector name was seen for this member in the last 45 seconds. Asked again soon, so that the wait
+            // ends when that one lapses and not a whole round later. An agent that moves here keeps its name and never waits.
+            Ok((409, body)) if code_of(&body) == "not_current_connector" => Probe::NotYet(Duration::from_secs(5)),
             Ok(_) | Err(Fail::NoCredential) => Probe::NotYet(Duration::from_secs(60)),
             Err(Fail::Network(_)) => Probe::NotYet(Duration::from_secs(2)),
         }

@@ -40,6 +40,12 @@ const CLAIM_WAIT: Duration = Duration::from_secs(18);
 const OFFER_TRIES: u32 = 3;
 /// Claude Code registers its channel handler up to a second after the stream opens and drops what came earlier.
 const STREAM_READY: Duration = Duration::from_millis(2500);
+/// The hook errors that mean the account cannot use the model (the per-agent daemon's `ACCOUNT_WALL`, onsen-resume.ts:9).
+const ACCOUNT_WALL: [&str; 6] = ["rate_limit", "billing_error", "account_on_hold", "authentication_failed", "oauth_org_not_allowed", "cloud_credential_error"];
+/// Under a usage wall a fresh item that is not the person's may measure the account once in this long after the last refusal (usage-wall.ts:19-21).
+const WALL_PACE: Duration = Duration::from_secs(60);
+/// The keeper's state file is believed only while it is this fresh (usage-wall.ts `FRESH_MS`).
+const WALL_FILE_FRESH_MS: i64 = 180_000;
 /// A session that still calls tools this long after it was first seen without an event stream has lost the stream for good.
 const DEAF_AFTER: Duration = Duration::from_secs(10);
 /// A take made from inside a hook must leave the hook time to answer.
@@ -174,8 +180,6 @@ enum Phase {
     Unknown,
     Idle,
     Turn,
-    /// The last turn ended on an API error (usage limit, overload): nothing is pushed until the next event.
-    Walled,
 }
 
 impl Phase {
@@ -184,14 +188,14 @@ impl Phase {
             Phase::Unknown => "unknown",
             Phase::Idle => "idle",
             Phase::Turn => "turn",
-            Phase::Walled => "walled",
         }
     }
     fn parse(s: &str) -> Self {
         match s {
             "idle" => Phase::Idle,
             "turn" => Phase::Turn,
-            "walled" => Phase::Walled,
+            // A wall is not kept across a restart of the node: the next refusal tells it again.
+            "walled" => Phase::Idle,
             _ => Phase::Unknown,
         }
     }
@@ -231,6 +235,8 @@ pub struct Deps {
     pub workspace: Option<std::path::PathBuf>,
     /// The agent has a port of its own for colleagues and programs: their items go on that connection.
     pub inbox: bool,
+    /// The tmux session its Claude Code runs in: the name the usage-wall keeper files its state under.
+    pub tmux: Option<String>,
 }
 
 struct Agent {
@@ -269,6 +275,10 @@ struct Agent {
     streams: HashMap<String, (u64, i64, &'static str, mpsc::Sender<Value>)>,
     /// Sessions seen calling tools with no event stream, and since when.
     quiet: HashMap<String, i64>,
+    /// The account refused this process (a usage wall): since when, when last, and which Onsen rows it refused.
+    wall_since: Option<i64>,
+    wall_refused_at: i64,
+    wall_refused: std::collections::HashSet<String>,
     stream_no: u64,
     hooks: u64,
     delivered: u64,
@@ -280,7 +290,7 @@ pub async fn spawn(name: String, store: Store, deps: Deps) -> Res<Handle> {
     let mut a = Agent {
         name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, main_pid: None, turn: None, turn_since: 0, turn_worked: false,
         turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), finished: Default::default(), offered: Vec::new(), offer_no: 0,
-        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), quiet: HashMap::new(), stream_no: 0, hooks: 0, delivered: 0,
+        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), stream_no: 0, hooks: 0, delivered: 0,
     };
     a.reload().await?;
     a.publish();
@@ -370,7 +380,7 @@ impl Agent {
 
     fn publish(&self) {
         let next = Status {
-            phase: self.phase.as_str(),
+            phase: if self.wall_since.is_some() && self.phase == Phase::Idle { "walled" } else { self.phase.as_str() },
             since: self.since,
             turn: self.turn.clone(),
             turn_since: self.turn_since,
@@ -567,6 +577,16 @@ impl Agent {
     async fn learn_phase(&mut self) {
         let Some(ws) = self.deps.workspace.clone() else { return };
         let named = std::fs::read_to_string(ws.join(".lanes/main-expected")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        // Claude Code's own registry of running sessions says which one lives in this workspace and whether it is idle.
+        // It is the first thing asked: a session that has been idle since it started has no closed turn in its record.
+        let (dir, want) = (ws.clone(), self.session.clone().or(named.clone()));
+        if let Some(found) = tokio::task::spawn_blocking(move || registered_idle(&dir, want.as_deref())).await.ok().flatten() {
+            tracing::info!("{}: taken over while idle (Claude Code's session registry says so)", self.name);
+            self.session = Some(found);
+            self.set_phase(Phase::Idle);
+            self.save_turn().await;
+            return;
+        }
         let Some(session) = self.session.clone().or(named) else { return };
         let slug: String = ws.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
         let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/projects").join(slug).join(format!("{session}.jsonl"));
@@ -603,6 +623,11 @@ impl Agent {
         let name = if ev.hook_event_name.is_empty() { ev.event.as_str() } else { ev.hook_event_name.as_str() };
         if !self.is_main(name, &ev) {
             return if name == "SessionStart" { Answer::Session(false) } else { Answer::Nothing };
+        }
+        if name == "SessionStart" && ev.pid.is_some() && ev.pid != self.main_pid {
+            // Another process: another account or model may be under it. What the old one refused goes in again.
+            self.wall_since = None;
+            self.wall_refused.clear();
         }
         self.main_pid = ev.pid.or(self.main_pid);
         self.stalled = false;
@@ -709,18 +734,33 @@ impl Agent {
                     if let Some(turn) = self.turn.take() {
                         self.last_turn = Some((turn, "done", now_ms()));
                     }
+                    if self.wall_since.take().is_some() {
+                        // A turn that ended well is the account working again.
+                        self.wall_refused.clear();
+                        tracing::info!("{}: the usage wall is over (a turn ended well)", self.name);
+                    }
                     self.set_phase(Phase::Idle);
                     Answer::Nothing
                 }
             }
             "StopFailure" => {
                 self.tool_open = None;
-                self.give_back("usage_limit").await;
+                let error = ev.error.as_ref().map(|e| e.as_str().map(str::to_string).unwrap_or_else(|| e.to_string())).unwrap_or_else(|| "unknown".into());
+                if ACCOUNT_WALL.contains(&error.as_str()) {
+                    // The rows this process refused wait for another process or for the wall to end; they are not typed in again and again.
+                    self.wall_refused.extend(self.bound.iter().filter_map(|i| i.claim.as_ref().map(|c| c.item.clone())));
+                    self.give_back("usage_limit").await;
+                    self.wall_since = self.wall_since.or(Some(now_ms()));
+                    self.wall_refused_at = now_ms();
+                } else {
+                    self.give_back("cut").await;
+                }
                 if let Some(turn) = self.turn.take() {
                     self.last_turn = Some((turn, "failed", now_ms()));
                 }
-                self.set_phase(Phase::Walled);
-                tracing::warn!("{}: the turn ended on an API error: {}", self.name, ev.error.map(|e| e.to_string()).unwrap_or_default());
+                // The session is at its prompt again either way. A wall decides what may be offered; it is not a state in which nothing is.
+                self.set_phase(Phase::Idle);
+                tracing::warn!("{}: the turn ended on an API error: {error}", self.name);
                 Answer::Nothing
             }
             "SessionEnd" => {
@@ -766,6 +806,9 @@ impl Agent {
             }
             // To start a turn with it, its own connection has to be there. Inside a turn it goes in with the hook's answer.
             if !in_turn && self.ready(self.side(&w.r.meta)).is_none() {
+                continue;
+            }
+            if !in_turn && !self.wall_allows(w.r.from_owner || w.row.kind == "message", Some(&w.row.id)) {
                 continue;
             }
             let size = w.r.body.encode_utf16().count().min(BODY_MAX) + 400;
@@ -900,6 +943,29 @@ impl Agent {
         self.mark(ids, "queued").await;
     }
 
+    /// Under a usage wall (lanes-main.ts `wallAllows`, `personNow`): the person's own message goes into the session at
+    /// once, whatever the wall says, with no pace and no waiting (Joey, 12-12: 「額度上限禁止擋我打字給他們的路」). A row this
+    /// very process already refused waits for another process or for the wall's end. Anything else that is fresh may
+    /// measure the account once a minute.
+    fn wall_allows(&self, person: bool, onsen_item: Option<&str>) -> bool {
+        wall_allows(self.wall_since.is_some(), onsen_item.is_some_and(|id| self.wall_refused.contains(id)), person, now_ms() - self.wall_refused_at)
+    }
+
+    /// The keeper (`usage_wall.py`) writes `~/.claude/usage-wall/<tmux key>.json`. Its word that the wall cleared after this
+    /// process's last refusal ends the wall here. The file is believed only while fresh and while `<dir>/OFF` is absent.
+    fn keeper_cleared(&self) -> bool {
+        let Some(tmux) = &self.deps.tmux else { return false };
+        let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/usage-wall");
+        if dir.join("OFF").exists() {
+            return false;
+        }
+        let key: String = tmux.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
+        let Some(row) = std::fs::read_to_string(dir.join(format!("{key}.json"))).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return false };
+        let at = |field: &str| row[field].as_str().and_then(crate::render::parse_iso);
+        let fresh = at("updated_at").is_some_and(|t| now_ms() - t < WALL_FILE_FRESH_MS);
+        fresh && row["walled"] == false && at("cleared_at").is_some_and(|t| t >= self.wall_refused_at)
+    }
+
     /// The connection an item belongs on: the conversation's, or the one for colleagues and programs when the agent has it.
     fn side(&self, meta: &Value) -> &'static str {
         if meta["via"] == "local-inject" && self.deps.inbox { "inbox" } else { "tg" }
@@ -927,11 +993,21 @@ impl Agent {
         // Each item goes on its own connection and on no other. The tag the model sees names the connection: a message
         // of the person's pushed on the colleagues' connection would arrive as a colleague's. One whose connection is
         // not there stays where it is; it goes in at the next turn's boundary, or here when the connection is back.
-        let item = match self.queued.iter().position(|i| self.ready(self.side(&i.meta)).is_some()) {
+        if self.wall_since.is_some() && self.keeper_cleared() {
+            self.wall_since = None;
+            self.wall_refused.clear();
+            tracing::info!("{}: the usage wall is over (the keeper says so)", self.name);
+        }
+        let item = match self.queued.iter().position(|i| self.ready(self.side(&i.meta)).is_some() && self.wall_allows(i.from_owner, i.claim.as_ref().map(|c| c.item.as_str()))) {
             Some(at) => self.queued.remove(at),
             None => self.claim(false, Duration::from_secs(5), usize::MAX, 1, "offered").await.pop(),
         };
         let Some(item) = item else {
+            if self.wall_since.is_some() && (!self.queued.is_empty() || !self.waiting.is_empty()) {
+                // Something waits for the wall's pace or for its end: look again when the pace allows, and at the keeper's file meanwhile.
+                let pace = (self.wall_refused_at + WALL_PACE.as_millis() as i64 - now_ms()).clamp(1_000, 5_000);
+                self.wake_in(Duration::from_millis(pace as u64));
+            }
             // Something waits for a later time: come back then.
             if let Some(at) = self.waiting.iter().filter_map(|w| w.r.not_before).min() {
                 self.wake_in(Duration::from_millis((at - now_ms()).clamp(100, 3_600_000) as u64));
@@ -996,6 +1072,45 @@ impl Agent {
             tracing::error!("{}: the turn state could not be stored: {e}", self.name);
         }
     }
+}
+
+fn wall_allows(walled: bool, refused_by_this_process: bool, person: bool, since_last_refusal_ms: i64) -> bool {
+    if !walled {
+        return true;
+    }
+    if refused_by_this_process {
+        return false;
+    }
+    person || since_last_refusal_ms >= WALL_PACE.as_millis() as i64
+}
+
+/// The interactive Claude Code session running in this workspace, when its own registry entry says it is idle.
+/// `~/.claude/sessions/<pid>.json` is written by Claude Code: `cwd`, `kind`, `sessionId`, `status`. With `want`, only that session.
+fn registered_idle(workspace: &std::path::Path, want: Option<&str>) -> Option<String> {
+    let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/sessions");
+    let mut idle = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(row) = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { continue };
+        let pid = row["pid"].as_i64().or_else(|| row["pid"].as_str().and_then(|p| p.parse().ok())).unwrap_or(0);
+        let here = row["cwd"].as_str().is_some_and(|cwd| std::path::Path::new(cwd) == workspace);
+        if !here || row["kind"] != "interactive" || pid <= 1 || unsafe { libc::kill(pid as i32, 0) } != 0 {
+            continue;
+        }
+        let Some(session) = row["sessionId"].as_str() else { continue };
+        if want.is_some_and(|w| w != session) {
+            continue;
+        }
+        // Any live interactive session here that is not idle settles it: nothing is started on a guess.
+        if row["status"] != "idle" {
+            return None;
+        }
+        idle.push(session.to_string());
+    }
+    if idle.len() == 1 { idle.pop() } else { None }
 }
 
 /// Fetches one file of a row into the agent's files directory and returns its path.
@@ -1104,6 +1219,20 @@ mod tests {
         let body = "停".repeat(BODY_MAX - 1) + "🔴🔴";
         assert!(clip(&body).ends_with("🔴"));
         assert_eq!(clip(&body).chars().count(), BODY_MAX);
+    }
+
+    #[test]
+    fn under_a_usage_wall_the_persons_message_always_goes_in() {
+        // No wall: everything goes.
+        assert!(wall_allows(false, false, false, 0) && wall_allows(false, true, true, 0));
+        // The person's own message: at once, no pace, no waiting for the wall's end.
+        assert!(wall_allows(true, false, true, 0));
+        // Anything else that is fresh measures the account once a minute.
+        assert!(!wall_allows(true, false, false, 59_999));
+        assert!(wall_allows(true, false, false, 60_000));
+        // What this very process already refused is not typed in again: it waits for another process or the end, the person's too.
+        assert!(!wall_allows(true, true, true, 3_600_000));
+        assert!(!wall_allows(true, true, false, 3_600_000));
     }
 
     #[test]

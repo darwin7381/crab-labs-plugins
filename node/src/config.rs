@@ -63,6 +63,9 @@ pub struct AgentConf {
     pub tg_state_dir: Option<PathBuf>,
     #[serde(default)]
     pub inbox_state_dir: Option<PathBuf>,
+    /// The tmux session of the agent's Claude Code. Absent: `claude-<name>`.
+    #[serde(default)]
+    pub tmux: Option<String>,
     /// The member name of the person this agent answers to.
     #[serde(default)]
     pub owner: Option<String>,
