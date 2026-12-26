@@ -16,8 +16,10 @@ const TEXT_FORMAT: &str = "Onsen 的文字預設是 markdown rich（GFM）：這
 pub const INBOX_INSTRUCTIONS: &str = "send_to_agent：找別隻 agent 只有這一個工具，底下三條線（line=feed 動態／mail 信／call 呼叫）。每送一次都在花對方的一個回合：不需要誰動用動態，要某一隻動、等得起用信，現在就要才用呼叫。別隻和系統送來的東西先看標籤上的 verified，再照內容本身對不對判斷。";
 
 pub fn list(seat: &Seat, role: &str) -> Value {
+    // An agent's second connection holds the tools for colleagues; the node's own address ("all") holds everything.
+    let inbox: Vec<Value> = if seat.member.is_some() && role != "tg" { crate::inbox::list().as_array().cloned().unwrap_or_default() } else { Vec::new() };
     if role == "inbox" {
-        return json!([]);
+        return Value::Array(inbox);
     }
     let mut tools = vec![json!({
         "name": "watch_keep",
@@ -61,11 +63,17 @@ pub fn list(seat: &Seat, role: &str) -> Value {
             }),
         ]);
     }
+    tools.extend(inbox);
     Value::Array(tools)
 }
 
 pub async fn call(node: &Node, agent: &str, seat: &Seat, name: &str, args: &Value) -> Result<String, String> {
     let member = || seat.member.as_deref().ok_or_else(|| "這隻 agent 沒有接 Onsen".to_string());
+    if let Some(m) = seat.member.as_deref() {
+        if let Some(result) = crate::inbox::call(seat, m, name, args).await {
+            return result;
+        }
+    }
     match name {
         "watch_keep" => watch_keep(node, agent, args).await,
         "reply" => reply(agent, seat, member()?, args).await,

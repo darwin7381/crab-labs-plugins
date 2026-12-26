@@ -9,6 +9,7 @@ mod agent;
 mod config;
 mod connector;
 mod http;
+mod inbox;
 mod mcp;
 mod onsen;
 mod render;
