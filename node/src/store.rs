@@ -44,6 +44,11 @@ impl Store {
         conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))?;
         conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;")?;
         conn.execute_batch(SCHEMA)?;
+        // The version of a finished row, as Onsen confirmed it (added after the first installations).
+        let versioned = conn.prepare("SELECT 1 FROM pragma_table_info('finished') WHERE name = 'version'")?.exists([])?;
+        if !versioned {
+            conn.execute_batch("ALTER TABLE finished ADD COLUMN version INTEGER")?;
+        }
         let (tx, rx) = mpsc::channel::<Job>();
         thread::Builder::new().name("store".into()).spawn(move || {
             for job in rx {

@@ -91,11 +91,26 @@ pub struct Member {
     kick: Notify,
     /// Told whenever the outbox holds no unsent report any more.
     pub reports_sent: Notify,
+    /// Where each report's answer goes, once Onsen has given one.
+    acks: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Ack>>>,
+}
+
+/// Onsen's answer to one report of a claim (onsen-claims.ts `acknowledged`).
+#[derive(Debug)]
+pub struct Ack {
+    pub item: String,
+    pub claim: String,
+    pub outcome: String,
+    /// Accepted (2xx), not refused for good.
+    pub accepted: bool,
+    /// The row's state and version after the report, as Onsen answered.
+    pub state: Option<String>,
+    pub version: Option<i64>,
 }
 
 impl Member {
     pub fn new(name: &str, connector: String, net: Arc<Net>, credential_file: PathBuf, store: Store) -> Arc<Self> {
-        Arc::new(Self { name: name.to_string(), connector, net, credential_file, cached: Mutex::new(None), store, kick: Notify::new(), reports_sent: Notify::new() })
+        Arc::new(Self { name: name.to_string(), connector, net, credential_file, cached: Mutex::new(None), store, acks: Mutex::new(None), kick: Notify::new(), reports_sent: Notify::new() })
     }
 
     /// Read again whenever the file changed. The value never leaves this module.
@@ -306,6 +321,29 @@ impl Member {
         self.kick.notify_one();
     }
 
+    /// The answers to this member's reports, in the order Onsen gives them.
+    pub fn acks(&self) -> tokio::sync::mpsc::UnboundedReceiver<Ack> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *self.acks.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    /// Completions written but not answered yet: the row and its claim. Read at start, so that a row whose report is
+    /// still on its way is not taken for a new one.
+    pub async fn closing(&self) -> Vec<(String, String)> {
+        let agent = self.name.clone();
+        let rows = self.store.call(move |c| {
+            let mut q = c.prepare("SELECT path, body FROM outbox WHERE agent = ?1 AND report = 1")?;
+            let rows = q.query_map([agent], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        });
+        rows.await.unwrap_or_default().into_iter().filter_map(|(path, body)| {
+            let item = path.strip_prefix("/v1/items/")?.strip_suffix("/report")?.to_string();
+            let body: Value = serde_json::from_str(&body).ok()?;
+            (body["outcome"] == "completed").then(|| (item, body["claim_id"].as_str().unwrap_or("").to_string()))
+        }).collect()
+    }
+
     pub async fn reports_pending(&self) -> bool {
         let agent = self.name.clone();
         self.store.call(move |c| c.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE agent = ?1 AND report = 1)", [agent], |r| r.get::<_, bool>(0))).await.unwrap_or(true)
@@ -334,15 +372,24 @@ impl Member {
             let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             let method = Method::from_bytes(method.as_bytes()).unwrap_or(Method::POST);
             let verdict = match self.request(method, &path, Some(&body), idem.as_deref(), Duration::from_secs(15)).await {
-                Ok((status, _)) if (200..300).contains(&status) => Ok(()),
+                Ok((status, answer)) if (200..300).contains(&status) => Ok((true, answer)),
                 Ok((status, answer)) if retryable(status, &answer) => Err(format!("{status} {}", code_of(&answer))),
                 // Refused for good: keeping it would hold everything behind it for ever.
                 Ok((status, answer)) => {
                     tracing::error!("{}: Onsen refused {path} for good: {status} {} {}", self.name, code_of(&answer), answer["error"]["message"].as_str().unwrap_or(""));
-                    Ok(())
+                    Ok((false, answer))
                 }
                 Err(e) => Err(e.to_string()),
             };
+            // A report's answer settles its own claim, and only that (onsen-claims.ts `acknowledged`).
+            if let (true, Ok((accepted, answer)), Some(item)) = (report, &verdict, path.strip_prefix("/v1/items/").and_then(|p| p.strip_suffix("/report"))) {
+                let data = if answer["data"].is_object() { &answer["data"] } else { answer };
+                let ack = Ack { item: item.to_string(), claim: body["claim_id"].as_str().unwrap_or("").to_string(), outcome: body["outcome"].as_str().unwrap_or("").to_string(), accepted: *accepted, state: data["state"].as_str().map(str::to_string), version: data["version"].as_i64() };
+                if let Some(tx) = self.acks.lock().unwrap().as_ref() {
+                    let _ = tx.send(ack);
+                }
+            }
+            let verdict = verdict.map(|_| ());
             match verdict {
                 Ok(()) => {
                     wait = Duration::from_secs(1);

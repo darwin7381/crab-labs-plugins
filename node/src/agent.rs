@@ -152,6 +152,8 @@ pub enum Msg {
     Waiting(Vec<Row>),
     /// A waiting row's pictures are in the agent's files (or could not be taken).
     Fetched(String),
+    /// Onsen answered a report of a claim.
+    Acked(crate::onsen::Ack),
     /// The session wrote this Onsen message: it answers what the turn holds.
     Replied(String),
     /// The connection it belongs to, its session id, the port its opener connected from.
@@ -210,6 +212,10 @@ impl Handle {
     }
     pub async fn waiting(&self, rows: Vec<Row>) {
         let _ = self.tx.send(Msg::Waiting(rows)).await;
+    }
+
+    pub async fn acked(&self, ack: crate::onsen::Ack) {
+        let _ = self.tx.send(Msg::Acked(ack)).await;
     }
     pub async fn replied(&self, message_id: String) {
         let _ = self.tx.send(Msg::Replied(message_id)).await;
@@ -437,6 +443,8 @@ struct Direct {
     note: Value,
     /// The turn whose prompt named it: done at that turn's end.
     bound: Option<String>,
+    /// Written by an earlier process of this program: its tag may lie further back in the session's record.
+    restored: bool,
 }
 
 struct Waiting {
@@ -490,8 +498,12 @@ struct Agent {
     tool_since: i64,
     queued: VecDeque<Item>,
     waiting: Vec<Waiting>,
-    /// Onsen rows this agent finished in the last seven days. One offered again is reported finished again, never delivered twice.
-    finished: std::collections::HashSet<String>,
+    /// Onsen rows this agent finished in the last seven days, with the version Onsen confirmed finished. One offered
+    /// again is reported finished again, never delivered twice (onsen-claims.ts `completed`).
+    finished: HashMap<String, Option<i64>>,
+    /// Rows whose completion is written and not answered by Onsen yet, with the claim it was written on ("": the claim
+    /// is not known yet). Such a row is neither delivered nor reported again.
+    closing: HashMap<String, String>,
     offered: Vec<Item>,
     offer_no: u64,
     /// An offer failed OFFER_TRIES times: wait for the next event before trying again.
@@ -537,7 +549,7 @@ pub async fn spawn(name: String, store: Store, deps: Deps) -> Res<Handle> {
     let (status, status_rx) = watch::channel(Status::default());
     let mut a = Agent {
         name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, transcript: None, main_pid: None, turn: None, turn_since: 0, turn_worked: false,
-        turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), finished: Default::default(), offered: Vec::new(), offer_no: 0,
+        turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), finished: Default::default(), closing: Default::default(), offered: Vec::new(), offer_no: 0,
         stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), stream_peers: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), direct: Vec::new(), turn_items: Vec::new(), turn_outputs: Vec::new(), turn_calls: VecDeque::new(), prev_turn_since: None, carried: (Vec::new(), Vec::new()), owed_hold: None, turn_watched: false, keeper: None, keeper_read_at: 0, claiming: false, direct_swept_at: 0, stream_no: 0, hooks: 0, delivered: 0,
     };
     a.reload().await?;
@@ -590,17 +602,41 @@ impl Agent {
             .store
             .call(move |c| {
                 c.execute("DELETE FROM finished WHERE at < ?1", [now_ms() - 7 * 86_400_000])?;
-                // What was pushed straight into the session before this process started was received there: it is not pushed again.
-                c.execute(
-                    "INSERT OR REPLACE INTO finished(agent, item, at) SELECT agent, onsen_item, ?2 FROM item WHERE agent = ?1 AND state = 'direct' AND onsen_item IS NOT NULL",
-                    rusqlite::params![name, now_ms()],
-                )?;
-                c.execute("UPDATE item SET state = 'done' WHERE agent = ?1 AND state = 'direct'", [&name])?;
-                let mut q = c.prepare("SELECT item FROM finished WHERE agent = ?1 ORDER BY at DESC LIMIT 5000")?;
-                let rows = q.query_map([&name], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+                let mut q = c.prepare("SELECT item, version FROM finished WHERE agent = ?1 ORDER BY at DESC LIMIT 5000")?;
+                let rows = q.query_map([&name], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)))?.collect::<rusqlite::Result<HashMap<_, _>>>()?;
                 Ok(rows)
             })
             .await?;
+        if let Some(member) = &self.deps.member {
+            self.closing = member.closing().await.into_iter().collect();
+        }
+        // What was written straight into the session before this process started is still there: whether it was read is
+        // decided as for any other (the session's own record), and Onsen is still to be told of it.
+        let name = self.name.clone();
+        let direct = self
+            .store
+            .call(move |c| {
+                let mut q = c.prepare("SELECT id, key, body, meta, onsen_item, claim, from_owner, queued_at FROM item WHERE agent = ?1 AND state = 'direct' AND onsen_item IS NOT NULL ORDER BY id")?;
+                let rows = q
+                    .query_map([&name], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, bool>(6)?, r.get::<_, i64>(7)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await?;
+        self.direct.clear();
+        for (id, key, body, meta, row, claim, from_owner, at) in direct {
+            let meta: Value = serde_json::from_str(&meta).unwrap_or(Value::Null);
+            let mut tagged = meta.as_object().cloned().unwrap_or_default();
+            tagged.insert("did".into(), json!(key));
+            let note = json!({ "jsonrpc": "2.0", "method": "notifications/claude/channel", "params": { "content": body, "meta": tagged } });
+            if claim.is_none() {
+                self.claim_later(row.clone());
+            }
+            self.direct.push(Direct { item: turn_item(&key, &body, &meta, Some(row.clone()), from_owner), row, id, claim, at, received: false, attempts: 1, note, bound: None, restored: true });
+        }
+        if !self.direct.is_empty() {
+            self.wake_in(Duration::from_secs(1));
+        }
         if let Some((phase, session, tool_open, since)) = turn {
             self.phase = Phase::parse(&phase);
             self.session = session;
@@ -710,7 +746,14 @@ impl Agent {
                 self.pump().await;
             }
             Msg::Waiting(rows) => {
-                let (again, rows): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|row| self.finished.contains(&row.id));
+                // A row whose completion is on its way to Onsen is neither new nor to be reported again.
+                let rows: Vec<Row> = rows.into_iter().filter(|row| !self.closing.contains_key(&row.id)).collect();
+                // Unread mail that came back to waiting in a newer version than the one confirmed finished is new again.
+                let reopened: Vec<String> = rows.iter().filter(|row| self.finished.get(&row.id).is_some_and(|prior| row.kind == "mail" && row.raw["state"] == "waiting" && prior.is_none_or(|v| row.version > v))).map(|row| row.id.clone()).collect();
+                for id in reopened {
+                    self.forget_finished(id).await;
+                }
+                let (again, rows): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|row| self.finished.contains_key(&row.id));
                 if let (false, Some(member)) = (again.is_empty(), self.deps.member.clone()) {
                     // Onsen offers a row this agent already finished (its report was lost, or the claim lapsed meanwhile): say
                     // so again. Off to the side: the rows that are new, a person's first of all, are not kept waiting for it.
@@ -729,7 +772,7 @@ impl Agent {
                     let r = self.look().render(&row);
                     if let Some(why) = r.drop {
                         // Not to be delivered (server.ts personArrived, takeItem): taken, and reported done with no reply.
-                        if self.finished.insert(row.id.clone()) {
+                        if self.finished.insert(row.id.clone(), Some(row.version)).is_none() {
                             tracing::warn!("{}: a person's message {} is not delivered ({why}): acked", self.name, row.id);
                             if let Some(member) = self.deps.member.clone() {
                                 let id = row.id.clone();
@@ -745,7 +788,7 @@ impl Agent {
                     if r.meta["forged"] == "true" && std::env::var("MESH_ALLOW_FORGED").as_deref() != Ok("1") {
                         // An unverified sender claiming an identity that signs: never delivered, filed for a person to
                         // review (server.ts 5660-5664). Remembered, so that a later listing does not bring it back.
-                        if self.finished.insert(row.id.clone()) {
+                        if self.finished.insert(row.id.clone(), Some(row.version)).is_none() {
                             let (claimed, relay) = (r.meta["user"].as_str().unwrap_or("").to_string(), r.meta["relay"].as_str().unwrap_or("direct").to_string());
                             let text: String = r.body.chars().take(4000).collect();
                             tracing::warn!("{}: DROPPED forged inject (filed for review): claimed={claimed} relay={relay} text={}", self.name, text.chars().take(80).collect::<String>());
@@ -791,6 +834,7 @@ impl Agent {
                 }
                 self.pump().await;
             }
+            Msg::Acked(ack) => self.acknowledged(ack).await,
             Msg::Fetched(id) => {
                 if let Some(w) = self.waiting.iter_mut().find(|w| w.row.id == id) {
                     w.fetching = false;
@@ -867,10 +911,14 @@ impl Agent {
                 let claimed = Claim { item: row.clone(), claim };
                 if let Some(d) = self.direct.iter_mut().find(|d| d.row == row) {
                     d.claim = Some(claimed.claim.clone());
+                    // Kept with the row, so that a restart of this program still knows the claim to report on.
+                    let (id, claim) = (d.id, claimed.claim.clone());
+                    let _ = self.store.call(move |c| c.execute("UPDATE item SET claim = ?2 WHERE id = ?1", rusqlite::params![id, claim])).await;
                     self.report(&claimed, "in_session", json!({ "session_id": "main" })).await;
                     self.publish();
-                } else if self.finished.contains(&row) {
+                } else if self.closing.contains_key(&row) || self.finished.contains_key(&row) {
                     // Its turn ended before Onsen answered.
+                    self.closing.insert(row.clone(), claimed.claim.clone());
                     self.report(&claimed, "completed", json!({ "session_id": "main" })).await;
                 } else {
                     // The session that had it is gone or was refused: Onsen offers the row again.
@@ -1020,9 +1068,11 @@ impl Agent {
         if self.direct.is_empty() {
             return;
         }
-        let keys: Vec<String> = self.direct.iter().map(|d| d.item.key.clone()).collect();
+        let keys: Vec<String> = self.direct.iter().filter(|d| !d.received).map(|d| d.item.key.clone()).collect();
+        // One written by an earlier process of this program may lie further back than the usual look.
+        let back = if self.direct.iter().any(|d| d.restored && !d.received) { 64 } else { 4 } * 1024 * 1024;
         let evidence = match self.main_transcript() {
-            Some(path) => tokio::task::spawn_blocking(move || transcript_evidence(&path, &keys)).await.ok().flatten(),
+            Some(path) => tokio::task::spawn_blocking(move || transcript_evidence(&path, &keys, back)).await.ok().flatten(),
             None => None,
         };
         let now = now_ms();
@@ -1075,8 +1125,34 @@ impl Agent {
             Some(path)
         });
         tracing::error!("{}: a message was written {MAX_WRITES} times and never read; it is set aside in {} and not delivered again by itself", self.name, kept.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(could not be saved)".into()));
-        self.finished.insert(d.row.clone());
+        self.finished.insert(d.row.clone(), None);
         self.mark(vec![d.id], "done").await;
+    }
+
+    /// Onsen answered a report (onsen-claims.ts `acknowledged`): a completion it accepted and shows completed is
+    /// remembered, with the version; a row it shows waiting again is new again; the claim is settled either way.
+    async fn acknowledged(&mut self, ack: crate::onsen::Ack) {
+        if self.closing.get(&ack.item).is_some_and(|claim| *claim == ack.claim) {
+            self.closing.remove(&ack.item);
+        }
+        if ack.accepted && ack.outcome == "completed" && ack.state.as_deref() == Some("completed") {
+            self.finished.insert(ack.item.clone(), ack.version);
+            let (agent, item, version) = (self.name.clone(), ack.item.clone(), ack.version);
+            let r = self.store.call(move |c| c.execute("INSERT OR REPLACE INTO finished(agent, item, at, version) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![agent, item, now_ms(), version])).await;
+            if let Err(e) = r {
+                tracing::error!("{}: a finished row could not be stored: {e}", self.name);
+            }
+        }
+        if ack.accepted && ack.state.as_deref() == Some("waiting") {
+            self.forget_finished(ack.item).await;
+        }
+    }
+
+    async fn forget_finished(&mut self, item: String) {
+        if self.finished.remove(&item).is_some() {
+            let agent = self.name.clone();
+            let _ = self.store.call(move |c| c.execute("DELETE FROM finished WHERE agent = ?1 AND item = ?2", rusqlite::params![agent, item])).await;
+        }
     }
 
     /// The node took this agent over while its session ran: no hook event has said what the session is doing.
@@ -1298,23 +1374,12 @@ impl Agent {
                     for item in std::mem::take(&mut self.bound) {
                         if let Some(claim) = &item.claim {
                             self.report(claim, "completed", replies.clone()).await;
-                            closed.push(claim.item.clone());
+                            closed.push((claim.item.clone(), claim.claim.clone()));
                         }
                         ids.push(item.id);
                     }
-                    if !closed.is_empty() {
-                        self.finished.extend(closed.iter().cloned());
-                        let agent = self.name.clone();
-                        let r = self.store.call(move |c| {
-                            for item in closed {
-                                c.execute("INSERT OR REPLACE INTO finished(agent, item, at) VALUES (?1, ?2, ?3)", rusqlite::params![agent, item, now_ms()])?;
-                            }
-                            Ok(())
-                        }).await;
-                        if let Err(e) = r {
-                            tracing::error!("{}: finished rows could not be stored: {e}", self.name);
-                        }
-                    }
+                    // Remembered as finished once Onsen has answered the report (`acknowledged`); until then, closing.
+                    self.closing.extend(closed);
                     self.mark(ids, "done").await;
                     // The person's messages written straight in. One that this turn's prompt named is done with the turn. Any
                     // other is done when the main's own record shows it arrived and the model wrote after it.
@@ -1583,23 +1648,26 @@ impl Agent {
         if in_turn && !self.turn_items.iter().any(|t| t.key == fact.key) {
             self.turn_items.push(fact.clone());
         }
-        self.direct.push(Direct { item: fact, row: row.id.clone(), id, claim: None, at: now_ms(), received: false, attempts: 1, note, bound: None });
+        self.direct.push(Direct { item: fact, row: row.id.clone(), id, claim: None, at: now_ms(), received: false, attempts: 1, note, bound: None, restored: false });
         self.wake_in(DIRECT_SWEEP);
-        if let Some(member) = self.deps.member.clone() {
-            let (me, row) = (self.tx.clone(), row.id);
-            tokio::spawn(async move {
-                // Onsen is told for as long as it takes: the message is already where it belongs.
-                let mut wait = 1;
-                for _ in 0..40 {
-                    if let Some(t) = member.take(std::slice::from_ref(&row), Duration::from_secs(5)).await.pop() {
-                        let _ = me.send(Msg::Claimed(row, t.claim)).await;
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
-                    wait = (wait * 2).min(30);
+        self.claim_later(row.id);
+    }
+
+    /// Onsen is told of a message that is already in the session, for as long as it takes.
+    fn claim_later(&self, row: String) {
+        let Some(member) = self.deps.member.clone() else { return };
+        let me = self.tx.clone();
+        tokio::spawn(async move {
+            let mut wait = 1;
+            for _ in 0..40 {
+                if let Some(t) = member.take(std::slice::from_ref(&row), Duration::from_secs(5)).await.pop() {
+                    let _ = me.send(Msg::Claimed(row, t.claim)).await;
+                    return;
                 }
-            });
-        }
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                wait = (wait * 2).min(30);
+            }
+        });
     }
 
     async fn bind(&mut self, items: Vec<Item>) {
@@ -1799,12 +1867,9 @@ impl Agent {
         if let Some(claim) = &d.claim {
             self.report(&Claim { item: d.row.clone(), claim: claim.clone() }, "completed", replies).await;
         }
-        self.finished.insert(d.row.clone());
-        let (agent, row) = (self.name.clone(), d.row);
-        let r = self.store.call(move |c| c.execute("INSERT OR REPLACE INTO finished(agent, item, at) VALUES (?1, ?2, ?3)", rusqlite::params![agent, row, now_ms()])).await;
-        if let Err(e) = r {
-            tracing::error!("{}: a finished row could not be stored: {e}", self.name);
-        }
+        // Remembered as finished once Onsen has answered the report (`acknowledged`). With no claim yet, the report is
+        // written when the claim comes (Msg::Claimed).
+        self.closing.insert(d.row.clone(), d.claim.clone().unwrap_or_default());
         self.mark(vec![d.id], "done").await;
     }
 
@@ -2083,19 +2148,38 @@ fn wall_allows(walled: bool, refused_by_this_process: bool, person: bool, since_
 /// What the main's own record shows of messages written into the session: which of their tags (`did="<key>"`) appear in
 /// it (the last 4 MiB), and when the model last wrote (a genuine assistant record in the last 64 KiB: not an API error's
 /// stand-in, not a synthetic one), in milliseconds, 0 for never. None: the record cannot be read.
-fn transcript_evidence(path: &std::path::Path, keys: &[String]) -> Option<(std::collections::HashSet<String>, i64)> {
+fn transcript_evidence(path: &std::path::Path, keys: &[String], back: u64) -> Option<(std::collections::HashSet<String>, i64)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    let mut bytes = Vec::new();
-    file.seek(SeekFrom::Start(len.saturating_sub(4 * 1024 * 1024))).ok()?;
-    file.read_to_end(&mut bytes).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    // In the record the tag sits inside a JSON string: its quotes are escaped.
-    let seen = keys.iter().filter(|key| text.contains(&format!("did=\\\"{key}\\\""))).cloned().collect();
-    let tail_from = bytes.len().saturating_sub(64 * 1024);
-    let tail = &bytes[tail_from..];
-    let tail = if tail_from > 0 { tail.iter().position(|b| *b == b'\n').map(|at| &tail[at + 1..]).unwrap_or(&[]) } else { tail };
+    // In the record the tag sits inside a JSON string: its quotes are escaped. Read a piece at a time, each piece
+    // overlapping the one before by the longest tag, so that the look-back costs no more memory than one piece.
+    let needles: Vec<(String, Vec<u8>)> = keys.iter().map(|key| (key.clone(), format!("did=\\\"{key}\\\"").into_bytes())).collect();
+    let overlap = needles.iter().map(|(_, n)| n.len()).max().unwrap_or(0);
+    let mut seen = std::collections::HashSet::new();
+    if !needles.is_empty() {
+        file.seek(SeekFrom::Start(len.saturating_sub(back))).ok()?;
+        let mut piece = vec![0u8; 1024 * 1024 + overlap];
+        let mut kept = 0;
+        loop {
+            let read = file.read(&mut piece[kept..]).ok()?;
+            if read == 0 {
+                break;
+            }
+            let filled = kept + read;
+            for (key, needle) in &needles {
+                if !seen.contains(key) && piece[..filled].windows(needle.len()).any(|w| w == needle.as_slice()) {
+                    seen.insert(key.clone());
+                }
+            }
+            kept = overlap.min(filled);
+            piece.copy_within(filled - kept..filled, 0);
+        }
+    }
+    let mut tail = Vec::new();
+    file.seek(SeekFrom::Start(len.saturating_sub(64 * 1024))).ok()?;
+    file.read_to_end(&mut tail).ok()?;
+    let tail: &[u8] = if len > 64 * 1024 { tail.iter().position(|b| *b == b'\n').map(|at| &tail[at + 1..]).unwrap_or(&[]) } else { &tail };
     let mut newest = 0;
     for line in tail.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
         let Ok(row) = serde_json::from_slice::<Value>(line) else { continue };
@@ -2301,13 +2385,13 @@ mod tests {
         let model = |at: &str, extra: &str| format!(r#"{{"type":"assistant","timestamp":"{at}"{extra},"message":{{"model":"claude-x","content":[]}}}}"#);
         let keys = vec!["o81".to_string(), "o82".to_string()];
         std::fs::write(&path, format!("{queued}\n{}\n", model("2026-12-26T12:00:05.000Z", ""))).unwrap();
-        let (seen, newest) = transcript_evidence(&path, &keys).unwrap();
+        let (seen, newest) = transcript_evidence(&path, &keys, 4 * 1024 * 1024).unwrap();
         assert!(seen.contains("o81") && !seen.contains("o82"));
         assert_eq!(Some(newest), crate::render::parse_iso("2026-12-26T12:00:05.000Z"));
         // An API error's stand-in and a synthetic record are not the model writing.
         std::fs::write(&path, format!("{queued}\n{}\n{}\n", model("2026-12-26T12:00:06.000Z", r#","isApiErrorMessage":true"#), r#"{"type":"assistant","timestamp":"2026-12-26T12:00:07.000Z","message":{"model":"<synthetic>","content":[]}}"#)).unwrap();
-        assert_eq!(transcript_evidence(&path, &keys).unwrap().1, 0);
-        assert!(transcript_evidence(&dir.join("absent.jsonl"), &keys).is_none());
+        assert_eq!(transcript_evidence(&path, &keys, 4 * 1024 * 1024).unwrap().1, 0);
+        assert!(transcript_evidence(&dir.join("absent.jsonl"), &keys, 4 * 1024 * 1024).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
