@@ -50,6 +50,9 @@ pub struct Node {
     pub watches: Watches,
     seats: HashMap<String, Seat>,
     started: Instant,
+    /// Agent ports another process still holds; the node takes each the moment it is free.
+    pub ports_waiting: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    sessions_file: std::sync::Mutex<()>,
 }
 
 /// One of an agent's own ports: which agent, and which of its two MCP connections.
@@ -96,7 +99,7 @@ impl Node {
                 Some(ws) => ws.join(".telegram-state/inbox"),
                 None => conf.state_dir.join("inbox").join(&a.name),
             };
-            let handle = agent::spawn(a.name.clone(), store.clone(), Deps { member: member.clone(), owner: a.owner.clone(), files: Some(files.clone()), workspace: a.workspace.clone() }).await?;
+            let handle = agent::spawn(a.name.clone(), store.clone(), Deps { member: member.clone(), owner: a.owner.clone(), files: Some(files.clone()), workspace: a.workspace.clone(), inbox: a.inbox_port.is_some() }).await?;
             if let Some(member) = &member {
                 connector::start(member.clone(), handle.clone());
             }
@@ -119,7 +122,7 @@ impl Node {
                     .await;
             }
         });
-        Ok(Self { conf, watches, seats, started: Instant::now() })
+        Ok(Self { conf, watches, seats, started: Instant::now(), ports_waiting: Default::default(), sessions_file: Default::default() })
     }
 
     /// The agent's seat, once the caller has shown one of that agent's tokens.
@@ -155,6 +158,26 @@ impl Node {
     }
 
     /// Every socket the node listens on: its own, and the two ports of each agent that has them.
+    /// A session id this node issues is also put on the list the agent's per-agent daemon resumes from. Claude Code
+    /// keeps its id when the server behind the port changes, and gives up on its event stream when the new server
+    /// refuses the id: moved back to that daemon without this, the session would go on sending and stop receiving.
+    pub fn remember_session(&self, agent: &str, role: &str, id: &str) {
+        let Some(dir) = self.conf.agents.iter().find(|a| a.name == agent).and_then(|a| a.daemon_state(role)).filter(|d| d.is_dir()) else { return };
+        let _one = self.sessions_file.lock().unwrap();
+        let path = dir.join("mcp-sessions.json");
+        let mut ids: Vec<String> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        ids.retain(|known| known != id);
+        ids.push(id.to_string());
+        let ids = &ids[ids.len().saturating_sub(64)..];
+        let tmp = dir.join("mcp-sessions.json.node-tmp");
+        let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, serde_json::to_string(ids).unwrap_or_default().as_bytes()))
+            .and_then(|_| std::fs::rename(&tmp, &path));
+        if let Err(e) = written {
+            tracing::warn!("{agent}: {} could not be updated: {e}", path.display());
+        }
+    }
+
     pub fn routers(self: &Arc<Self>) -> Vec<(String, Router)> {
         let mut out = vec![(self.conf.listen.clone(), router(self.clone()))];
         for a in &self.conf.agents {
@@ -294,6 +317,7 @@ async fn health(State(node): State<Arc<Node>>) -> Json<Value> {
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"), "uptime_seconds": node.started.elapsed().as_secs(),
         "watches_running": node.watches.running(), "agents": agents,
+        "ports_waiting": node.ports_waiting.lock().unwrap().iter().cloned().collect::<Vec<_>>(),
     }))
 }
 
@@ -304,5 +328,5 @@ async fn port_health(State(port): State<Arc<Port>>) -> Json<Value> {
     };
     // `active_sessions` and `main_phase` are the names the per-agent daemon's health answer uses; scripts read them.
     Json(json!({ "status": "ok", "client": "onsen-node", "version": env!("CARGO_PKG_VERSION"), "role": port.role,
-                 "active_sessions": agent["streams"], "main_phase": agent["phase"], "agent": agent }))
+                 "active_sessions": agent[if port.role == "inbox" { "streams_inbox" } else { "streams_tg" }], "main_phase": agent["phase"], "agent": agent }))
 }

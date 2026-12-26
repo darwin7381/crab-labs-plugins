@@ -56,12 +56,30 @@ pub struct AgentConf {
     /// per-agent daemon keeps that daemon's file, so Onsen sees the same connector.
     #[serde(default)]
     pub connector_id_file: Option<PathBuf>,
+    /// The state directories of the agent's two per-agent daemons. Absent: `.telegram-state` and
+    /// `.agent-inbox-state` in the workspace. The node keeps their lists of session ids current,
+    /// so that the agent can be moved back to those daemons with its session still connected.
+    #[serde(default)]
+    pub tg_state_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub inbox_state_dir: Option<PathBuf>,
     /// The member name of the person this agent answers to.
     #[serde(default)]
     pub owner: Option<String>,
     /// That person's chat id: the default chat of chat_history.
     #[serde(default)]
     pub owner_chat: Option<String>,
+}
+
+impl AgentConf {
+    pub fn daemon_state(&self, role: &str) -> Option<PathBuf> {
+        let (set, default) = match role {
+            "tg" => (&self.tg_state_dir, ".telegram-state"),
+            "inbox" => (&self.inbox_state_dir, ".agent-inbox-state"),
+            _ => return None,
+        };
+        set.clone().or_else(|| self.workspace.as_ref().map(|ws| ws.join(default)))
+    }
 }
 
 pub fn load(path: &Path) -> Res<Config> {

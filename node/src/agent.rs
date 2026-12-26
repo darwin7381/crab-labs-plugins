@@ -40,6 +40,8 @@ const CLAIM_WAIT: Duration = Duration::from_secs(18);
 const OFFER_TRIES: u32 = 3;
 /// Claude Code registers its channel handler up to a second after the stream opens and drops what came earlier.
 const STREAM_READY: Duration = Duration::from_millis(2500);
+/// A session that still calls tools this long after it was first seen without an event stream has lost the stream for good.
+const DEAF_AFTER: Duration = Duration::from_secs(10);
 /// A take made from inside a hook must leave the hook time to answer.
 const HOOK_TAKE: Duration = Duration::from_millis(2800);
 const HEAD: &str = "〔交給主線｜這一回合進行中送到的訊息，交給你接著處理。每則訊息的寄件人看 user，mesh 訊息看 verified。\
@@ -103,6 +105,7 @@ pub enum Msg {
     Replied(String),
     StreamOpen(&'static str, String, oneshot::Sender<mpsc::Receiver<Value>>),
     StreamClosed(String, u64),
+    Deaf(&'static str, String, oneshot::Sender<bool>),
     OfferExpired(u64),
     Wake,
     /// The process is being replaced: every stream is ended so that its connection closes. Claude Code connects again at once.
@@ -152,6 +155,10 @@ impl Handle {
     /// `role` is the MCP connection the stream belongs to: "tg" (the conversation) or "inbox" (colleagues and programs).
     pub async fn stream(&self, role: &'static str, session: String) -> Option<mpsc::Receiver<Value>> {
         self.ask(|tx| Msg::StreamOpen(role, session, tx)).await
+    }
+    /// True once: this connection's session has called tools for a while with no event stream of its own.
+    pub async fn deaf(&self, role: &'static str, session: String) -> bool {
+        self.ask(|tx| Msg::Deaf(role, session, tx)).await.unwrap_or(false)
     }
     pub async fn snapshot(&self) -> Value {
         self.ask(Msg::Snapshot).await.unwrap_or(Value::Null)
@@ -222,6 +229,8 @@ pub struct Deps {
     pub files: Option<std::path::PathBuf>,
     /// The agent's workspace. Its `.lanes/main-expected` names the session that is the agent's main.
     pub workspace: Option<std::path::PathBuf>,
+    /// The agent has a port of its own for colleagues and programs: their items go on that connection.
+    pub inbox: bool,
 }
 
 struct Agent {
@@ -258,6 +267,8 @@ struct Agent {
     probed: bool,
     bound: Vec<Item>,
     streams: HashMap<String, (u64, i64, &'static str, mpsc::Sender<Value>)>,
+    /// Sessions seen calling tools with no event stream, and since when.
+    quiet: HashMap<String, i64>,
     stream_no: u64,
     hooks: u64,
     delivered: u64,
@@ -269,7 +280,7 @@ pub async fn spawn(name: String, store: Store, deps: Deps) -> Res<Handle> {
     let mut a = Agent {
         name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, main_pid: None, turn: None, turn_since: 0, turn_worked: false,
         turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), finished: Default::default(), offered: Vec::new(), offer_no: 0,
-        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), stream_no: 0, hooks: 0, delivered: 0,
+        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), quiet: HashMap::new(), stream_no: 0, hooks: 0, delivered: 0,
     };
     a.reload().await?;
     a.publish();
@@ -368,7 +379,8 @@ impl Agent {
             last_turn: self.last_turn.clone(),
             held: self.offered.iter().chain(&self.bound).filter_map(|i| i.claim.as_ref().map(|c| c.item.clone())).collect(),
             pending: self.queued.len() + self.waiting.len(),
-            stream: !self.streams.is_empty(),
+            // The conversation's connection is the one that says a session is there to be woken.
+            stream: self.streams.values().any(|s| s.2 != "inbox"),
         };
         self.status.send_if_modified(|now| {
             let changed = *now != next;
@@ -423,6 +435,7 @@ impl Agent {
                 self.stream_no += 1;
                 let (no, me, gone, session) = (self.stream_no, self.tx.clone(), tx.clone(), format!("{role}:{session}"));
                 self.streams.insert(session.clone(), (no, now_ms(), role, tx));
+                self.quiet.remove(&session);
                 self.probed = false;
                 tokio::spawn(async move {
                     gone.closed().await;
@@ -435,6 +448,22 @@ impl Agent {
                 if self.streams.get(&session).is_some_and(|(n, ..)| *n == no) {
                     self.streams.remove(&session);
                 }
+            }
+            Msg::Deaf(role, session, reply) => {
+                let (key, now) = (format!("{role}:{session}"), now_ms());
+                let deaf = if self.streams.contains_key(&key) {
+                    self.quiet.remove(&key);
+                    false
+                } else {
+                    self.quiet.retain(|_, first| now - *first < 3_600_000);
+                    let first = *self.quiet.entry(key.clone()).or_insert(now);
+                    let deaf = now - first >= DEAF_AFTER.as_millis() as i64;
+                    if deaf {
+                        self.quiet.remove(&key);
+                    }
+                    deaf
+                };
+                let _ = reply.send(deaf);
             }
             Msg::OfferExpired(no) => {
                 if no == self.offer_no && !self.offered.is_empty() {
@@ -469,7 +498,8 @@ impl Agent {
                 let _ = reply.send(json!({
                     "agent": self.name, "phase": self.phase.as_str(), "session": self.session, "turn": self.turn, "tool_open": self.tool_open,
                     "queued": self.queued.len(), "waiting": self.waiting.len(), "offered": self.offered.len(), "bound": self.bound.len(),
-                    "streams": self.streams.len(), "hooks": self.hooks, "delivered": self.delivered, "stalled": self.stalled,
+                    "streams": self.streams.len(), "streams_tg": self.streams.values().filter(|s| s.2 != "inbox").count(),
+                    "streams_inbox": self.streams.values().filter(|s| s.2 != "tg").count(), "hooks": self.hooks, "delivered": self.delivered, "stalled": self.stalled,
                     "onsen": self.deps.member.is_some(),
                 }));
             }
@@ -734,6 +764,10 @@ impl Agent {
             if ids.len() >= at_most || (in_turn && !w.r.in_turn) || w.r.not_before.is_some_and(|t| t > now) {
                 continue;
             }
+            // To start a turn with it, its own connection has to be there. Inside a turn it goes in with the hook's answer.
+            if !in_turn && self.ready(self.side(&w.r.meta)).is_none() {
+                continue;
+            }
             let size = w.r.body.encode_utf16().count().min(BODY_MAX) + 400;
             if !ids.is_empty() && size > room {
                 break;
@@ -866,6 +900,21 @@ impl Agent {
         self.mark(ids, "queued").await;
     }
 
+    /// The connection an item belongs on: the conversation's, or the one for colleagues and programs when the agent has it.
+    fn side(&self, meta: &Value) -> &'static str {
+        if meta["via"] == "local-inject" && self.deps.inbox { "inbox" } else { "tg" }
+    }
+
+    /// The newest event stream of a connection, once Claude Code has had the time to put its handler on it.
+    fn ready(&self, side: &str) -> Option<mpsc::Sender<Value>> {
+        let now = now_ms();
+        self.streams
+            .values()
+            .filter(|(_, opened, role, _)| (*role == side || *role == "all") && now - *opened >= STREAM_READY.as_millis() as i64)
+            .max_by_key(|(no, ..)| *no)
+            .map(|(.., stream)| stream.clone())
+    }
+
     /// Idle with something waiting: start a turn with the oldest item. The rest follows at the turn's first boundary.
     async fn pump(&mut self) {
         if self.phase == Phase::Unknown && !self.probed && !self.streams.is_empty() {
@@ -875,30 +924,24 @@ impl Agent {
         if self.phase != Phase::Idle || self.stalled || !self.offered.is_empty() {
             return;
         }
-        let Some((_, opened, ..)) = self.streams.values().max_by_key(|(no, ..)| *no) else { return };
-        if now_ms() - opened < STREAM_READY.as_millis() as i64 {
+        // Each item goes on its own connection and on no other. The tag the model sees names the connection: a message
+        // of the person's pushed on the colleagues' connection would arrive as a colleague's. One whose connection is
+        // not there stays where it is; it goes in at the next turn's boundary, or here when the connection is back.
+        let item = match self.queued.iter().position(|i| self.ready(self.side(&i.meta)).is_some()) {
+            Some(at) => self.queued.remove(at),
+            None => self.claim(false, Duration::from_secs(5), usize::MAX, 1, "offered").await.pop(),
+        };
+        let Some(item) = item else {
+            // Something waits for a later time: come back then.
+            if let Some(at) = self.waiting.iter().filter_map(|w| w.r.not_before).min() {
+                self.wake_in(Duration::from_millis((at - now_ms()).clamp(100, 3_600_000) as u64));
+            }
             return;
-        }
-        let item = match self.queued.pop_front() {
-            Some(item) => item,
-            None => match self.claim(false, Duration::from_secs(5), usize::MAX, 1, "offered").await.pop() {
-                Some(item) => item,
-                None => {
-                    // Something waits for a later time: come back then.
-                    if let Some(at) = self.waiting.iter().filter_map(|w| w.r.not_before).min() {
-                        self.wake_in(Duration::from_millis((at - now_ms()).clamp(100, 3_600_000) as u64));
-                    }
-                    return;
-                }
-            },
         };
         let mut meta = item.meta.as_object().cloned().unwrap_or_default();
         meta.insert("did".into(), json!(item.key));
         let note = json!({ "jsonrpc": "2.0", "method": "notifications/claude/channel", "params": { "content": clip(&item.body), "meta": meta } });
-        // A colleague's or a program's item goes on the inbox connection when the session has one, so that its tag names that source.
-        let side = if item.meta["via"] == "local-inject" { "inbox" } else { "tg" };
-        let stream = self.streams.values().filter(|(_, _, role, _)| *role == side).max_by_key(|(no, ..)| *no).or(self.streams.values().max_by_key(|(no, ..)| *no));
-        let sent = stream.is_some_and(|(_, _, _, stream)| stream.try_send(note).is_ok());
+        let sent = self.ready(self.side(&item.meta)).is_some_and(|stream| stream.try_send(note).is_ok());
         if !sent {
             match &item.claim {
                 Some(claim) => {

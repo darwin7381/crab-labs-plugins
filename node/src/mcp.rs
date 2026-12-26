@@ -41,10 +41,22 @@ pub async fn post(node: &Node, agent: &str, role: &'static str, headers: &Header
         Value::Array(list) => list,
         one => vec![one],
     };
+    // A session that calls tools and has had no event stream for a while is one whose Claude Code gave up on the
+    // stream: it sends and no longer receives. A tool call answered 404 is what makes it start over.
+    if let (true, Some(id), Ok(seat)) = (role != "all" && messages.iter().any(|m| m["method"] == "tools/call"), &session, node.seat(agent, headers)) {
+        if seat.handle.deaf(role, id.clone()).await {
+            tracing::warn!("{agent}: its {role} connection calls tools and has no event stream: answering 404 so that it starts over");
+            let body = json!({ "jsonrpc": "2.0", "error": { "code": -32001, "message": "Session not found" }, "id": null });
+            return (StatusCode::NOT_FOUND, Json(body)).into_response();
+        }
+    }
     let mut answers = Vec::new();
     for msg in &messages {
         if msg["method"] == "initialize" {
-            session = Some(crate::http::random_hex(16));
+            // The shape the per-agent daemon issues, so that its list can hold this one.
+            let id = crate::onsen::uuid();
+            node.remember_session(agent, role, &id);
+            session = Some(id);
         }
         if let Some(answer) = handle(node, agent, role, headers, msg).await {
             answers.push(answer);
