@@ -20,7 +20,12 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS item(
   id INTEGER PRIMARY KEY, agent TEXT NOT NULL, key TEXT NOT NULL, kind TEXT NOT NULL,
   body TEXT NOT NULL, meta TEXT NOT NULL, state TEXT NOT NULL,
-  queued_at INTEGER NOT NULL, bound_at INTEGER, done_at INTEGER, UNIQUE(agent, key));
+  queued_at INTEGER NOT NULL, bound_at INTEGER, done_at INTEGER,
+  onsen_item TEXT, claim TEXT, from_owner INTEGER NOT NULL DEFAULT 0, UNIQUE(agent, key));
+CREATE TABLE IF NOT EXISTS outbox(
+  id INTEGER PRIMARY KEY, agent TEXT NOT NULL, report INTEGER NOT NULL DEFAULT 0, method TEXT NOT NULL,
+  path TEXT NOT NULL, body TEXT NOT NULL, idem TEXT, created INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS outbox_next ON outbox(agent, report, id);
 CREATE INDEX IF NOT EXISTS item_open ON item(agent, id) WHERE state IN ('queued', 'offered', 'bound');
 CREATE TABLE IF NOT EXISTS turn(
   agent TEXT PRIMARY KEY, phase TEXT NOT NULL, session TEXT, tool_open TEXT, since INTEGER NOT NULL);

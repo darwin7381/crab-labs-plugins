@@ -12,6 +12,12 @@ pub struct Config {
     /// Lab only: accept messages on /a/{agent}/inject without Onsen.
     #[serde(default)]
     pub test_inject: bool,
+    /// Onsen's base URL, for example https://core.kbro.ai/api/onsen. Absent: no Onsen (lab).
+    #[serde(default)]
+    pub onsen_base: Option<String>,
+    /// This machine's name in connector strings. Absent: the host name.
+    #[serde(default)]
+    pub machine: Option<String>,
     #[serde(default, rename = "agent")]
     pub agents: Vec<AgentConf>,
 }
@@ -25,6 +31,22 @@ pub struct AgentConf {
     /// The agent's workspace: where its watch commands run.
     #[serde(default)]
     pub workspace: Option<PathBuf>,
+    /// The member's name in Onsen. Absent: the agent's name.
+    #[serde(default)]
+    pub member: Option<String>,
+    /// File holding the member's Onsen credential. Absent: this agent does not talk to Onsen.
+    #[serde(default)]
+    pub credential_file: Option<PathBuf>,
+    /// File holding the installation's connector suffix. An agent that moves here from the
+    /// per-agent daemon keeps that daemon's file, so Onsen sees the same connector.
+    #[serde(default)]
+    pub connector_id_file: Option<PathBuf>,
+    /// The member name of the person this agent answers to.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// That person's chat id: the default chat of chat_history.
+    #[serde(default)]
+    pub owner_chat: Option<String>,
 }
 
 pub fn load(path: &Path) -> Res<Config> {

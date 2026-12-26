@@ -1,6 +1,12 @@
 //! The node's one listening socket: hook events, MCP, health.
 
-use std::{collections::HashMap, io::Read, path::Path as FsPath, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    io::Read,
+    path::Path as FsPath,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
@@ -13,18 +19,22 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::{
-    agent::{self, Handle, HookEvent, NewItem},
+    agent::{self, Deps, Handle, HookEvent, NewItem},
     config::Config,
-    mcp,
+    connector, mcp,
+    onsen::{self, Member, Net},
     store::Store,
     watch::{Done, Watches},
     Res,
 };
 
-struct Seat {
-    handle: Handle,
+pub struct Seat {
+    pub handle: Handle,
     token: Option<String>,
     workspace: Option<std::path::PathBuf>,
+    pub member: Option<Arc<Member>>,
+    /// Chat id → Onsen conversation id, as Onsen answered it.
+    pub conversations: Mutex<HashMap<String, Value>>,
 }
 
 pub struct Node {
@@ -36,13 +46,38 @@ pub struct Node {
 
 impl Node {
     pub async fn start(conf: Config, store: Store, watches: Watches, mut ended: mpsc::UnboundedReceiver<Done>) -> Res<Self> {
+        let net = match &conf.onsen_base {
+            Some(base) => Some(Net::new(base)?),
+            None => None,
+        };
+        let machine = conf.machine.clone().unwrap_or_else(hostname);
         let mut seats = HashMap::new();
         for a in &conf.agents {
             let token = match &a.token_file {
                 Some(path) => Some(std::fs::read_to_string(path).map_err(|e| format!("{}: token file: {e}", a.name))?.trim().to_string()),
                 None => None,
             };
-            seats.insert(a.name.clone(), Seat { handle: agent::spawn(a.name.clone(), store.clone()).await?, token, workspace: a.workspace.clone() });
+            let member = match (&net, &a.credential_file) {
+                (Some(net), Some(credential)) => {
+                    let id_file = a.connector_id_file.clone().unwrap_or_else(|| conf.state_dir.join(format!("connector-{}", a.name)));
+                    let suffix = match std::fs::read_to_string(&id_file) {
+                        Ok(text) if !text.trim().is_empty() => text.trim().to_string(),
+                        _ => {
+                            let fresh = onsen::uuid();
+                            std::fs::write(&id_file, &fresh).map_err(|e| format!("{}: connector id file: {e}", a.name))?;
+                            fresh
+                        }
+                    };
+                    let name = a.member.as_deref().unwrap_or(&a.name);
+                    Some(Member::new(name, onsen::connector(&machine, name, &suffix), net.clone(), credential.clone(), store.clone()))
+                }
+                _ => None,
+            };
+            let handle = agent::spawn(a.name.clone(), store.clone(), Deps { member: member.clone(), owner: a.owner.clone() }).await?;
+            if let Some(member) = &member {
+                connector::start(member.clone(), handle.clone());
+            }
+            seats.insert(a.name.clone(), Seat { handle, token, workspace: a.workspace.clone(), member, conversations: Mutex::default() });
         }
         // A watch that ended is a message for its agent, delivered like any other.
         let handles: HashMap<String, Handle> = seats.iter().map(|(name, seat)| (name.clone(), seat.handle.clone())).collect();
@@ -64,20 +99,30 @@ impl Node {
         Ok(Self { conf, watches, seats, started: Instant::now() })
     }
 
-    /// The agent's handle, once the caller has shown that agent's token.
-    pub fn agent(&self, name: &str, headers: &HeaderMap) -> Result<&Handle, StatusCode> {
-        let seat = self.seats.get(name).ok_or(StatusCode::NOT_FOUND)?;
+    /// The agent's seat, once the caller has shown that agent's token.
+    ///
+    /// Never 401, and no 403 for a missing header: Claude Code remembers either for 15 minutes
+    /// and skips the server. A missing header is "not ready" (503); a wrong token is 403.
+    pub fn seat(&self, name: &str, headers: &HeaderMap) -> Result<&Seat, Response> {
+        let seat = self.seats.get(name).ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
         if let Some(token) = &seat.token {
-            let shown = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+            let Some(shown) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")) else {
+                let body = json!({ "jsonrpc": "2.0", "error": { "code": -32001, "message": "loopback token required" }, "id": null });
+                return Err((StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response());
+            };
             if !same(shown.as_bytes(), token.as_bytes()) {
-                return Err(StatusCode::UNAUTHORIZED);
+                return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "loopback token required" }))).into_response());
             }
         }
-        Ok(&seat.handle)
+        Ok(seat)
     }
 
     pub fn workspace(&self, name: &str) -> Option<&FsPath> {
         self.seats.get(name)?.workspace.as_deref()
+    }
+
+    pub fn owner_chat(&self, name: &str) -> Option<&str> {
+        self.conf.agents.iter().find(|a| a.name == name)?.owner_chat.as_deref()
     }
 }
 
@@ -92,6 +137,13 @@ pub fn random_hex(bytes: usize) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+fn hostname() -> String {
+    let mut buf = [0u8; 256];
+    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    if ok { String::from_utf8_lossy(&buf[..end]).into_owned() } else { "unknown".into() }
+}
+
 pub fn router(node: Arc<Node>) -> Router {
     Router::new()
         .route("/healthz", get(health))
@@ -104,9 +156,9 @@ pub fn router(node: Arc<Node>) -> Router {
 }
 
 async fn hook(State(node): State<Arc<Node>>, Path(agent): Path<String>, headers: HeaderMap, Json(ev): Json<HookEvent>) -> Response {
-    match node.agent(&agent, &headers) {
-        Ok(handle) => Json(handle.hook(ev).await).into_response(),
-        Err(code) => code.into_response(),
+    match node.seat(&agent, &headers) {
+        Ok(seat) => Json(seat.handle.hook(ev).await).into_response(),
+        Err(refusal) => refusal,
     }
 }
 
@@ -115,13 +167,13 @@ async fn inject(State(node): State<Arc<Node>>, Path(agent): Path<String>, header
     if !node.conf.test_inject {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let handle = match node.agent(&agent, &headers) {
-        Ok(handle) => handle,
-        Err(code) => return code.into_response(),
+    let seat = match node.seat(&agent, &headers) {
+        Ok(seat) => seat,
+        Err(refusal) => return refusal,
     };
     let (Some(key), Some(text)) = (body["key"].as_str(), body["body"].as_str()) else { return StatusCode::BAD_REQUEST.into_response() };
     let item = NewItem { key: key.into(), kind: body["kind"].as_str().unwrap_or("test").into(), body: text.into(), meta: body["meta"].clone() };
-    Json(json!({ "accepted": handle.enqueue(item).await })).into_response()
+    Json(json!({ "accepted": seat.handle.enqueue(item).await })).into_response()
 }
 
 async fn health(State(node): State<Arc<Node>>) -> Json<Value> {

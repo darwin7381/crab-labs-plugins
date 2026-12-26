@@ -1,0 +1,157 @@
+//! One member's standing conversation with Onsen: confirm take mode, listen
+//! for what waits, keep the status record and the leases fresh.
+
+use std::{
+    sync::{atomic::{AtomicBool, Ordering}, Arc},
+    time::Duration,
+};
+
+use serde_json::{json, Value};
+
+use crate::{
+    agent::{Handle, Status},
+    onsen::{code_of, iso, Member, PeekFail, Probe},
+};
+
+pub fn start(member: Arc<Member>, agent: Handle) {
+    let taking = Arc::new(AtomicBool::new(false));
+    tokio::spawn(member.clone().run_outbox());
+    tokio::spawn(observe(member.clone(), agent.clone(), taking.clone()));
+    tokio::spawn(listen(member, agent, taking));
+}
+
+async fn listen(member: Arc<Member>, agent: Handle, taking: Arc<AtomicBool>) {
+    loop {
+        taking.store(false, Ordering::Relaxed);
+        if let Probe::NotYet(wait) = member.probe().await {
+            tokio::time::sleep(wait).await;
+            continue;
+        }
+        tracing::info!("{}: Onsen confirms take mode for {}", member.name, member.connector);
+        taking.store(true, Ordering::Relaxed);
+        let mut changed_after: Option<String> = None;
+        'pass: while taking.load(Ordering::Relaxed) {
+            // What this node still owes Onsen goes out before it looks at anything new.
+            while member.reports_pending().await {
+                let _ = tokio::time::timeout(Duration::from_secs(5), member.reports_sent.notified()).await;
+            }
+            let (mut cursor, mut first): (Option<String>, Option<String>) = (None, None);
+            loop {
+                match member.peek(changed_after.as_deref(), cursor.as_deref()).await {
+                    Ok(page) => {
+                        first = first.or(page.changed_after);
+                        if !page.rows.is_empty() {
+                            agent.waiting(page.rows).await;
+                        }
+                        match page.next_cursor {
+                            Some(next) => cursor = Some(next),
+                            None => break,
+                        }
+                    }
+                    Err(PeekFail::Mode) => break 'pass,
+                    Err(PeekFail::Again(e)) => {
+                        tracing::warn!("{}: {e}", member.name);
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue 'pass;
+                    }
+                }
+            }
+            changed_after = first.or(changed_after);
+        }
+    }
+}
+
+/// The status record goes out when it changes and every 15 seconds. Each one renews the lease of the claims it lists.
+async fn observe(member: Arc<Member>, agent: Handle, taking: Arc<AtomicBool>) {
+    let mut status = agent.status.clone();
+    let mut refused = String::new();
+    loop {
+        let now = status.borrow_and_update().clone();
+        if taking.load(Ordering::Relaxed) {
+            match member.observation(body(&now), &now.held).await {
+                Ok((200, _)) => refused.clear(),
+                Ok((409, answer)) if code_of(&answer) == "not_current_connector" => taking.store(false, Ordering::Relaxed),
+                Ok((code, answer)) => {
+                    let why = format!("{code} {} {}", code_of(&answer), answer["error"]["message"].as_str().unwrap_or(""));
+                    if why != refused {
+                        tracing::warn!("{}: Onsen refused the status record: {why}", member.name);
+                        refused = why;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        tokio::select! {
+            changed = status.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                // Several changes within one moment are one record.
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+        }
+    }
+}
+
+/// The status record of one agent, in the shape Onsen's contract gives it. Unknown is null, never a guess.
+pub fn body(s: &Status) -> Value {
+    let time = |ms: i64| if ms > 0 { json!(iso(ms)) } else { Value::Null };
+    let (activity, turn, doing, blockers) = match s.phase {
+        "turn" => {
+            let doing = match &s.tool {
+                Some(tool) => json!({ "kind": "tool", "tool": tool, "since": time(s.tool_since) }),
+                None => json!({ "kind": "thinking", "tool": null, "since": time(s.turn_since) }),
+            };
+            ("running", json!({ "id": s.turn, "started_at": time(s.turn_since), "trigger": { "kind": "other" } }), doing, json!([]))
+        }
+        "idle" => ("idle", Value::Null, Value::Null, json!([])),
+        "walled" => (
+            "idle",
+            Value::Null,
+            Value::Null,
+            json!([{ "id": format!("main:usage_limit:-:{}", s.since), "reason": "usage_limit", "since": time(s.since), "until": null,
+                     "menu_kind": null, "assignee": null, "action_id": null, "summary": null }]),
+        ),
+        _ => ("unknown", Value::Null, Value::Null, json!([])),
+    };
+    let last_turn = match &s.last_turn {
+        Some((id, outcome, at)) => json!({ "id": id, "outcome": outcome, "ended_at": time(*at) }),
+        None => Value::Null,
+    };
+    json!({
+        "presence": if s.stream { "online" } else { "offline" },
+        "presence_reason": if s.stream { Value::Null } else { json!("disconnected") },
+        "lifecycle": if s.phase == "unknown" { "starting" } else { "ready" },
+        "main_session_id": "main",
+        "sessions": [{ "id": "main", "kind": "main", "thread_id": null, "activity": activity, "activity_since": time(s.since),
+                       "turn": turn, "doing": doing, "blockers": blockers, "last_turn": last_turn }],
+        "background": null,
+        "queue": { "pending": s.pending, "unread_by_member": null },
+        "last_activity_at": time(s.since.max(s.turn_since).max(s.tool_since)),
+        "evidence": { "source": "runtime", "confidence": null },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_running_turn_has_a_turn_and_a_doing() {
+        let s = Status { phase: "turn", since: 1000, turn: Some("p1".into()), turn_since: 2000, tool: Some("Bash".into()), tool_since: 3000, stream: true, ..Default::default() };
+        let b = body(&s);
+        assert_eq!(b["sessions"][0]["activity"], "running");
+        assert_eq!(b["sessions"][0]["turn"]["id"], "p1");
+        assert_eq!(b["sessions"][0]["doing"]["tool"], "Bash");
+        assert_eq!(b["presence"], "online");
+    }
+
+    #[test]
+    fn idle_has_no_turn_and_unknown_is_not_idle() {
+        let b = body(&Status { phase: "idle", since: 1000, ..Default::default() });
+        assert!(b["sessions"][0]["turn"].is_null() && b["sessions"][0]["doing"].is_null());
+        assert_eq!(b["presence"], "offline");
+        assert_eq!(body(&Status { phase: "unknown", ..Default::default() })["sessions"][0]["activity"], "unknown");
+    }
+}

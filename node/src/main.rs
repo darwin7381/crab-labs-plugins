@@ -7,8 +7,11 @@
 
 mod agent;
 mod config;
+mod connector;
 mod http;
 mod mcp;
+mod onsen;
+mod render;
 mod store;
 mod tools;
 mod watch;
@@ -21,8 +24,13 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-#[tokio::main]
-async fn main() -> Res<()> {
+fn main() -> Res<()> {
+    // The work is waiting on sockets, not computing: a few threads serve any number of agents.
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(4);
+    tokio::runtime::Builder::new_multi_thread().worker_threads(threads).max_blocking_threads(8).enable_all().build()?.block_on(run())
+}
+
+async fn run() -> Res<()> {
     tracing_subscriber::fmt().with_ansi(false).with_target(false).init();
     let path = std::env::args().nth(1).map(PathBuf::from).ok_or("usage: onsen-node <node.toml>")?;
     let conf = config::load(&path)?;
