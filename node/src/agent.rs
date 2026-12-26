@@ -90,6 +90,8 @@ pub struct HookEvent {
     pub tool_input: Option<Value>,
     pub tool_response: Option<Value>,
     pub tool_error: Option<Value>,
+    /// SessionStart: startup, resume, clear or compact. Some arrive with none.
+    pub source: Option<String>,
     /// Stop, phase `check`: Claude Code is already continuing because of a Stop hook.
     pub stop_hook_active: Option<bool>,
     /// Stop, phase `owed`: the messages the script's own check found unanswered.
@@ -342,6 +344,8 @@ struct Agent {
     carried: (Vec<Value>, Vec<Value>),
     /// The turn (its prompt) that was already told once what it still owes.
     owed_hold: Option<String>,
+    /// A hook event of the running turn's prompt was seen by this process.
+    turn_watched: bool,
     stream_no: u64,
     hooks: u64,
     delivered: u64,
@@ -353,7 +357,7 @@ pub async fn spawn(name: String, store: Store, deps: Deps) -> Res<Handle> {
     let mut a = Agent {
         name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, main_pid: None, turn: None, turn_since: 0, turn_worked: false,
         turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), finished: Default::default(), offered: Vec::new(), offer_no: 0,
-        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), direct: Vec::new(), turn_items: Vec::new(), turn_outputs: Vec::new(), turn_calls: VecDeque::new(), prev_turn_since: None, carried: (Vec::new(), Vec::new()), owed_hold: None, stream_no: 0, hooks: 0, delivered: 0,
+        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), direct: Vec::new(), turn_items: Vec::new(), turn_outputs: Vec::new(), turn_calls: VecDeque::new(), prev_turn_since: None, carried: (Vec::new(), Vec::new()), owed_hold: None, turn_watched: false, stream_no: 0, hooks: 0, delivered: 0,
     };
     a.reload().await?;
     a.publish();
@@ -701,6 +705,7 @@ impl Agent {
             self.turn_items.clear();
             self.turn_outputs.clear();
             self.turn_calls.clear();
+            self.turn_watched = false;
         }
         self.set_phase(Phase::Turn);
     }
@@ -719,18 +724,36 @@ impl Agent {
             self.wall_since = None;
             self.wall_refused.clear();
         }
+        let same_process = ev.pid.is_some() && ev.pid == self.main_pid;
+        if name != "SessionStart" && ev.prompt_id.is_some() && ev.prompt_id == self.turn {
+            // This process has watched the turn run (not only read of it in the store after a restart).
+            self.turn_watched = true;
+        }
         self.main_pid = ev.pid.or(self.main_pid);
         self.stalled = false;
         let before = (self.phase, self.session.clone(), self.tool_open.clone());
         let answer = match name {
             "SessionStart" => {
-                // A new session knows nothing of the old turn: what it held is delivered again.
-                self.give_back("cut").await;
-                self.drop_direct("cut").await;
-                self.session = ev.session_id;
-                self.turn = None;
-                self.tool_open = None;
-                self.set_phase(Phase::Idle);
+                // A compaction inside a turn is not its end (lanes-main.ts 2049-2062: 82 of 82 went on under the same prompt, and
+                // queueing its items again answered nearly all of them twice). Nor is a start that names the same session from
+                // the same process while a turn this process watched is running. Anything else is a new session, which knows
+                // nothing of the old turn: what that turn held is delivered again.
+                let source = ev.source.as_deref();
+                let same_session = ev.session_id.is_some() && ev.session_id == self.session;
+                let goes_on = self.phase == Phase::Turn
+                    && self.turn.is_some()
+                    && same_session
+                    && (source == Some("compact") || ((source == Some("startup") || source.is_none()) && same_process && self.turn_watched));
+                if goes_on {
+                    tracing::info!("{}: a session start ({}) inside its running turn: the turn goes on, nothing is delivered again", self.name, source.unwrap_or("no source"));
+                } else {
+                    self.give_back("cut").await;
+                    self.drop_direct("cut").await;
+                    self.session = ev.session_id;
+                    self.turn = None;
+                    self.tool_open = None;
+                    self.set_phase(Phase::Idle);
+                }
                 Answer::Session(true)
             }
             "UserPromptSubmit" => {
