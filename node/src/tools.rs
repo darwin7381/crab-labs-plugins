@@ -59,11 +59,11 @@ pub async fn call(node: &Node, agent: &str, seat: &Seat, name: &str, args: &Valu
         "watch_keep" => watch_keep(node, agent, args).await,
         "reply" => reply(node, agent, seat, member()?, args).await,
         "react" => {
-            let (id, emoji) = (target(seat, member()?, args).await?, args["emoji"].as_str().ok_or("要填 emoji")?);
+            let (id, emoji) = (target(node, agent, seat, member()?, args).await?, args["emoji"].as_str().ok_or("要填 emoji")?);
             done(member()?.request(Method::POST, &format!("/v1/messages/{id}/reactions"), Some(&json!({ "emojis": [emoji] })), None, SHORT).await, "reacted")
         }
         "edit_message" => {
-            let (id, text) = (target(seat, member()?, args).await?, args["text"].as_str().ok_or("要填 text")?);
+            let (id, text) = (target(node, agent, seat, member()?, args).await?, args["text"].as_str().ok_or("要填 text")?);
             done(member()?.request(Method::PUT, &format!("/v1/messages/{id}"), Some(&json!({ "text": text })), None, SHORT).await, "edited")
         }
         "chat_history" => chat_history(agent, node.owner_chat(agent), member()?, args).await,
@@ -101,165 +101,349 @@ fn done(answer: Result<(u16, Value), Fail>, ok: &str) -> Result<String, String> 
     }
 }
 
-/// A chat id as the model knows it → Onsen's conversation id, as Onsen gave it.
-async fn conversation(seat: &Seat, member: &Member, chat: &str) -> Result<Value, String> {
+/// The channel's allowlist for what the agent sends (server.ts `assertAllowedChat`): the chat it names must be a person
+/// of the list, a group of the list, or an Onsen conversation. Read at each call.
+fn allowed_chat(node: &Node, agent: &str, chat: &str) -> Result<(), String> {
+    let Some(file) = node.conf.agents.iter().find(|a| a.name == agent).and_then(|a| a.daemon_state("tg")).map(|d| d.join("access.json")) else { return Ok(()) };
+    if crate::render::Access::load(&file).allows(chat) {
+        Ok(())
+    } else {
+        Err(format!("chat {chat} is not allowlisted — add via /telegram:access"))
+    }
+}
+
+/// A chat id as the model knows it → Onsen's conversation id, as Onsen gave it (onsen-connector.ts `conversation`).
+async fn conversation(seat: &Seat, member: &Member, chat: &str) -> Result<Value, Fail> {
     if let Some(id) = chat.strip_prefix("onsen:") {
         return Ok(json!(id));
     }
     if let Some(id) = seat.conversations.lock().unwrap().get(chat) {
         return Ok(id.clone());
     }
-    match member.get(&format!("/v1/conversations/by-chat/{}", encode(chat)), Duration::from_secs(5)).await {
-        Ok((200, body)) if text_of(&body["data"]["id"]).is_some() => {
+    match member.get(&format!("/v1/conversations/by-chat/{}", encode(chat)), TRY).await? {
+        (200, body) if text_of(&body["data"]["id"]).is_some() => {
             let id = body["data"]["id"].clone();
             seat.conversations.lock().unwrap().insert(chat.to_string(), id.clone());
             Ok(id)
         }
-        Ok((status, _)) => Err(format!("Onsen 找不到這個聊天（{status}）：{chat}")),
+        (status, body) => Err(Fail::Refused(status, format!("Onsen 沒有 chat {chat} 的對話（{}）", why(status, &body)))),
+    }
+}
+
+/// A message number as the model knows it → Onsen's message id (onsen-connector.ts `message`). None: Onsen knows no
+/// such message in this chat.
+async fn message(member: &Member, conversation: &Value, chat: &str, number: &str) -> Result<Option<String>, String> {
+    let number = number.trim();
+    if let Some(id) = number.strip_prefix("onsen:").filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())) {
+        return Ok(Some(id.to_string()));
+    }
+    if number.is_empty() {
+        return Ok(None);
+    }
+    let Some(cid) = text_of(conversation) else { return Ok(None) };
+    let extra = if chat.starts_with('-') { format!("?chat={}", encode(chat)) } else { String::new() };
+    match member.get(&format!("/v1/conversations/{}/messages/by-client-id/{}{extra}", encode(&cid), encode(number)), TRY).await {
+        Ok((404, _)) => Ok(None),
+        Ok((200, body)) => match text_of(&body["data"]["id"]) {
+            Some(id) => Ok(Some(id)),
+            None => Err(format!("Onsen 沒有回訊息 {number} 的編號")),
+        },
+        Ok((status, body)) => Err(format!("Onsen 沒有回訊息 {number} 的編號（{}）", why(status, &body))),
         Err(e) => Err(e.to_string()),
     }
 }
 
-/// A message number as the model knows it → Onsen's message id.
-async fn message(member: &Member, conversation: &Value, chat: &str, number: &str) -> Option<String> {
-    if let Some(id) = number.strip_prefix("onsen:").or(number.strip_prefix("form-")) {
-        return Some(id.to_string());
-    }
-    let cid = text_of(conversation)?;
-    let extra = if chat.starts_with('-') { format!("?chat={}", encode(chat)) } else { String::new() };
-    match member.get(&format!("/v1/conversations/{cid}/messages/by-client-id/{}{extra}", encode(number)), Duration::from_secs(5)).await {
-        Ok((200, body)) => text_of(&body["data"]["id"]),
-        _ => None,
-    }
+/// The reason of an answer that is not a success (onsen-connector.ts `why`).
+fn why(status: u16, body: &Value) -> String {
+    let said = body["error"]["message"].as_str().or(body["error"].as_str()).or(body["message"].as_str()).unwrap_or("");
+    if said.is_empty() { format!("HTTP {status}") } else { format!("HTTP {status}: {said}") }
 }
 
-async fn target(seat: &Seat, member: &Member, args: &Value) -> Result<String, String> {
+async fn target(node: &Node, agent: &str, seat: &Seat, member: &Member, args: &Value) -> Result<String, String> {
     let chat = text_of(&args["chat_id"]).ok_or("要填 chat_id")?;
+    allowed_chat(node, agent, &chat)?;
     let number = text_of(&args["message_id"]).ok_or("要填 message_id")?;
-    let cid = conversation(seat, member, &chat).await?;
-    message(member, &cid, &chat, &number).await.ok_or_else(|| format!("Onsen 找不到這一則：{number}"))
+    let cid = conversation(seat, member, &chat).await.map_err(|e| e.to_string())?;
+    message(member, &cid, &chat, &number).await?.ok_or_else(|| format!("Onsen 找不到這一則：{number}"))
+}
+
+/// One try at Onsen for what the model waits on (onsen-inbound.ts `TRY_MS`).
+const TRY: Duration = Duration::from_millis(5000);
+/// How long a reply waits for the bridge to report it sent (onsen-connector.ts `WAIT_MS`, `POLL_MS`).
+const BRIDGE_WAIT_MS: i64 = 3000;
+const BRIDGE_POLL_MS: i64 = 150;
+const HELD: &str = "已寫進 Onsen（網頁看得到）；Telegram 還沒送到，會再送";
+const QUEUED: &str = "Onsen 暫時沒回應，這一則已排入重送，不會重複";
+const NOT_TAKEN: &str = "Onsen 沒收下，這一則沒有送出";
+/// A file the reply tool takes at all (server.ts `MAX_ATTACHMENT_BYTES`), and what Onsen stores (`ONSEN_FILE_MAX`).
+const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
+const ONSEN_FILE_MAX: usize = 25 * 1024 * 1024;
+
+/// The Onsen thread of a topic as the model names it (the tag's `topic`, a client's own number): asked of Onsen, else the
+/// number as given (server.ts `connectorTopicArg`, onsen-connector.ts `thread`).
+async fn thread_of(seat: &Seat, member: &Member, chat: &str, topic: &str) -> String {
+    let topic = topic.trim().trim_start_matches('#');
+    let Ok(cid) = conversation(seat, member, chat).await else { return topic.to_string() };
+    let Some(cid) = text_of(&cid) else { return topic.to_string() };
+    match member.get(&format!("/v1/conversations/{}/threads?client_thread={}", encode(&cid), encode(topic)), TRY).await {
+        Ok((200, body)) => {
+            let first = body["items"].as_array().or(body["data"]["items"].as_array()).and_then(|l| l.first());
+            first.and_then(|it| text_of(&it["thread"])).unwrap_or_else(|| topic.to_string())
+        }
+        _ => topic.to_string(),
+    }
 }
 
 async fn reply(node: &Node, agent: &str, seat: &Seat, member: &Member, args: &Value) -> Result<String, String> {
     let chat = text_of(&args["chat_id"]).ok_or("要填 chat_id")?;
-    let text = args["text"].as_str().unwrap_or("");
+    let text = args["text"].as_str().ok_or("要填 text")?;
     let files: Vec<&str> = args["files"].as_array().map(|f| f.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-    if text.trim().is_empty() && files.is_empty() {
-        return Err("要填 text 或 files".into());
-    }
-    let cid = conversation(seat, member, &chat).await?;
-    let stamp = now_ms();
-    let mut file_ids = Vec::new();
-    for path in &files {
-        // The channel's own state (tokens, credentials, queues) is never sent out; what arrived in its inbox may be (server.ts `assertSendable`).
-        let Ok(real) = std::fs::canonicalize(path) else { continue };
-        let mut private: Vec<std::path::PathBuf> = ["tg", "inbox"].iter().filter_map(|role| node.conf.agents.iter().find(|a| a.name == agent)?.daemon_state(role)).collect();
-        private.push(node.conf.state_dir.clone());
-        private.push(node.conf.token_dir());
-        for dir in private.iter().filter_map(|d| std::fs::canonicalize(d).ok()) {
-            if real.starts_with(&dir) && !real.starts_with(dir.join("inbox")) {
-                return Err(format!("refusing to send channel state: {path}"));
+    let quoted = text_of(&args["reply_to"]).filter(|q| !q.trim().is_empty());
+    // Only the exact word, and only while rich text is on (the daemon's TELEGRAM_RICH_MESSAGES, on unless switched off).
+    let rich = !matches!(std::env::var("TELEGRAM_RICH_MESSAGES").unwrap_or_default().trim().to_lowercase().as_str(), "0" | "off" | "false" | "no");
+    let rich = match args["format"].as_str() {
+        None => rich,
+        Some(format) => rich && format == "rich",
+    };
+    allowed_chat(node, agent, &chat)?;
+    // The topic: the one named; else the one the quoted message was written in; else the one topic every message of
+    // this chat in the running turn was written in. "0" is outside any topic.
+    let turn_topics = seat.handle.status.borrow().turn_topics.clone();
+    let named = text_of(&args["topic"]).map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    let topic = match named {
+        Some(t) if t == "0" => None,
+        Some(t) => Some(thread_of(seat, member, &chat, &t).await),
+        None => {
+            let here: Vec<&(String, String, Option<String>)> = turn_topics.iter().filter(|(c, ..)| *c == chat).collect();
+            let of_quote = quoted.as_deref().and_then(|q| here.iter().find(|(_, mid, _)| mid == q.trim())).map(|(_, _, topic)| topic.clone());
+            let client = match of_quote {
+                Some(known) => known,
+                None => match here.first().map(|(_, _, topic)| topic.clone()) {
+                    Some(Some(first)) if here.iter().all(|(_, _, topic)| topic.as_deref() == Some(first.as_str())) => Some(first),
+                    _ => None,
+                },
+            };
+            match client.filter(|t| t != "0") {
+                Some(t) => Some(thread_of(seat, member, &chat, &t).await),
+                None => None,
             }
         }
-    }
-    for (i, path) in files.iter().enumerate() {
-        let (owned, key) = (path.to_string(), format!("c:{agent}:{chat}:file:{stamp}:{i}"));
-        let bytes = tokio::task::spawn_blocking(move || std::fs::read(owned)).await.map_err(|e| e.to_string())?.map_err(|e| format!("讀不到檔案 {path}：{e}"))?;
-        if bytes.is_empty() || bytes.len() > 25 * 1024 * 1024 {
-            return Err(format!("檔案是空的或超過 25 MB：{path}"));
-        }
-        let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("file");
-        match member.upload(name, mime_of(name), bytes, &key).await {
-            Ok((status, body)) if (200..300).contains(&status) && text_of(&body["data"]["id"]).is_some() => file_ids.push(body["data"]["id"].clone()),
-            Ok((status, _)) => return Err(format!("檔案沒有存進 Onsen（{status}）：{path}。這一則沒有送出。")),
-            Err(e) => return Err(format!("檔案沒有存進 Onsen：{e}。這一則沒有送出。")),
-        }
-    }
-    let kind = match (text.trim().is_empty(), args["format"].as_str()) {
-        (true, _) => "document",
-        (false, Some("text")) => "text",
-        _ => "rich",
     };
+    // Every file is checked before anything is sent: the channel's own state (tokens, credentials, queues) never goes
+    // out, what arrived in its inbox may (server.ts `assertSendable`); then its size.
+    for path in &files {
+        if let Ok(real) = std::fs::canonicalize(path) {
+            let mut private: Vec<std::path::PathBuf> = ["tg", "inbox"].iter().filter_map(|role| node.conf.agents.iter().find(|a| a.name == agent)?.daemon_state(role)).collect();
+            private.push(node.conf.state_dir.clone());
+            private.push(node.conf.token_dir());
+            for dir in private.iter().filter_map(|d| std::fs::canonicalize(d).ok()) {
+                if real.starts_with(&dir) && !real.starts_with(dir.join("inbox")) {
+                    return Err(format!("refusing to send channel state: {path}"));
+                }
+            }
+        }
+        let size = std::fs::metadata(path).map_err(|e| format!("{e}: {path}"))?.len();
+        if size > MAX_ATTACHMENT_BYTES {
+            return Err(format!("file too large: {path} ({:.1}MB, max 50MB)", size as f64 / 1024.0 / 1024.0));
+        }
+    }
+    // Its files are stored in Onsen first, one after another; one that is not stored stops the reply.
+    let base = format!("c:{agent}:{chat}:file:{}", now_ms());
+    let (mut file_ids, mut rows) = (Vec::new(), Vec::new());
+    for (i, path) in files.iter().enumerate() {
+        let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+        let not_stored = || format!("{NOT_TAKEN}（檔案 {name} 沒存進 Onsen）");
+        let key = if files.len() > 1 { format!("{base}:{i}") } else { base.clone() };
+        let owned = path.to_string();
+        let read = tokio::task::spawn_blocking(move || {
+            let meta = std::fs::metadata(&owned)?;
+            if !meta.is_file() || meta.len() as usize > ONSEN_FILE_MAX {
+                return Ok(None);
+            }
+            std::fs::read(&owned).map(|bytes| Some((bytes, meta.len())))
+        })
+        .await;
+        let Ok(Ok(Some((bytes, size)))) = read else { return Err(not_stored()) };
+        if bytes.is_empty() || bytes.len() > ONSEN_FILE_MAX {
+            return Err(not_stored());
+        }
+        let mime = mime_of(&name);
+        // An image's type is left to Onsen, which reads it from the bytes.
+        let content_type = match mime {
+            None | Some("image/png" | "image/jpeg" | "image/gif" | "image/webp") => "application/octet-stream",
+            Some(other) => other,
+        };
+        let id = match member.upload(&name, content_type, bytes, &key).await {
+            Ok((status, body)) if (200..300).contains(&status) => {
+                let d = if body["data"].is_object() { &body["data"] } else { &body };
+                text_of(&d["id"]).filter(|id| (1..=18).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()))
+            }
+            _ => None,
+        };
+        let Some(id) = id else { return Err(not_stored()) };
+        file_ids.push(id);
+        let mut row = json!({ "name": name, "size": size });
+        if let Some(mime) = mime {
+            row["mime"] = json!(mime);
+        }
+        rows.push(row);
+    }
+    let kind = if !text.trim().is_empty() || files.is_empty() {
+        if rich { "rich" } else { "text" }
+    } else if matches!(std::path::Path::new(files[0]).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(), Some("jpg" | "jpeg" | "png" | "gif" | "webp")) {
+        "photo"
+    } else {
+        "document"
+    };
+    // The time it was said: before any lookup.
+    let sent_at = iso(now_ms());
+    let (cid, cold) = match conversation(seat, member, &chat).await {
+        Ok(cid) => (text_of(&cid).unwrap_or_default(), false),
+        // A lookup that timed out before the first write: the reply is queued as it is, and its destination looked up again when it is sent.
+        Err(Fail::Network(_)) | Err(Fail::Refused(408 | 504, _)) => (String::new(), true),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut reply_id = None;
+    if let (false, Some(q)) = (cid.is_empty(), &quoted) {
+        // A quote Onsen does not know, or cannot be asked about now, is left out: the reply goes all the same.
+        reply_id = message(member, &json!(cid), &chat, q).await.ok().flatten();
+    }
     let mut body = json!({
-        "conversation_id": cid, "idem_key": format!("c:{agent}:{}:out:{}", text_of(&cid).unwrap_or_default(), uuid()),
-        "sender": "main", "body": text, "kind": kind, "sent_at": iso(stamp),
+        "idem_key": format!("c:{agent}:{}:out:{}", if cid.is_empty() { chat.as_str() } else { cid.as_str() }, uuid()),
+        "sender": "main", "body": text, "kind": kind, "sent_at": sent_at,
     });
+    if !cid.is_empty() {
+        body["conversation_id"] = json!(cid);
+    }
+    if let Some(id) = &reply_id {
+        body["reply_to_message_id"] = json!(id);
+    }
+    if let Some(thread) = &topic {
+        body["thread"] = json!(thread);
+    }
     if let Some(turn) = seat.handle.status.borrow().turn.clone() {
         body["turn_id"] = json!(turn.chars().take(120).collect::<String>());
     }
     if !file_ids.is_empty() {
         body["attachment_file_ids"] = json!(file_ids);
+        body["attachments"] = json!(rows);
     }
-    if let Some(quoted) = text_of(&args["reply_to"]) {
-        if let Some(id) = message(member, &cid, &chat, &quoted).await {
-            body["reply_to_message_id"] = json!(id);
+    if cold {
+        // Queued before any write: the outbox looks its conversation (and the message it quotes) up again and sends it
+        // under the same key.
+        body["_chat"] = json!(chat);
+        if let Some(q) = &quoted {
+            body["_reply_to"] = json!(q);
         }
+        member.push(false, "POST", "/v1/messages".into(), body, None).await;
+        return Ok(QUEUED.into());
     }
-    // Written once, whatever happens: the same idem_key makes a repeat harmless.
-    let mut answer = Err(Fail::Network(String::new()));
-    for wait in [0, 1, 3] {
-        tokio::time::sleep(Duration::from_secs(wait)).await;
-        answer = member.request(Method::POST, "/v1/messages", Some(&body), None, Duration::from_secs(15)).await;
-        match &answer {
-            Ok((status, _)) if *status < 500 && *status != 408 => break,
-            _ => {}
-        }
-    }
-    let written = match answer {
-        Ok((status, written)) if (200..300).contains(&status) => written,
-        Ok((status, refused)) if status < 500 && status != 408 => {
-            return Err(format!("Onsen 沒有接受這一則（{status} {}）", refused["error"]["message"].as_str().unwrap_or(crate::onsen::code_of(&refused))));
-        }
-        _ => {
-            member.push(false, "POST", "/v1/messages".into(), body, None).await;
-            return Ok("Onsen 暫時沒回應，這一則已排入重送，不會重複".into());
+    // One write and, if Onsen gave no answer of its own, one more at once. A timeout queues it: the same key makes a
+    // repeat harmless. A refusal is said as it is.
+    let mut tries = 0;
+    let written = loop {
+        let answer = member.request(Method::POST, "/v1/messages", Some(&body), None, TRY).await;
+        match answer {
+            Ok((status, written)) if (200..300).contains(&status) => break written,
+            Ok((408 | 504, _)) => {
+                member.push(false, "POST", "/v1/messages".into(), body, None).await;
+                return Ok(QUEUED.into());
+            }
+            Err(Fail::Network(e)) if e.to_lowercase().contains("timed out") || e.to_lowercase().contains("timeout") => {
+                member.push(false, "POST", "/v1/messages".into(), body, None).await;
+                return Ok(QUEUED.into());
+            }
+            // A thread Onsen does not have in this conversation: written again without it, once.
+            Ok((400, refused)) if body.get("thread").is_some() && why(400, &refused).to_lowercase().contains("thread") => {
+                body.as_object_mut().map(|b| b.remove("thread"));
+                continue;
+            }
+            Ok((status, refused)) if (400..500).contains(&status) => return Err(format!("{NOT_TAKEN}（{}）", why(status, &refused))),
+            Err(Fail::NoCredential) => return Err(format!("{NOT_TAKEN}（no mesh credential）")),
+            other => {
+                if tries >= 1 {
+                    return Err(format!("{NOT_TAKEN}（{}）", match other {
+                        Ok((status, refused)) => why(status, &refused),
+                        Err(e) => e.to_string(),
+                    }));
+                }
+                tries += 1;
+            }
         }
     };
     let d = if written["data"].is_object() { &written["data"] } else { &written };
-    let Some(id) = text_of(&d["message_id"]).or(text_of(&d["id"])) else { return Ok("sent".into()) };
+    let Some(id) = text_of(&d["message_id"]).or(text_of(&d["id"])) else { return Ok("Onsen 已接受這則訊息，未回傳訊息編號；請勿重送。".into()) };
     seat.handle.replied(id.clone()).await;
+    let in_topic = topic.as_ref().filter(|_| body.get("thread").is_some()).map(|t| format!(" in topic {t}")).unwrap_or_default();
     if d["delivery"] == "sent" {
         return Ok(format!("sent (id: onsen:{id})"));
     }
-    // A bridge draws it in the person's chat software and reports the number it got there.
-    for _ in 0..20 {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let Ok((200, row)) = member.get(&format!("/messages/{id}"), Duration::from_secs(3)).await else { continue };
-        match row["delivery"]["state"].as_str() {
-            Some("sent") => {
-                let prefix = format!("{chat}:");
-                let numbers: Vec<&str> = row["aliases"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|a| a["scope"] == agent)
-                    .filter_map(|a| a["client_ref"].as_str()?.strip_prefix(&prefix))
-                    .collect();
-                return Ok(match numbers.as_slice() {
-                    [] => format!("sent (id: onsen:{id})"),
-                    [one] => format!("sent (id: {one})"),
-                    many => format!("sent {} parts (ids: {})", many.len(), many.join(", ")),
-                });
+    // A bridge draws it in the person's chat software and reports the numbers it got there: asked at once, then every
+    // 150 ms while another wait still fits.
+    let end = now_ms() + BRIDGE_WAIT_MS;
+    loop {
+        let left = (end - now_ms()).clamp(500, 5000) as u64;
+        if let Ok((200, row)) = member.get(&format!("/messages/{id}"), Duration::from_millis(left)).await {
+            match row["delivery"]["state"].as_str() {
+                Some("sent") => {
+                    // For an Onsen conversation the chat is the one the report names.
+                    let reported = if chat.starts_with("onsen:") || chat.starts_with("member:") { text_of(&row["chat"]).unwrap_or_default() } else { chat.clone() };
+                    let mut numbers: Vec<u64> = row["aliases"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|a| a["client"] == "telegram" && a["scope"] == agent)
+                        .filter_map(|a| {
+                            let mut parts = a["client_ref"].as_str()?.split(':');
+                            let (alias_chat, n, extra) = (parts.next()?, parts.next()?, parts.next());
+                            (!reported.is_empty() && alias_chat == reported && extra.is_none() && !n.starts_with('0')).then(|| n.parse::<u64>().ok()).flatten()
+                        })
+                        .collect();
+                    numbers.sort_unstable();
+                    numbers.dedup();
+                    return Ok(match numbers.as_slice() {
+                        [] => format!("sent (id: onsen:{id})"),
+                        [one] => format!("sent (id: {one}){in_topic}"),
+                        many => format!("sent {} parts (ids: {}){in_topic}", many.len(), many.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")),
+                    });
+                }
+                Some("failed") => break,
+                _ => {}
             }
-            Some("failed") => break,
-            _ => {}
         }
+        if now_ms() + BRIDGE_POLL_MS > end {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(BRIDGE_POLL_MS as u64)).await;
     }
-    Ok("已寫進 Onsen（網頁看得到）；Telegram 還沒送到，會再送".into())
+    Ok(HELD.into())
 }
 
-fn mime_of(name: &str) -> &'static str {
-    match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
-        "pdf" => "application/pdf",
-        "txt" | "log" | "md" => "text/plain",
+/// A file's type from its name (onsen-files.ts `MIME`); none: Onsen takes it as plain bytes.
+fn mime_of(name: &str) -> Option<&'static str> {
+    Some(match name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default().as_str() {
+        "md" | "markdown" => "text/markdown",
+        "txt" => "text/plain",
         "csv" => "text/csv",
         "json" => "application/json",
-        "mp4" => "video/mp4",
-        "mp3" => "audio/mpeg",
+        "html" => "text/html",
+        "pdf" => "application/pdf",
         "zip" => "application/zip",
-        // Images go as plain bytes, as the per-agent daemon sent them: the server reads the type from the content.
-        _ => "application/octet-stream",
-    }
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "ogg" | "oga" => "audio/ogg",
+        "wav" => "audio/wav",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => return None,
+    })
 }
 
 async fn chat_history(agent: &str, owner_chat: Option<&str>, member: &Member, args: &Value) -> Result<String, String> {

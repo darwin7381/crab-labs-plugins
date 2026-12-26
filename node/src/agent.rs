@@ -35,8 +35,8 @@ pub const CONTEXT_MAX: usize = 9000;
 const BODY_MAX: usize = 4000;
 /// A local item that started no turn is offered again after this long.
 const OFFER_WAIT: Duration = Duration::from_secs(45);
-/// Onsen wants `in_session` within 20 seconds of a take, else the row goes back.
-const CLAIM_WAIT: Duration = Duration::from_secs(18);
+/// A row taken for the main that no turn has taken in is given back after this long (onsen-claims.ts: the take plus 20 s).
+const CLAIM_WAIT: Duration = Duration::from_secs(20);
 const OFFER_TRIES: u32 = 3;
 /// Claude Code registers its channel handler up to a second after the stream opens and drops what came earlier.
 const STREAM_READY: Duration = Duration::from_millis(2500);
@@ -190,6 +190,8 @@ pub struct Status {
     pub held: Vec<String>,
     pub pending: usize,
     pub stream: bool,
+    /// The conversation's messages the running turn took in: chat, message number, and the topic each was written in.
+    pub turn_topics: Vec<(String, String, Option<String>)>,
 }
 
 #[derive(Clone)]
@@ -417,6 +419,9 @@ struct TurnItem {
     body: String,
     /// The Onsen row, to mark it owed.
     row: Option<String>,
+    /// Where it was written: the chat, and the topic of the chat when it has one.
+    chat: String,
+    topic: Option<String>,
     /// The person is owed one line about it, and has not had it this turn.
     owes_joey: bool,
     /// The colleague who asked and has not been answered this turn.
@@ -724,6 +729,7 @@ impl Agent {
             pending: self.queued.len() + self.waiting.len(),
             // The conversation's connection is the one that says a session is there to be woken.
             stream: self.streams.values().any(|s| s.2 != "inbox"),
+            turn_topics: self.turn_items.iter().filter(|t| t.kind == "tg").map(|t| (t.chat.clone(), t.mid.clone(), t.topic.clone())).collect(),
         };
         self.status.send_if_modified(|now| {
             let changed = *now != next;
@@ -2299,6 +2305,7 @@ fn turn_item(key: &str, body: &str, meta: &Value, row: Option<String>, from_owne
     let mid = [text("message_id"), text("btcc_msg_id")].into_iter().find(|m| !m.is_empty()).unwrap_or_else(|| key.to_string());
     TurnItem {
         key: key.to_string(), mid, kind, user: user.clone(), no_reply, system, body: clip(body).to_string(), row,
+        chat: text("chat_id"), topic: Some(text("topic")).filter(|t| !t.is_empty()),
         owes_joey: person || asks,
         owes_peer: if asks { Some(user.to_lowercase()) } else { None },
     }

@@ -35,6 +35,8 @@ pub enum Fail {
     Network(String),
     /// The member's credential file is absent or not a credential.
     NoCredential,
+    /// Onsen answered, and not with what was asked for: the status and what to say of it.
+    Refused(u16, String),
 }
 
 impl std::fmt::Display for Fail {
@@ -42,6 +44,7 @@ impl std::fmt::Display for Fail {
         match self {
             Fail::Network(e) => write!(f, "no answer from Onsen: {e}"),
             Fail::NoCredential => write!(f, "this member has no usable credential file"),
+            Fail::Refused(_, said) => write!(f, "{said}"),
         }
     }
 }
@@ -233,7 +236,7 @@ impl Member {
             // Another connector name was seen for this member in the last 45 seconds. Asked again soon, so that the wait
             // ends when that one lapses and not a whole round later. An agent that moves here keeps its name and never waits.
             Ok((409, body)) if code_of(&body) == "not_current_connector" => Probe::NotYet(Duration::from_secs(5)),
-            Ok(_) | Err(Fail::NoCredential) => Probe::NotYet(Duration::from_secs(60)),
+            Ok(_) | Err(Fail::NoCredential) | Err(Fail::Refused(..)) => Probe::NotYet(Duration::from_secs(60)),
             Err(Fail::Network(_)) => Probe::NotYet(Duration::from_secs(2)),
         }
     }
@@ -369,8 +372,39 @@ impl Member {
                 self.kick.notified().await;
                 continue;
             };
-            let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let mut body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             let method = Method::from_bytes(method.as_bytes()).unwrap_or(Method::POST);
+            // A reply queued before Onsen had said which conversation its chat is (the lookup timed out): its destination
+            // and the message it quotes are looked up now, and written down before the first send (onsen-client.ts
+            // `spoolMessage`, the outbound queue).
+            if let Some(chat) = body["_chat"].as_str().map(str::to_string) {
+                let found = match self.get(&format!("/v1/conversations/by-chat/{}", encode(&chat)), Duration::from_secs(5)).await {
+                    Ok((200, answer)) => answer["data"]["id"].as_str().map(str::to_string).or_else(|| answer["data"]["id"].as_i64().map(|n| n.to_string())),
+                    _ => None,
+                };
+                let Some(cid) = found else {
+                    tracing::warn!("{}: a queued reply's conversation is still not known; again in {}s", self.name, wait.as_secs());
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(Duration::from_secs(60));
+                    continue;
+                };
+                let quoted = body["_reply_to"].as_str().map(str::to_string);
+                if let Some(q) = quoted.filter(|q| !q.trim().is_empty()) {
+                    let extra = if chat.starts_with('-') { format!("?chat={}", encode(&chat)) } else { String::new() };
+                    if let Ok((200, answer)) = self.get(&format!("/v1/conversations/{}/messages/by-client-id/{}{extra}", encode(&cid), encode(q.trim())), Duration::from_secs(5)).await {
+                        if let Some(mid) = answer["data"]["id"].as_str().map(str::to_string).or_else(|| answer["data"]["id"].as_i64().map(|n| n.to_string())) {
+                            body["reply_to_message_id"] = json!(mid);
+                        }
+                    }
+                }
+                body["conversation_id"] = json!(cid);
+                if let Some(b) = body.as_object_mut() {
+                    b.remove("_chat");
+                    b.remove("_reply_to");
+                }
+                let kept = body.to_string();
+                let _ = self.store.call(move |c| c.execute("UPDATE outbox SET body = ?2 WHERE id = ?1", rusqlite::params![id, kept])).await;
+            }
             let verdict = match self.request(method, &path, Some(&body), idem.as_deref(), Duration::from_secs(15)).await {
                 Ok((status, answer)) if (200..300).contains(&status) => Ok((true, answer)),
                 Ok((status, answer)) if retryable(status, &answer) => Err(format!("{status} {}", code_of(&answer))),
