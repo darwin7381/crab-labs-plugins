@@ -49,6 +49,10 @@ impl Store {
         if !versioned {
             conn.execute_batch("ALTER TABLE finished ADD COLUMN version INTEGER")?;
         }
+        // What a stopped turn answered with, kept until its claims are completed.
+        if !conn.prepare("SELECT 1 FROM pragma_table_info('item') WHERE name = 'replies'")?.exists([])? {
+            conn.execute_batch("ALTER TABLE item ADD COLUMN replies TEXT; ALTER TABLE item ADD COLUMN session TEXT")?;
+        }
         let (tx, rx) = mpsc::channel::<Job>();
         thread::Builder::new().name("store".into()).spawn(move || {
             for job in rx {

@@ -447,6 +447,34 @@ struct Direct {
     restored: bool,
 }
 
+/// A claim whose turn ended. It is completed once the session is seen at rest: not while any turn runs, not before the
+/// settle time, and not while a background sub-agent of the session still works (onsen-claims.ts `finalStop`,
+/// `statusRecord`; onsen-status.ts `backgroundAgents`). Should the same prompt run on, it is put back as it was.
+struct Stopped {
+    /// The Onsen row and, once known, its claim.
+    row: String,
+    claim: Option<String>,
+    /// The local row, marked done when the claim is completed.
+    id: i64,
+    /// The prompt that ended, and the session it ran in.
+    turn: Option<String>,
+    session: Option<String>,
+    /// When it stopped. None: told `background`, it waits for the session's next final Stop.
+    at: Option<i64>,
+    replies: Value,
+    was: Was,
+}
+
+enum Was {
+    Bound(Item),
+    Direct(Box<Direct>),
+}
+
+/// How long after a turn's end the session must stay at rest before its claims are completed (REGISTRY_SETTLE_MS).
+const SETTLE_MS: i64 = 3000;
+/// A sub-agent's record written within this time is a sub-agent still at work (BG_AGENT_ACTIVE_MS).
+const BG_AGENT_ACTIVE_MS: i64 = 10 * 60_000;
+
 struct Waiting {
     row: Row,
     r: Rendered,
@@ -504,6 +532,8 @@ struct Agent {
     /// Rows whose completion is written and not answered by Onsen yet, with the claim it was written on ("": the claim
     /// is not known yet). Such a row is neither delivered nor reported again.
     closing: HashMap<String, String>,
+    /// Claims whose turn ended, waiting for the session to be seen at rest.
+    stopped: Vec<Stopped>,
     offered: Vec<Item>,
     offer_no: u64,
     /// An offer failed OFFER_TRIES times: wait for the next event before trying again.
@@ -549,7 +579,7 @@ pub async fn spawn(name: String, store: Store, deps: Deps) -> Res<Handle> {
     let (status, status_rx) = watch::channel(Status::default());
     let mut a = Agent {
         name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, transcript: None, main_pid: None, turn: None, turn_since: 0, turn_worked: false,
-        turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), finished: Default::default(), closing: Default::default(), offered: Vec::new(), offer_no: 0,
+        turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), finished: Default::default(), closing: Default::default(), stopped: Vec::new(), offered: Vec::new(), offer_no: 0,
         stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), stream_peers: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), direct: Vec::new(), turn_items: Vec::new(), turn_outputs: Vec::new(), turn_calls: VecDeque::new(), prev_turn_since: None, carried: (Vec::new(), Vec::new()), owed_hold: None, turn_watched: false, keeper: None, keeper_read_at: 0, claiming: false, direct_swept_at: 0, stream_no: 0, hooks: 0, delivered: 0,
     };
     a.reload().await?;
@@ -581,7 +611,7 @@ impl Agent {
                     })
                     .optional()?;
                 let mut q = c.prepare(
-                    "SELECT id, key, body, meta, state, onsen_item, claim, from_owner FROM item WHERE agent = ?1 AND state IN ('queued', 'offered', 'bound') ORDER BY id",
+                    "SELECT id, key, body, meta, state, onsen_item, claim, from_owner, replies, session FROM item WHERE agent = ?1 AND state IN ('queued', 'offered', 'bound', 'stopped') ORDER BY id",
                 )?;
                 let rows = q
                     .query_map([&name], |r| {
@@ -591,7 +621,7 @@ impl Agent {
                             _ => None,
                         };
                         let item = Item { id: r.get(0)?, key: r.get(1)?, body: r.get(2)?, meta: serde_json::from_str(&meta).unwrap_or(Value::Null), tries: 0, claim, from_owner: r.get(7)? };
-                        Ok((item, r.get::<_, String>(4)?))
+                        Ok((item, r.get::<_, String>(4)?, r.get::<_, Option<String>>(8)?, r.get::<_, Option<String>>(9)?))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok((turn, rows))
@@ -648,7 +678,17 @@ impl Agent {
         self.bound.clear();
         self.waiting.clear();
         let mut back = Vec::new();
-        for (item, state) in rows {
+        self.stopped.clear();
+        for (item, state, replies, session) in rows {
+            if state == "stopped" {
+                // Its turn ended before this process started: it is completed once the session is seen at rest.
+                let replies = replies.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({ "session_id": "main", "response_message_ids": [] }));
+                match item.claim.clone() {
+                    Some(claim) => self.stopped.push(Stopped { row: claim.item, claim: Some(claim.claim), id: item.id, turn: None, session, at: Some(now_ms()), replies, was: Was::Bound(item) }),
+                    None => back.push(item.id),
+                }
+                continue;
+            }
             // What a running turn already holds stays with it.
             if state == "bound" && self.phase == Phase::Turn {
                 self.bound.push(item)
@@ -665,6 +705,9 @@ impl Agent {
             }
         }
         self.mark(back, "queued").await;
+        if !self.stopped.is_empty() {
+            self.wake_in(Duration::from_millis(SETTLE_MS as u64 + 200));
+        }
         Ok(())
     }
 
@@ -677,7 +720,7 @@ impl Agent {
             tool: self.tool_open.clone(),
             tool_since: self.tool_since,
             last_turn: self.last_turn.clone(),
-            held: self.offered.iter().chain(&self.bound).filter_map(|i| i.claim.as_ref().map(|c| c.item.clone())).chain(self.direct.iter().filter(|d| d.claim.is_some()).map(|d| d.row.clone())).collect(),
+            held: self.offered.iter().chain(&self.bound).filter_map(|i| i.claim.as_ref().map(|c| c.item.clone())).chain(self.direct.iter().filter(|d| d.claim.is_some()).map(|d| d.row.clone())).chain(self.stopped.iter().filter(|s| s.claim.is_some()).map(|s| s.row.clone())).collect(),
             pending: self.queued.len() + self.waiting.len(),
             // The conversation's connection is the one that says a session is there to be woken.
             stream: self.streams.values().any(|s| s.2 != "inbox"),
@@ -766,7 +809,7 @@ impl Agent {
                 }
                 for row in rows {
                     // A row this node holds is not waiting, whatever an older listing says.
-                    if self.offered.iter().chain(&self.bound).any(|i| i.claim.as_ref().is_some_and(|c| c.item == row.id)) || self.direct.iter().any(|d| d.row == row.id) {
+                    if self.offered.iter().chain(&self.bound).any(|i| i.claim.as_ref().is_some_and(|c| c.item == row.id)) || self.direct.iter().any(|d| d.row == row.id) || self.stopped.iter().any(|s| s.row == row.id) {
                         continue;
                     }
                     let r = self.look().render(&row);
@@ -916,6 +959,13 @@ impl Agent {
                     let _ = self.store.call(move |c| c.execute("UPDATE item SET claim = ?2 WHERE id = ?1", rusqlite::params![id, claim])).await;
                     self.report(&claimed, "in_session", json!({ "session_id": "main" })).await;
                     self.publish();
+                } else if let Some(s) = self.stopped.iter_mut().find(|s| s.row == row) {
+                    // Its turn ended before Onsen answered: it is completed with the others, once the session is at rest.
+                    s.claim = Some(claimed.claim.clone());
+                    let (id, claim) = (s.id, claimed.claim.clone());
+                    let _ = self.store.call(move |c| c.execute("UPDATE item SET claim = ?2 WHERE id = ?1", rusqlite::params![id, claim])).await;
+                    self.report(&claimed, "in_session", json!({ "session_id": "main" })).await;
+                    self.wake_in(Duration::from_millis(200));
                 } else if self.closing.contains_key(&row) || self.finished.contains_key(&row) {
                     // Its turn ended before Onsen answered.
                     self.closing.insert(row.clone(), claimed.claim.clone());
@@ -1190,6 +1240,9 @@ impl Agent {
     }
 
     fn open_turn(&mut self, id: Option<String>) {
+        if let Some(prompt) = id.as_deref() {
+            self.continued(prompt);
+        }
         if self.phase != Phase::Turn || (id.is_some() && id != self.turn) {
             if self.phase == Phase::Turn {
                 // A new prompt while a turn ran: what that one took in and sent is the work this one may carry on.
@@ -1370,17 +1423,22 @@ impl Agent {
                 } else {
                     let replies = json!({ "session_id": "main", "response_message_ids": self.turn_replies });
                     let mut ids = Vec::new();
-                    let mut closed = Vec::new();
-                    for item in std::mem::take(&mut self.bound) {
-                        if let Some(claim) = &item.claim {
-                            self.report(claim, "completed", replies.clone()).await;
-                            closed.push((claim.item.clone(), claim.claim.clone()));
-                        }
-                        ids.push(item.id);
+                    // A claim told `background` settles again from this Stop.
+                    for s in self.stopped.iter_mut().filter(|s| s.at.is_none() && s.session == self.session) {
+                        s.at = Some(now_ms());
+                        s.turn = self.turn.clone();
                     }
-                    // Remembered as finished once Onsen has answered the report (`acknowledged`); until then, closing.
-                    self.closing.extend(closed);
+                    // What the turn held is completed once the session is seen at rest (`settle`), not at this moment:
+                    // the same prompt may run on, and a background sub-agent may still be at work.
+                    for item in std::mem::take(&mut self.bound) {
+                        match item.claim.clone() {
+                            Some(claim) => self.stopped.push(Stopped { row: claim.item, claim: Some(claim.claim), id: item.id, turn: self.turn.clone(), session: self.session.clone(), at: Some(now_ms()), replies: replies.clone(), was: Was::Bound(item) }),
+                            None => ids.push(item.id),
+                        }
+                    }
                     self.mark(ids, "done").await;
+                    self.keep_stopped().await;
+                    self.wake_in(Duration::from_millis(SETTLE_MS as u64 + 200));
                     // The person's messages written straight in. One that this turn's prompt named is done with the turn. Any
                     // other is done when the main's own record shows it arrived and the model wrote after it.
                     for d in std::mem::take(&mut self.direct) {
@@ -1862,15 +1920,149 @@ impl Agent {
         }
     }
 
-    /// The turn that read a directly pushed message ended well.
+    /// The turn that read a directly pushed message ended well: its claim is completed once the session is seen at rest.
     async fn finish_direct(&mut self, d: Direct, replies: Value) {
-        if let Some(claim) = &d.claim {
-            self.report(&Claim { item: d.row.clone(), claim: claim.clone() }, "completed", replies).await;
+        self.stopped.push(Stopped { row: d.row.clone(), claim: d.claim.clone(), id: d.id, turn: d.bound.clone().or(self.turn.clone()), session: self.session.clone(), at: Some(now_ms()), replies, was: Was::Direct(Box::new(d)) });
+        self.keep_stopped().await;
+        self.wake_in(Duration::from_millis(SETTLE_MS as u64 + 200));
+    }
+
+    /// The stopped claims are written down with what their turn answered, so that a restart of this program completes
+    /// them all the same.
+    async fn keep_stopped(&self) {
+        let rows: Vec<(i64, String, Option<String>, Option<String>, String)> = self.stopped.iter().map(|s| (s.id, s.replies.to_string(), s.session.clone(), s.claim.clone(), s.row.clone())).collect();
+        let r = self
+            .store
+            .call(move |c| {
+                for (id, replies, session, claim, row) in &rows {
+                    c.execute("UPDATE item SET state = 'stopped', replies = ?2, session = ?3, claim = COALESCE(?4, claim), onsen_item = COALESCE(onsen_item, ?5) WHERE id = ?1 AND state != 'stopped'", rusqlite::params![id, replies, session, claim, row])?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(e) = r {
+            tracing::error!("{}: stopped claims could not be stored: {e}", self.name);
         }
-        // Remembered as finished once Onsen has answered the report (`acknowledged`). With no claim yet, the report is
-        // written when the claim comes (Msg::Claimed).
-        self.closing.insert(d.row.clone(), d.claim.clone().unwrap_or_default());
-        self.mark(vec![d.id], "done").await;
+    }
+
+    /// Completes the claims whose turn ended, once the session is at rest (onsen-claims.ts `statusRecord`).
+    async fn settle(&mut self) {
+        if self.stopped.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        let running = self.phase == Phase::Turn;
+        let mut count: Option<Option<usize>> = None;
+        for mut s in std::mem::take(&mut self.stopped) {
+            let (Some(claim), Some(at)) = (s.claim.clone(), s.at) else {
+                // Its claim is not known yet, or it waits for the session's next final Stop.
+                self.stopped.push(s);
+                continue;
+            };
+            // The session it ran in is gone (another one is the main now): nothing more can come of that turn.
+            let departed = self.session.is_some() && s.session.is_some() && self.session != s.session;
+            if !departed {
+                if running || self.phase == Phase::Unknown || now < at + SETTLE_MS {
+                    self.stopped.push(s);
+                    continue;
+                }
+                let background = *count.get_or_insert_with(|| self.background_agents());
+                match background {
+                    // Not knowable: it stays stopped, and is looked at again.
+                    None => {
+                        self.stopped.push(s);
+                        continue;
+                    }
+                    Some(n) if n > 0 => {
+                        tracing::info!("{}: row {} is not completed yet: {n} background sub-agent(s) of the session still at work", self.name, s.row);
+                        self.report(&Claim { item: s.row.clone(), claim }, "background", json!({})).await;
+                        s.at = None;
+                        self.stopped.push(s);
+                        continue;
+                    }
+                    Some(_) => {}
+                }
+            }
+            self.report(&Claim { item: s.row.clone(), claim: claim.clone() }, "completed", s.replies.clone()).await;
+            // Remembered as finished once Onsen has answered the report (`acknowledged`); until then, closing.
+            self.closing.insert(s.row.clone(), claim);
+            self.mark(vec![s.id], "done").await;
+        }
+        if self.stopped.iter().any(|s| s.claim.is_some() && s.at.is_some()) {
+            self.wake_in(Duration::from_secs(if running { 15 } else { 3 }));
+        }
+    }
+
+    /// How many background sub-agents of the main session wrote to their records lately (onsen-status.ts
+    /// `backgroundAgents`). None: not knowable (no record of the session to look beside).
+    fn background_agents(&self) -> Option<usize> {
+        let record = self.main_transcript()?;
+        let dir = record.parent()?;
+        let sub = dir.join(record.file_stem()?).join("subagents");
+        let since = now_ms() - BG_AGENT_ACTIVE_MS;
+        let entries = match std::fs::read_dir(&sub) {
+            Ok(entries) => entries,
+            // No sub-agent ever ran in this session.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir.exists() => return Some(0),
+            Err(_) => return None,
+        };
+        let mut n = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(modified) = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) else { continue };
+            if (modified.as_millis() as i64) < since {
+                continue;
+            }
+            // One that the session waits for in the foreground is not background work.
+            let meta = std::fs::read_to_string(path.with_extension("meta.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+            let shape = meta.as_ref().map(|m| &m["requestShape"]);
+            if shape.is_some_and(|v| !(v.is_null() || *v == false || *v == "" || *v == 0) && *v != "background") {
+                continue;
+            }
+            n += 1;
+        }
+        Some(n)
+    }
+
+    /// The prompt whose turn was taken as ended runs on (another Stop hook held it): what it held is held again
+    /// (onsen-claims.ts `continued`, lanes-main.ts `continueTurn`).
+    fn continued(&mut self, prompt: &str) {
+        let mut back = 0;
+        for s in std::mem::take(&mut self.stopped) {
+            if s.at.is_some() && s.turn.as_deref() == Some(prompt) && s.session == self.session {
+                back += 1;
+                match s.was {
+                    Was::Bound(item) => self.bound.push(item),
+                    Was::Direct(mut d) => {
+                        d.claim = s.claim;
+                        d.bound = Some(prompt.to_string());
+                        self.direct.push(*d);
+                    }
+                }
+            } else {
+                self.stopped.push(s);
+            }
+        }
+        if back > 0 {
+            tracing::info!("{}: turn {prompt} went on after its Stop; {back} item(s) held again", self.name);
+            let (store, bound, direct): (_, Vec<i64>, Vec<i64>) = (self.store.clone(), self.bound.iter().map(|i| i.id).collect(), self.direct.iter().map(|d| d.id).collect());
+            tokio::spawn(async move {
+                let _ = store
+                    .call(move |c| {
+                        for id in bound {
+                            c.execute("UPDATE item SET state = 'bound' WHERE id = ?1 AND state = 'stopped'", [id])?;
+                        }
+                        for id in direct {
+                            c.execute("UPDATE item SET state = 'direct' WHERE id = ?1 AND state = 'stopped'", [id])?;
+                        }
+                        Ok(())
+                    })
+                    .await;
+            });
+        }
     }
 
     /// The session that had the directly pushed messages is gone, or its account refused the turn: Onsen offers them again.
@@ -1970,6 +2162,7 @@ impl Agent {
 
     /// Idle with something waiting: start a turn with the oldest item. The rest follows at the turn's first boundary.
     async fn pump(&mut self) {
+        self.settle().await;
         self.push_persons().await;
         if !self.direct.is_empty() && now_ms() - self.direct_swept_at >= DIRECT_SWEEP.as_millis() as i64 {
             self.sweep_direct(json!({ "session_id": "main" }), false).await;
