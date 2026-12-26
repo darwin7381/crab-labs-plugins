@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -275,3 +275,36 @@ for (const lanes of [true, false]) {
     } finally { await l.close() }
   }, 10_000)
 }
+
+test('SIGKILL cleans 20 groups together and the next rerun waits for the old group', async () => {
+  const l = lab(false)
+  const unrelated = Bun.spawn(['python3', '-ISB', '-c', 'import os,time; os.setpgid(0,0); time.sleep(30)'])
+  try {
+    const d = await l.boot()
+    await l.register(randomUUID(), 'startup')
+    const pids = join(d.ws, 'groups'), again = join(d.ws, 'again')
+    for (let i = 0; i < 20; i++) {
+      const command = (i ? '' : 'if test -e first; then echo $$ > again; exit; fi; echo $$ > first; ') +
+        (i < 2 ? "trap '' TERM; " : '') + 'echo $$ >> groups; sleep 20; :'
+      expect((await d.call('watch_keep', { name: 'group ' + i, command, rerun_on_restart: !i })).isError).toBe(false)
+    }
+    const ids = () => readFileSync(pids, 'utf8').trim().split('\n').map(Number)
+    expect(await until(() => existsSync(pids) && ids().length === 20)).toBe(true)
+    const old = ids()
+    expect(new Set(old).size).toBe(20)
+    // A stale entry naming a real, joinable foreign group has no original writer.
+    const fifo = readdirSync(d.stateDir).find(n => n.endsWith('.' + old[0]))!
+    const stale = join(d.stateDir, fifo.replace(/\.\d+$/, '-stale.' + unrelated.pid))
+    expect(Bun.spawnSync(['python3', '-ISB', '-c', 'import os,sys; os.mkfifo(sys.argv[1])', stale]).exitCode).toBe(0)
+    const start = Date.now()
+    await d.kill()
+    await l.boot()
+    expect(existsSync(again)).toBe(false)
+    const gone = () => old.every(pid => { try { process.kill(-pid, 0); return false } catch { return true } })
+    expect(await until(gone, 10_000 - (Date.now() - start))).toBe(true)
+    expect(await until(() => existsSync(again))).toBe(true)
+    expect(readFileSync(again, 'utf8')).not.toBe(readFileSync(join(d.ws, 'first'), 'utf8'))
+    expect(existsSync(stale)).toBe(false)
+    expect(unrelated.exitCode).toBeNull()
+  } finally { unrelated.kill(); await unrelated.exited; await l.close() }
+}, 25_000)

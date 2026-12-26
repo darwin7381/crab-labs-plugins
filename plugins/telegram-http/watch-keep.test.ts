@@ -65,7 +65,7 @@ test('exit reports the last twelve lines, both streams and the exit code, withou
 test('match across chunks, timeout and explicit stop each close a process group and finish once', async () => {
   const { kept, notices, dir } = setup()
   kept.call({ name: '成交', command: 'printf "價"; sleep 0.1; echo "格已更新"; sleep 2; touch stray', match: '價格' })
-  kept.call({ name: '到期', command: 'echo waiting; sleep 2; touch late', timeout: '1s' })
+  kept.call({ name: '到期', command: "trap 'exit 17' TERM; echo waiting; sleep 2; touch late", timeout: '1s' })
   kept.call({ name: '取消', command: 'touch started; sleep 2; touch cancelled' })
   const id = kept.list()[2]!.id
   expect(await until(() => existsSync(join(dir, 'started')), 1000)).toBe(true)
@@ -75,7 +75,7 @@ test('match across chunks, timeout and explicit stop each close a process group 
   const text = notices.map(n => n.text).join('\n')
   expect(text).toContain('「成交」matched')
   expect(text).toContain('價格已更新')
-  expect(text).toContain('「到期」timeout')
+  expect(text).toContain('「到期」timeout (exit code 17)')
   expect(text).toContain('waiting')
   expect(text).toContain('「取消」stopped')
   await Bun.sleep(1400)
@@ -302,3 +302,42 @@ test('a pending notice survives downtime, expired entries never launch, and anot
   make().resume()
   expect(notices).toHaveLength(2)
 })
+
+test('replacing a killed guard preserves the original command and the last exit releases the guard', async () => {
+  const { kept, dir, notices } = setup()
+  const guard = () => kept['commands']['guard']
+  expect(guard()).toBeUndefined()
+  kept.call({ name: 'replace', command: 'echo $$ >> runs; while ! test -e done; do sleep 0.1; done; kill -INT $$' })
+  expect(await until(() => existsSync(join(dir, 'runs')))).toBe(true)
+  const old = guard()!
+  old.kill('SIGKILL')
+  expect(await until(() => !!guard()?.pid && guard()?.pid !== old.pid)).toBe(true)
+  writeFileSync(join(dir, 'done'), '')
+  expect(await until(() => !guard() && notices.length === 1)).toBe(true)
+  expect(readFileSync(join(dir, 'runs'), 'utf8').trim().split('\n')).toHaveLength(1)
+  expect(notices[0].text).toContain('exit code 130')
+})
+
+test('natural exit cleans the last stage even after its shell and the first stage have exited', async () => {
+  const { kept, dir, notices } = setup()
+  const command = `true | (trap '' TERM; echo $$ > born; exec sleep 20) >/dev/null 2>&1 &
+    while ! test -e born; do sleep 0.05; done; echo $! > last; exit 7`
+  kept.call({ name: 'pipeline', command })
+  expect(await until(() => existsSync(join(dir, 'last')))).toBe(true)
+  const pid = Number(readFileSync(join(dir, 'last'), 'utf8'))
+  const gone = () => { try { process.kill(pid, 0); return false } catch { return true } }
+  await Bun.sleep(300)
+  expect(gone()).toBe(false)
+  expect(await until(gone, 6500)).toBe(true)
+  expect(await until(() => notices.length === 1)).toBe(true)
+  expect(notices[0].text).toContain('exit code 7')
+}, 10_000)
+
+test('20 consecutive starts do not reuse a retiring guard and run directly under the daemon', async () => {
+  const { kept, notices } = setup()
+  for (let i = 0; i < 20; i++) {
+    kept.call({ name: 'short', command: 'if read x; then exit 1; fi; echo "$PPID"' })
+    expect(await until(() => notices.length > i, 1500)).toBe(true)
+    expect(notices[i].text.endsWith('\n' + process.pid)).toBe(true)
+  }
+}, 10_000)

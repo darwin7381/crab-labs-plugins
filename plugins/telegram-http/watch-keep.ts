@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { chmodSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -7,6 +6,7 @@ import { writeJsonAtomic } from './atomic-json.ts'
 import { redact } from './duty-officer.ts'
 import type { AgentActivity } from './onsen-agent-rows.ts'
 import { parseWatch, Watch, WatchError } from './watch-tool.ts'
+import { WatchCommands } from './watch-keep-process.ts'
 import { conditions, timeoutSeconds, waitForWatch } from './watch-wait.ts'
 
 const MAX_RUNNING = 20, MAX_MS = 7 * 86400_000
@@ -145,31 +145,10 @@ function publicRow(w: Entry, state: AgentActivity['state']): KeptRow {
     started_at: new Date(w.started).toISOString(), last_activity_at: state === 'running' ? null : new Date().toISOString() }
 }
 
-// The pipe is the lifetime of this command, independent of the TUI. Only a
-// small environment goes with it, never the daemon's service configuration.
-function runCommand(w: Entry, cwd: string, signal: AbortSignal, output: (s: string) => void): Promise<number> {
-  const env: Record<string, string> = {}
-  for (const key of ['HOME', 'PATH', 'LANG', 'LC_ALL', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TZ'])
-    if (process.env[key]) env[key] = process.env[key]!
-  return new Promise((resolve, reject) => {
-    const p = spawn('python3', ['-I', '-S', '-B', join(import.meta.dir, 'watch-keep-command.py')],
-      { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'ignore'] })
-    const stop = () => p.stdin.end()
-    signal.addEventListener('abort', stop, { once: true })
-    p.stdin.on('error', () => {}) // already exited
-    p.once('error', reject)
-    p.once('close', code => {
-      signal.removeEventListener('abort', stop)
-      resolve(code ?? 1)
-    })
-    p.stdout.setEncoding('utf8').on('data', output)
-    p.stdin.write(JSON.stringify([w.command, w.deadline / 1000]) + '\n')
-  })
-}
-
 /** One owner (the daemon holding the state-dir lock). A completion replaces
  * its running entry with an outbox item in one atomic write. */
 export class KeptWatches {
+  private commands: WatchCommands
   private file: string
   private state: State
   private recovery: string[] = []
@@ -181,6 +160,7 @@ export class KeptWatches {
   private closed = false
 
   constructor(private d: Deps) {
+    this.commands = new WatchCommands(d.dir, d.workspace, d.warn)
     this.file = join(d.dir, 'watch-keep.json')
     const agent = d.watch.d.agent
     this.state = { agent, running: [], pending: [] }
@@ -261,7 +241,7 @@ export class KeptWatches {
       if (!w || !run || run.controller.signal.aborted) throw new WatchError('找不到這個執行中的 watch_keep id。')
       if (w.command) {
         // A crash during TERM grace must not relaunch a cancelled command.
-        // Wait for the wrapper to report the actual exit code and final output.
+        // Wait for the command to report the actual exit code and final output.
         if (w.rerun_on_restart) this.save({ ...this.state, running: this.state.running.map(row =>
           row === w ? { ...row, rerun_on_restart: false } : row) })
         clearTimeout(run.timer)
@@ -295,7 +275,10 @@ export class KeptWatches {
 
   private launch(w: Entry) {
     const controller = new AbortController(), remaining = w.deadline - Date.now()
-    const timer = setTimeout(() => this.finish(w, 'timeout', 124), remaining)
+    const timer = setTimeout(() => {
+      if (w.command) controller.abort('timeout')
+      else this.finish(w, 'timeout', 124)
+    }, remaining)
     const run = { controller, timer, output: '' }
     this.live.set(w.id, run)
     if (w.wait) {
@@ -309,7 +292,7 @@ export class KeptWatches {
       return
     }
     let matched = false
-    void runCommand(w, this.d.workspace, controller.signal, chunk => {
+    void this.commands.run(w.command!, w.deadline, controller.signal, chunk => {
       if (matched || !this.live.has(w.id)) return
       const text = run.output + chunk
       const pos = w.match && !controller.signal.aborted ? text.indexOf(w.match) : -1
@@ -322,8 +305,9 @@ export class KeptWatches {
       } else run.output = text.slice(-4096)
       this.snapshot(w, run.output)
     }).then(code => {
-      const reason = matched ? 'matched' : controller.signal.aborted ? 'stopped' : Date.now() >= w.deadline ? 'timeout' : 'exit'
-      this.finish(w, reason, code)
+      const stopped = controller.signal.aborted && controller.signal.reason !== 'timeout'
+      const expired = controller.signal.reason === 'timeout' || Date.now() >= w.deadline
+      this.finish(w, matched ? 'matched' : stopped ? 'stopped' : expired ? 'timeout' : 'exit', code)
     }, () => this.finish(w, 'error', 127))
   }
 
