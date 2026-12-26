@@ -1063,6 +1063,11 @@ export class ScreenStatus {
     const v = this.act.on && alive && !gone(p) && fresh && a?.v ? a.v : null
     return { view: composeRecord(v, alive ? parts.st : null, p, { self: this.d.agent, ...f, alive }, alive ? { hash, seen_at: look.at, facts } : null).view, hash, facts, alive }
   }
+  // The composed status can mask an idle input box behind the usage wall.
+  idleScreen(): boolean {
+    const c = this.cur
+    return !!c?.alive && this.now() - c.at < 5000 && c.parts.st.has_input_box && !c.facts.menu_open && !screenActivity(c.parts.st).busy
+  }
   /** the screen with this hash is still the one showing and this verdict is the one in use for it (a judge's own check, a moment later) */
   holds(hash: string, v: ScreenVerdict): boolean { return this.cur?.hash === hash && this.answer?.hash === hash && this.answer.v === v }
   /** for /healthz: the reader, its judge's own counts, the screen now, the verdict in use (ScreenVerdict's four fields) */

@@ -467,3 +467,54 @@ test('review6 7 a rejected interrupt wake receipt stops subsequent ticks', async
     expect(j.failed).toBe(true)
   } finally { await b.M.stop(); j.close() }
 })
+
+for (const walled of [false, true]) test('a prompt with only a user row closes after 60 quiet seconds, wall active=' + walled, async () => {
+  let wall = true
+  const b = await bench(PID, { memberState: () => wall ? 'walled' : 'idle', screenIdle: () => true,
+    usageWall: () => ({ walled: wall, clearedMs: wall ? null : Date.now() }) })
+  await b.hook('UserPromptSubmit', { prompt_id: 'before' })
+  await b.hook('StopFailure', { prompt_id: 'before', error: 'rate_limit' })
+  const prompt_id = 'notice'
+  const input = { type: 'user', sessionId: SID, promptId: prompt_id, message: { role: 'user', content: '<task-notification>done</task-notification>' } }
+  // The transcript may flush the user row on either side of the hook.
+  if (walled) appendRow(b.transcript, input)
+  const start = Date.now()
+  await b.hook('UserPromptSubmit', { source: 'task-notification', prompt_id })
+  if (!walled) appendRow(b.transcript, input)
+  const id = await b.send('peer', 'stop')
+  b.M.checkTranscript()
+  wall = walled
+  await b.M.tick(start + 59_999)
+  expect(b.M.mainPhase()).toBe('in_turn')
+  expect(b.offers).toBeEmpty()
+  await b.M.tick(Date.now() + 60_000)
+  expect(b.M.mainPhase()).toBe(wall ? 'walled' : 'idle')
+  expect(b.M.currentGen()?.prompt_id).toBeFalsy()
+  if (wall) {
+    expect(b.offers).toBeEmpty()
+    wall = false
+    await b.M.tick()
+  }
+  expect(b.offers.map(b.dids)).toEqual([[id]])
+})
+
+for (const evidence of ['thinking', 'api-request', 'assistant', 'partial', 'busy screen', 'missing user', 'other prompt', 'tool result', 'recent hook']) {
+  test('keep an open prompt with ' + evidence, async () => {
+    const prompt_id = 'slow', start = Date.now()
+    const b = await bench(PID, { memberState: () => 'idle', screenIdle: () => !['thinking', 'busy screen'].includes(evidence) })
+    await b.hook('UserPromptSubmit', { prompt_id })
+    if (evidence !== 'missing user') appendRow(b.transcript, { type: 'user', sessionId: SID,
+      promptId: evidence === 'other prompt' ? 'previous' : prompt_id,
+      message: { role: 'user', content: evidence === 'tool result' ? [{ type: 'tool_result' }] : 'question' } })
+    if (evidence === 'api-request' || evidence === 'thinking') appendRow(b.transcript, { type: 'api-request', querySource: 'repl_main_thread' })
+    if (evidence === 'assistant') appendRow(b.transcript, { type: 'assistant', sessionId: SID, promptId: prompt_id })
+    if (evidence === 'partial') appendFileSync(b.transcript, '{"type":"api-request"')
+    b.M.checkTranscript()
+    if (evidence === 'recent hook') {
+      setSystemTime(start + 50_000)
+      try { await b.hook('PreToolUse', { prompt_id, sub: true }) } finally { setSystemTime() }
+    }
+    await b.M.tick(start + 90_000)
+    expect(b.M.currentGen()).toMatchObject({ state: 'in_turn', prompt_id })
+  })
+}

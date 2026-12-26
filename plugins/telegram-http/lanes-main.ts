@@ -22,7 +22,7 @@
  */
 import { COUNTDOWN_MAX_MINUTES, countdownEnabled, type Countdown } from './lanes-countdown.ts'
 import { alertKinds, callKinds, canWait, deadlineWindowStart, idleDelay, personOrHalt, renderGroups, sameMatter, waitForStop, waitLimit, wakeCounts, type Handoff, type WakeCounts } from './lanes-attention.ts'
-import { checkMainTool, endedDuringRestart, turnAppend, turnMark } from './lanes-turn-transcript.ts'
+import { checkMainTool, endedDuringRestart, onlyPrompt, turnAppend, turnMark } from './lanes-turn-transcript.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
 import type { Selection } from './lanes-queries.ts'
 import type { Journal, Row } from './lanes-state.ts'
@@ -159,6 +159,7 @@ export type MainEnv = {
    *  state through the screen judge, its detail's walled / compacting as states of their own). It is the one answer to 「can the main take an item now」
    *  (canTake: 'idle', which takes in idle with background and interrupted). null: no status record here (Onsen step 3 off): M2's phase answers */
   memberState?: () => string | null
+  screenIdle?: () => boolean
   /** WO-181 (Chiron): the unread mentions of this agent in Onsen (onsen-mentions.ts), fetched when a delivery is about to go to the main, as one block that
    *  rides with the digest (the same place, the same go); resolves null: none, or Onsen did not answer in time. Returns null at once when switched off
    *  (nothing is awaited: the delivery goes exactly as without it). Never wakes the main by itself */
@@ -2236,6 +2237,15 @@ export function createMain(E: MainEnv) {
     // blocker is the record's own (the observation names who takes it, and the wall its until): no stuck alarm is sent for it
     const m = member()
     const wall = wallDelivery(g)
+    if (g?.state === 'in_turn' && g.prompt_id && !g.tool_open && !g.stop_held && !g.item_restart &&
+        now - (lastEventAt.get(g.id) ?? now) >= 60_000 && E.screenIdle?.() &&
+        onlyPrompt(g.turn_mark, g.transcript_path, g.session_id, g.prompt_id)) {
+      // No model request ran. Return any bound work without recording a successful Stop.
+      tellClosed(settle(g, unfinished(unsettled(g, g.prompt_id)), 'no_request').capped)
+      setTurn(g, wall.active ? 'walled' : 'idle', { prompt_id: null, tool_open: null, stopped_prompt: null })
+      await pump()
+      return
+    }
     const held = m === 'waiting' || wall.active || !!(g && E.modelRefused?.(g.session_id))
     if (E.taskChecks && g?.state === 'idle' && !g.item_restart && !g.item_restart_retry && !held && now >= nextTaskScan && E.taskChecks.idle(g.session_id)) {
       nextTaskScan = now + 30_000

@@ -30,6 +30,26 @@ export function endedDuringRestart(mark: Mark | null, path: string, session: str
   } catch { return false } finally { if (fd !== undefined) closeSync(fd) }
 }
 
+// UserPromptSubmit can arrive just before or just after the user row is flushed.
+// Require that exact input at EOF. Even a partial next record rules out recovery.
+export function onlyPrompt(mark: Mark | null, path: string, session: string, prompt: string): boolean {
+  if (!mark || mark.path !== path) return false
+  let fd: number | undefined
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK)
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || mark.ino != null && stat.ino !== mark.ino || stat.size < mark.size) return false
+    const last = linesBack(fd, stat.size, Math.max(0, stat.size - 256 * 1024)).next().value
+    if (!last || last.next !== stat.size) return false
+    const row = JSON.parse(last.text), end = turnMark(path)
+    const content = row.message?.content
+    if (row.querySource && row.querySource !== 'repl_main_thread' || isInterruption(row) || row.toolUseResult ||
+        Array.isArray(content) && content.some(b => b.type === 'tool_result')) return false
+    return row.type === 'user' && row.sessionId === session && row.promptId === prompt && !row.isSidechain && !row.agentId &&
+      end?.ino === stat.ino && end.size === stat.size
+  } catch { return false } finally { if (fd !== undefined) closeSync(fd) }
+}
+
 const TOOL_TAIL_BYTES = 1024 * 1024
 type ToolCheck = 'main' | 'missing_id' | 'no_transcript' | 'unreadable' | 'not_found'
 

@@ -209,3 +209,14 @@ describe('doing.since is when the current doing began (Chiron 04:01Z item 2)', (
     expect(lane({ thinking_since: '2026-11-26T03:54:40.000Z' })).toEqual({ kind: 'thinking', tool: null, since: '2026-11-26T03:54:40.000Z' })
   })
 })
+
+test('idle screen evidence excludes esc to interrupt even if the registry is idle', () => {
+  const { s } = reader(() => null, () => prog('idle'))
+  expect(s.idleScreen()).toBe(false)
+  for (const text of [IDLE, ESC, THINKING, TOOL, COMPACT, NOBOX]) {
+    s.sample(text, 'claude')
+    expect(s.idleScreen()).toBe(text === IDLE)
+  }
+  s.sample(IDLE, 'zsh')
+  expect(s.idleScreen()).toBe(false)
+})

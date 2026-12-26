@@ -3843,3 +3843,14 @@ test('take resolves seen for delivered reply and pushed mail Items only, even wi
     expect(r.deliveries.options('adam.mail.1', 'eve', 'seen')).toHaveProperty('error')
   }
 })
+
+test('a bound Call whose prompt never ran returns to Onsen without a false completion', async () => {
+  const r = await mainRig(), row = r.f.add('unstarted', 'call', { from: 'eve', call_id: '731' })
+  r.env.screenIdle = () => true
+  await r.bind(row)
+  writeFileSync(join(r.dir, 'main.jsonl'), JSON.stringify({ type: 'user', sessionId: r.sid, promptId: 'turn' }) + '\n')
+  await r.m.tick(Date.now() + 60_000)
+  await r.sync()
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'cut'])
+  expect(r.m.mainPhase()).toBe('idle')
+})

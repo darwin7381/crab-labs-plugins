@@ -4799,6 +4799,7 @@ if (Lanes.LANES_ON) {
       sendOpsAlert(message, 'lanes-state')
     },
     // WO-157 (Chiron 13:46Z): the one state source: the status record computed now (what goes to Onsen; WO-169: currentStatus()); null = no status here
+    screenIdle: () => screenStatus?.idleScreen() === true,
     mainStatus: () => onsenStatusCompute ? onsenStatusCompute() : null,
     registry,
     dmPerson,                                                             // 1.58.13: a DM thread's title names the person on that account

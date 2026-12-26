@@ -189,6 +189,7 @@ export interface LanesDeps {
    *  此刻 line, the same-matter gate, the Esc wrap-up (and, in server.ts, the wake rows' member_state); null = no status here (Onsen step 3 off): the
    *  old path decides */
   mainStatus?: () => { state: string; detail?: Record<string, unknown> } | null
+  screenIdle?: MainEnv['screenIdle']
   peerDelivery?: MainEnv['peerDelivery']
   deliveryWarning?: () => string
   registry?: MainEnv['registry']
@@ -681,6 +682,7 @@ function mainEnv() {
     woke: mainWoke,                                                                 // WO-128 (item 9): one main_wake row per wake (switch on)
     mailbox: async (): Promise<string> => deferDecisionsOn() ? mailboxContext() : '',   // WO-128 (item 4): what waits in the mailbox, when the main gets its context back
     bound: mainTookItems,                                                           // lanes-golive (C3): the main has it: a scheduler run's start receipt                                                         // 002w (D): one receipt per scheduler run, the main included                                                         // 002w (D): the main's own completion of a scheduler run
+    screenIdle: D.screenIdle,
     memberState: memberNow,                                                         // WO-177 一: 「can the main take an item now」 is the status record's (decideWake's member)
   }
 }
