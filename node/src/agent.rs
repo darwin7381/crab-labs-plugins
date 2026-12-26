@@ -246,6 +246,15 @@ struct Item {
     from_owner: bool,
 }
 
+/// What the usage-wall keeper's state file says about this agent.
+#[derive(Clone)]
+struct Keeper {
+    in_wall: bool,
+    /// When it cleared, and when the account last refused, in milliseconds.
+    cleared: Option<i64>,
+    last_wall: Option<i64>,
+}
+
 /// One message of the running turn, as the end-of-turn checks need it (lanes-main.ts `aidItem`, lanes.ts `eventObligations`).
 #[derive(Clone)]
 struct TurnItem {
@@ -357,6 +366,8 @@ struct Agent {
     owed_hold: Option<String>,
     /// A hook event of the running turn's prompt was seen by this process.
     turn_watched: bool,
+    keeper: Option<Keeper>,
+    keeper_read_at: i64,
     stream_no: u64,
     hooks: u64,
     delivered: u64,
@@ -368,7 +379,7 @@ pub async fn spawn(name: String, store: Store, deps: Deps) -> Res<Handle> {
     let mut a = Agent {
         name, store, deps, tx: tx.clone(), status, phase: Phase::Unknown, since: now_ms(), session: None, main_pid: None, turn: None, turn_since: 0, turn_worked: false,
         turn_replies: Vec::new(), last_turn: None, tool_open: None, tool_since: 0, queued: VecDeque::new(), waiting: Vec::new(), finished: Default::default(), offered: Vec::new(), offer_no: 0,
-        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), stream_peers: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), direct: Vec::new(), turn_items: Vec::new(), turn_outputs: Vec::new(), turn_calls: VecDeque::new(), prev_turn_since: None, carried: (Vec::new(), Vec::new()), owed_hold: None, turn_watched: false, stream_no: 0, hooks: 0, delivered: 0,
+        stalled: false, waking: false, probed: false, bound: Vec::new(), streams: HashMap::new(), stream_peers: HashMap::new(), quiet: HashMap::new(), wall_since: None, wall_refused_at: 0, wall_refused: std::collections::HashSet::new(), direct: Vec::new(), turn_items: Vec::new(), turn_outputs: Vec::new(), turn_calls: VecDeque::new(), prev_turn_since: None, carried: (Vec::new(), Vec::new()), owed_hold: None, turn_watched: false, keeper: None, keeper_read_at: 0, stream_no: 0, hooks: 0, delivered: 0,
     };
     a.reload().await?;
     a.publish();
@@ -1006,6 +1017,9 @@ impl Agent {
             if !in_turn && !self.wall_allows(w.r.from_owner || w.row.kind == "message", Some(&w.row.id)) {
                 continue;
             }
+            if in_turn && self.wall_since.is_some() && self.wall_refused.contains(&w.row.id) {
+                continue;
+            }
             let size = w.r.body.encode_utf16().count().min(BODY_MAX) + 400;
             if !ids.is_empty() && size > room {
                 break;
@@ -1382,19 +1396,56 @@ impl Agent {
         wall_allows(self.wall_since.is_some(), onsen_item.is_some_and(|id| self.wall_refused.contains(id)), person, now_ms() - self.wall_refused_at)
     }
 
-    /// The keeper (`usage_wall.py`) writes `~/.claude/usage-wall/<tmux key>.json`. Its word that the wall cleared after this
-    /// process's last refusal ends the wall here. The file is believed only while fresh and while `<dir>/OFF` is absent.
-    fn keeper_cleared(&self) -> bool {
-        let Some(tmux) = &self.deps.tmux else { return false };
-        let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/usage-wall");
-        if dir.join("OFF").exists() {
-            return false;
+    /// The keeper (`usage_wall.py`) decides whether the account is inside a usage wall and writes it to
+    /// `~/.claude/usage-wall/<key>.json`; this reads it as the per-agent daemon does (usage-wall.ts `readWallState`): only a
+    /// file with an episode, updated under 180 s ago (and not from the future), while `<dir>/OFF` is absent; the file
+    /// named after the tmux session first, else the freshest one that names this agent. Read at most every 5 s.
+    fn keeper_state(&mut self) -> Option<Keeper> {
+        let now = now_ms();
+        if now - self.keeper_read_at < 5_000 {
+            return self.keeper.clone();
         }
-        let key: String = tmux.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
-        let Some(row) = std::fs::read_to_string(dir.join(format!("{key}.json"))).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return false };
-        let at = |field: &str| row[field].as_str().and_then(crate::render::parse_iso);
-        let fresh = at("updated_at").is_some_and(|t| now_ms() - t < WALL_FILE_FRESH_MS);
-        fresh && row["walled"] == false && at("cleared_at").is_some_and(|t| t >= self.wall_refused_at)
+        self.keeper_read_at = now;
+        self.keeper = (|| {
+            let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/usage-wall");
+            if dir.join("OFF").exists() {
+                return None;
+            }
+            let at = |row: &Value, field: &str| row[field].as_str().and_then(crate::render::parse_iso);
+            let read = |path: &std::path::Path| -> Option<(i64, Value)> {
+                let row: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+                let updated = at(&row, "updated_at")?;
+                let fresh = now - updated < WALL_FILE_FRESH_MS && updated - now < WALL_FILE_FRESH_MS;
+                (fresh && row["episode"].as_str().is_some_and(|e| !e.is_empty())).then_some((updated, row))
+            };
+            let mut found: Option<(i64, Value)> = None;
+            if let Some(tmux) = &self.deps.tmux {
+                let key: String = tmux.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
+                found = read(&dir.join(format!("{key}.json"))).filter(|(_, row)| row["tmux"].as_str() == Some(tmux.as_str()));
+            }
+            if found.is_none() {
+                for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !name.ends_with(".json") || name.starts_with('.') || name.contains(".held-") {
+                        continue;
+                    }
+                    if let Some((updated, row)) = read(&entry.path()) {
+                        if row["agent"].as_str() == Some(self.name.as_str()) && found.as_ref().is_none_or(|(best, _)| updated > *best) {
+                            found = Some((updated, row));
+                        }
+                    }
+                }
+            }
+            let (_, row) = found?;
+            let in_wall = row["in_wall"] == true;
+            let (transcript, hook) = (at(&row, "last_transcript_wall"), at(&row, "last_wall_at"));
+            let last_wall = match (in_wall, transcript, hook) {
+                (true, Some(t), Some(h)) => Some(t.max(h)),
+                _ => transcript.or(hook),
+            };
+            Some(Keeper { in_wall, cleared: at(&row, "cleared_at"), last_wall })
+        })();
+        self.keeper.clone()
     }
 
     /// The connection an item belongs on: the conversation's, or the one for colleagues and programs when the agent has it.
@@ -1432,10 +1483,20 @@ impl Agent {
         // Each item goes on its own connection and on no other. The tag the model sees names the connection: a message
         // of the person's pushed on the colleagues' connection would arrive as a colleague's. One whose connection is
         // not there stays where it is; it goes in at the next turn's boundary, or here when the connection is back.
-        if self.wall_since.is_some() && self.keeper_cleared() {
-            self.wall_since = None;
-            self.wall_refused.clear();
-            tracing::info!("{}: the usage wall is over (the keeper says so)", self.name);
+        // The keeper's word counts both ways (lanes-main.ts `wallDelivery`): a wall it reports is a wall here even before
+        // this process is refused, and its clear after this process's last refusal ends the wall here.
+        if let Some(k) = self.keeper_state() {
+            if k.in_wall {
+                if self.wall_since.is_none() {
+                    self.wall_since = Some(now_ms());
+                    tracing::warn!("{}: inside a usage wall (the keeper says so)", self.name);
+                }
+                self.wall_refused_at = self.wall_refused_at.max(k.last_wall.unwrap_or(0));
+            } else if self.wall_since.is_some() && k.cleared.is_some_and(|at| at >= self.wall_refused_at) {
+                self.wall_since = None;
+                self.wall_refused.clear();
+                tracing::info!("{}: the usage wall is over (the keeper says so)", self.name);
+            }
         }
         let item = match self.queued.iter().position(|i| self.ready(self.side(&i.meta)).is_some() && self.wall_allows(i.from_owner, i.claim.as_ref().map(|c| c.item.as_str()))) {
             Some(at) => self.queued.remove(at),
