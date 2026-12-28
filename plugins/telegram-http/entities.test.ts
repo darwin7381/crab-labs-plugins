@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { expandHiddenEntities, clearCommand } from './entities.ts'
+import { expandHiddenEntities, clearCommand, commandBySyntax } from './entities.ts'
 
 describe('expandHiddenEntities', () => {
   test('no entities → unchanged', () => {
@@ -107,4 +107,15 @@ test('/clear takes no words: a sentence that starts with it is the person\'s mes
   for (const t of ['/clear', ' /clear \n', '/CLEAR', '/clear@Sonn_Claude_bot']) expect(clearCommand(t)).toBe(true)
   for (const t of ['/clear 之類的明明有幾個是強制最高等級指令\n\n你之前是怎麼拆功能的', '/clear\n另外一件事', '/clear now', '/clearall', '/model claude-fable-5-2', 'clear', ''])
     expect(clearCommand(t)).toBe(false)
+})
+
+
+test('a command is the whole text, or a command with an argument that parses; a sentence that starts with one is a message', () => {
+  const yes = ['/clear', '/status', '/restart', '/kill_stuck', '/sigint', '/compact', '/model', '/model claude-fable-5-2', '/model opus', '/model sonnet[1m]',
+    '/MODEL@Sonn_Claude_bot claude-opus-5-6', '/effort high', '/effort auto', '/resume', '/resume 2', '/resume 875f76b9-c2db-447f-9ba7-860f78f30e8e',
+    '/main', '/main renew', '/input /clear', '/input 任何字\n第二行', '/lanes list', '/lanes close 3', '/roam mini', '/nosuch x']
+  const no = ['/clear 之類的明明有幾個是強制最高等級指令', '/restart 這個功能又壞了', '/status 是什麼意思？', '/stop 不要再做了', '/compact 重點放在帳務',
+    '/model 也是', '/model 換成 opus 好嗎', '/model opus please', '/effort 高', '/effort high 一點', '/resume 剛剛那一段', '/main 是誰', 'model opus', '']
+  for (const t of yes) expect([t, commandBySyntax(t)]).toEqual([t, true])
+  for (const t of no) expect([t, commandBySyntax(t)]).toEqual([t, false])
 })

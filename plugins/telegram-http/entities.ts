@@ -32,11 +32,31 @@ export function telegramCommand(text: string): { name: string; target?: string; 
   return { name, target: head[2], text: name + trimmed.slice(head[0].length) }
 }
 
-/** /clear takes no words. 「/clear 之類的明明有幾個是…」 is a sentence that starts with the word, not the command (Joey TG 11156,
- *  12-29: that sentence cleared the main and its text never reached it). With anything after it, it goes on as the person's message */
-export function clearCommand(text: string): boolean {
+/** The owner's rule (12-29, Joey TG 11156: 「/clear 之類的明明有幾個是…」 cleared Sonn's main and the sentence never reached it): a person's
+ *  text is a command only when the whole text is the command, or the command takes an argument and the argument parses. A sentence that
+ *  starts with a command's word is the person's message and goes on to the session as written.
+ *   - no argument, ever: BARE_ONLY (the text must be the command alone, or command@bot)
+ *   - one argument of a known shape: ARGUMENT (bare is a command too: /model and /resume open their pickers, /main prints its usage)
+ *   - anything after it is its own business (/input <keys for the pane>, /lanes <its subcommands>, a roamer's /roam): not judged here */
+const BARE_ONLY: ReadonlySet<string> = new Set(['/clear', '/agents', '/mcp', '/help', '/init', '/compact', '/codexgate', '/sigint', '/stop', '/cancel',
+  '/restart', '/kill-stuck', '/kill_stuck', '/status', '/start', '/resume_list', '/sessions', '/list', '/resume_previous', '/roam_status', '/whoami'])
+const ARGUMENT: Readonly<Record<string, RegExp>> = {
+  '/model': /^[A-Za-z0-9][A-Za-z0-9._:[\]-]*$/,          // one model id or alias: claude-fable-5-2, opus, sonnet[1m]
+  '/effort': /^[A-Za-z]+$/,                              // one level: low, medium, high, xhigh, max, auto
+  '/resume': /^[A-Za-z0-9][A-Za-z0-9._:-]*$/,            // a number of /resume_list, a session id, a session name
+  '/main': /^renew$/i,
+}
+export function commandBySyntax(text: string): boolean {
   const c = telegramCommand(text)
-  return c?.name === '/clear' && c.text === '/clear'
+  if (!c) return false
+  const args = c.text.slice(c.name.length).trim()
+  if (!args) return true
+  if (BARE_ONLY.has(c.name)) return false
+  const shape = ARGUMENT[c.name]
+  return shape ? shape.test(args) : true
+}
+export function clearCommand(text: string): boolean {
+  return telegramCommand(text)?.name === '/clear' && commandBySyntax(text)
 }
 
 export function expandHiddenEntities(text: string, entities?: readonly InboundEntity[]): string {

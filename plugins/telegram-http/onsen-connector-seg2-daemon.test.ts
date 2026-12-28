@@ -276,6 +276,22 @@ test('5. a page message "/status" (via web, kind text) is a command too; "/nosuc
   expect(queuedTag(k, '2006').notif.params.content).toBe('/nosuch x')
 })
 
+// 12-29 20:49:37Z (Joey TG 11156): this sentence ran as /clear on Sonn's main and its text never reached the conversation
+test('5b. a sentence that starts with /clear is the person\'s message: no clear, no reply Action, the whole text goes on to the session', async () => {
+  const text = '/clear 之類的明明有幾個是強制最高等級指令\n\n你之前是怎麼拆功能的竟敢漏掉層級？'
+  const asked = made('k', x => x.options?.[0]?.id === 'line').length, replies = said().filter(b => String(b.body).includes('/clear')).length
+  const r = await hand(k, cmd(2057, text), 57)
+  expect(r.json.handled_here).toBeUndefined()
+  expect(await until(() => !!queuedTag(k, '2057'), 8000)).toBe(true)
+  expect(queuedTag(k, '2057').notif.params.content).toBe(text)
+  await sleep(1500)
+  expect(made('k', x => x.options?.[0]?.id === 'line')).toHaveLength(asked)
+  expect(said().filter(b => String(b.body).includes('/clear'))).toHaveLength(replies)
+  const sentence = await hand(k, cmd(2058, '/status 是什麼意思？'), 58)
+  expect(sentence.json.handled_here).toBeUndefined()
+  expect(await until(() => !!queuedTag(k, '2058'), 8000)).toBe(true)
+})
+
 test('6. a person\'s message in a thread: the tag\'s topic / topic_name as the message carried them, the router\'s topic Onsen\'s thread; reply(topic=<the tag\'s>) lands in that thread; a thread Onsen refuses is dropped', async () => {
   const cid = onsen.conv(String(JOEY))
   onsen.threads.push({ who: 'k', cid, thread: '301', name: '整理月報', state: 'open', client_thread: '7001', history: [] })

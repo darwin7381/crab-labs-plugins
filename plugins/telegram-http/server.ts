@@ -115,7 +115,7 @@ import { startStartupPickerWatchdog, handleStartupPickerCallback, capturePane, d
 import { inChat, serviceJson, warnSend } from './outbound-log.ts'
 import { serviceFetch } from './service-http.ts'
 import { checkVersion, versionInfo, versionLine } from './version-check.ts'
-import { clearCommand, expandHiddenEntities, telegramCommand } from './entities.ts'
+import { clearCommand, commandBySyntax, expandHiddenEntities, telegramCommand } from './entities.ts'
 import { FORWARDERS, bearerIdentity, cachedCredentialFile, claimedIdentity, loadTable, readCredentialFile, readOwnCredential, resolveInbound, verdictMeta, type Verdict } from './mesh-identity.ts'
 import { BASELINE_AFTER, GUARD_UNSUPPORTED, guardRejected, type PeerGuard, OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, mailboxQuote, recipientNote, switchOn, type HandResult, type PullItem } from './onsen-inbox.ts'
 import * as Onsen from './onsen-client.ts'
@@ -737,7 +737,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
   via?: string, item?: ItemRef, commandId?: string, sender?: string): Promise<boolean> {
   const command = telegramCommand(text)
   if (!command) return false
-  if (command.name === '/clear' && !clearCommand(text)) return false   // Joey TG 11156: a sentence that starts with /clear is his message
+  if (!commandBySyntax(text)) return false                                // Joey TG 11156: a sentence that starts with a command's word is his message
   if (item?.kind === 'message' && !personMessage(item)) return false
   const where = await authorizedCommandChat(chat, sender, command)
   if (!where) return false
