@@ -4808,7 +4808,7 @@ if (Lanes.LANES_ON) {
     openWorkStop,
     watchLine: () => watchTool.sessionLine(),
     modelRefused: sid => !!watchWork.mainRefusal(sid),
-    restartNote, sessionRegistered, clearQuiet: () => watchStarts.quiet,
+    restartNote, sessionRegistered, clearQuiet: () => watchStarts.quiet, clearRelease: () => watchStarts.release(),
     crawlHint: command => crawlHints.afterBash(command, () => Object.keys(loadInboxRegistry())),
     ...(onsen && MAIL_ONSEN ? {
       peekMail: (id: number) => peekOwnMail(id, agent, path => onsen.request('GET', path)),

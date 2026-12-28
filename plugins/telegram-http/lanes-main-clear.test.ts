@@ -22,6 +22,7 @@ function bench() {
     agent: 'test', journal, memberState: () => 'idle', pidAlive: () => true, streamOpen: () => true,
     sessionRegistered: (...args) => { starts.register(...args) },
     clearQuiet: () => starts.quiet,
+    clearRelease: () => starts.release(),
     offer: async n => { sent.push(n.params); return true },
     mailboxForDigest: async () => ({ lines: [mailbox], cards: [1] }),
     info: box => ({ text: ['〔車道摘要〕', ...box!.lines].join('\n'), fields: { cards: box!.cards } }),
@@ -141,6 +142,76 @@ test('person /clear: nothing for 60 s, then his next message goes in alone, and 
   }
   expect(seen.sort()).toEqual(['另一位使用者', '同事轉交', '清除前的原文', '積著的交接'].sort())
   for (const id of [handoff, held, peer, other]) expect(journal.get('msg', id)?.state).toBe('done')
+})
+
+// Nestor 12-29: 20:34:15Z Joey wrote while a turn ran (never read), 20:34:39Z /clear, then nothing reached the new conversation for
+// 2 min 14 s, until he wrote again. What he wrote before the clear and nobody read is his next message.
+test('person /clear: a message of his that the cleared turn never read goes into the new conversation at once, alone', async () => {
+  const { add, m, clear, hook, sent, journal, starts, pid } = bench()
+  const read = add('joey', '清除前讀過的')
+  const old = m.currentGen()!.session_id
+  journal.write('msg', read, 'bound', { gen: String(pid), prompt_id: 'old', received: 'stop' })
+  const unread = add('joey', '回合中傳的、沒被讀到')
+  const later = add('joey', '回合中又傳一則')
+  const handoff = add('handoff', '積著的交接')
+  const peer = add('peer', '同事的呼叫')
+  await Bun.sleep(0)
+  expect(sent).toHaveLength(0)                                                // the main is in its turn: none of them was read
+  starts.request(pid, old, 'joey', Date.now(), '23682')
+  await clear()
+  await Bun.sleep(0)
+  // he writes nothing more: the unread one is there within the same tick, alone
+  expect(starts.quiet).toBe(false)
+  expect(sent).toHaveLength(1)
+  expect(sent[0].content).toBe('回合中傳的、沒被讀到')
+  expect(sent[0].meta.did).toBe(unread)
+  await hook('UserPromptSubmit', { dids: [unread] })
+  expect((await hook('PostToolUse', { tool_name: 'Read' })).additionalContext).toBeUndefined()   // nothing from before rides his turn
+  await hook('Stop', { phase: 'final' })
+  // his second unread message, alone as well, before anything a program left
+  await m.pump(); await Bun.sleep(10)
+  expect(sent).toHaveLength(2)
+  expect(sent[1].content).toBe('回合中又傳一則')
+  await hook('UserPromptSubmit', { prompt_id: 'p2', dids: [later] })
+  await hook('Stop', { prompt_id: 'p2', phase: 'final' })
+  // then what waited, one delivery each, the one the cleared turn had read without the interrupted line
+  const seen: string[] = []
+  for (let i = 0; i < 3; i++) {
+    await m.pump(); await Bun.sleep(10)
+    expect(sent).toHaveLength(3 + i)
+    const d = sent[2 + i]
+    expect(d.meta.did.split(',')).toHaveLength(1)
+    expect(d.content).not.toContain('做到一半')
+    seen.push(d.content)
+    await hook('UserPromptSubmit', { prompt_id: 'q' + i, dids: [d.meta.did] })
+    await hook('Stop', { prompt_id: 'q' + i, phase: 'final' })
+  }
+  expect(seen.sort()).toEqual(['同事的呼叫', '清除前讀過的', '積著的交接'].sort())
+  for (const id of [read, unread, later, handoff, peer]) expect(journal.get('msg', id)?.state).toBe('done')
+})
+
+// right after the clear, a program's item and his message arrive together: his goes in first and alone (the bench main is idle)
+test('person /clear: his message and a program item arriving together after the clear: his goes in alone, the other follows', async () => {
+  const { add, m, clear, hook, sent, starts, pid } = bench()
+  const old = m.currentGen()!.session_id
+  starts.request(pid, old, 'joey', Date.now(), '90048')
+  await clear()
+  const before = add('peer', '清完才到的程式進件')
+  await Bun.sleep(0)
+  expect(sent).toHaveLength(0)
+  expect(starts.personArrived('joey', '90050')).toBe(true)
+  const after = add('peer', '跟他那一則同時到的')
+  const mine = add('joey', '他的那一則')
+  await Bun.sleep(0)
+  expect(sent).toHaveLength(1)
+  expect(sent[0].content).toBe('他的那一則')
+  expect(sent[0].meta.did).toBe(mine)
+  await hook('UserPromptSubmit', { dids: [mine] })
+  await hook('Stop', { phase: 'final' })
+  await m.pump(); await Bun.sleep(10)
+  expect(sent.length).toBeGreaterThanOrEqual(2)
+  expect(sent[1].meta.did.split(',')).toHaveLength(1)
+  expect([before, after]).toContain(sent[1].meta.did)
 })
 
 test('person /clear: the review of replies sent before the cut is not handed to the new conversation', async () => {

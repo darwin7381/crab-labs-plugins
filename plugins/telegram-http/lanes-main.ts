@@ -110,6 +110,8 @@ export type MainEnv = {
   watchLine?: () => Promise<string>
   modelRefused?: (sessionId: string) => boolean
   clearQuiet?: () => boolean
+  /** a person's message the cleared conversation never read is that person's next message: it ends the pause */
+  clearRelease?: () => void
   sessionRegistered?: (pid: number, sid: string, source: string | null, at: string, before?: string) => void
   restartNote?: (pid: number, sid: string) => string
   crawlHint?: (command: unknown) => string
@@ -722,27 +724,32 @@ export function createMain(E: MainEnv) {
   //    middle of it). The review of replies sent before the cut is closed: it exists to pick the old conversation up.
   //    A batched item keeps its own rhythm once the person's turn is over (it rides, as always).
   const CLEAR_FIRST_WAIT_MS = Math.max(0, num('LANES_CLEAR_FIRST_WAIT_S', 10)) * 1000
-  const soloAfterClear = (r: Row): boolean => !!r.pre_clear && r.reason !== 'batched'
+  const soloAfterClear = (r: Row): boolean => (!!r.pre_clear && r.reason !== 'batched') || !!r.clear_next
+  // A person's message that was waiting at the /clear and that the cleared conversation never read (never offered, never in a turn: no
+  // cut) is not "what waited from before": it is that person's next message (Nestor 12-29 20:34:15Z: sent while a turn ran, cleared
+  // 24 s later, and nothing moved for 2 min 14 s until he wrote again). It goes in at once, alone, like one written after the clear:
+  // `clear_next` (the item), set when the clear's session registers. One turn each, in their order.
+  const unreadPerson = (r: Row, g: Row): boolean => r.state === 'queued' && r.kind === 'joey' && !r.cut_at && !r.pre_clear && forGen(r, g)
   function clearGate(g: Row | null | undefined = currentGen()): 'quiet' | 'first' | null {
     if (!g?.clear_person || g.clear_person !== g.session_id) return null
     if (E.clearQuiet?.()) return 'quiet'
     if (!g.clear_released) {
       const at = new Date().toISOString()
       for (const r of items(r => !!r.review_ids && r.state === 'queued')) finishReview(r.event)
-      for (const r of items(r => r.state === 'queued' && r.kind !== 'digest' && forGen(r, g)))
+      for (const r of items(r => r.state === 'queued' && r.kind !== 'digest' && forGen(r, g) && r.clear_next !== g.session_id))
         J().write('msg', r.id, 'queued', { pre_clear: g.session_id, pre_clear_at: at, ...(r.reason === 'interrupted' ? { reason: null } : {}) })
       J().write('main', g.id, g.state, { clear_released: Date.now() })
     }
     const lead = g.clear_lead ? J().get('msg', g.clear_lead) : null
     // the person's message is on its way from intake to this queue (0.1 s on the fleet), in the queue, or in its turn
-    const waiting = g.clear_lead ? !!lead && lead.state !== 'done'
-      : items(r => r.state === 'queued' && r.kind === 'joey' && !r.pre_clear && forGen(r, g)).length > 0 || Date.now() - Number(g.clear_released) < CLEAR_FIRST_WAIT_MS
+    const own = () => items(r => r.state === 'queued' && r.kind === 'joey' && !r.pre_clear && forGen(r, g)).length > 0
+    const waiting = g.clear_lead ? (!!lead && lead.state !== 'done') || own() : own() || Date.now() - Number(g.clear_released) < CLEAR_FIRST_WAIT_MS
     if (waiting) return 'first'
     J().write('main', g.id, g.state, { clear_person: null, clear_lead: null, clear_released: null })
     return null
   }
   /** an item that waited from before the person's /clear stays out of every delivery but its own */
-  const heldByClear = (r: Row, g: Row): boolean => !!r.pre_clear && (soloAfterClear(r) || clearGate(g) === 'first')
+  const heldByClear = (r: Row, g: Row): boolean => soloAfterClear(r) || (!!r.pre_clear && clearGate(g) === 'first')
   function clearLead(g: Row, rows: Row[]): void {
     const lead = g.clear_person === g.session_id && !g.clear_lead ? rows.find(r => r.kind === 'joey' && !r.pre_clear) : undefined
     if (lead) J().write('main', g.id, g.state, { clear_lead: lead.id })
@@ -2132,8 +2139,13 @@ export function createMain(E: MainEnv) {
       undelivered_since: previous?.undelivered_since ?? null, undelivered_notice: previous?.undelivered_notice ?? null })
     if (registered) E.sessionRegistered?.(pid, sid, b.source ?? null, registered.session_started_at, before)
     // the registration tells whose clear it was (watch-starts: a person's /clear pauses the main until that person's next message)
-    if (registered && b.source === 'clear' && before !== sid && E.clearQuiet?.())
+    if (registered && b.source === 'clear' && before !== sid && E.clearQuiet?.()) {
       J().write('main', id, registered.state, { clear_person: sid, clear_released: null, clear_lead: null })
+      // what the person wrote before the /clear and the cleared conversation never read is the person's next message: no pause to wait out
+      const next = items(r => unreadPerson(r, registered))
+      for (const r of next) J().write('msg', r.id, 'queued', { clear_next: sid })
+      if (next.length) E.clearRelease?.()
+    }
     cur = id
     retireStaleTaskChecks(sid)
     registryGap = null

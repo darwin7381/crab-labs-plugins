@@ -53,6 +53,11 @@ export class WatchStarts {
     this.save({ ...this.state, quiet })
   }
 
+  /** The person's own message was already waiting, unread, when the clear took effect: it is the next message. */
+  release(): void {
+    if (this.state?.quiet) this.save({ ...this.state, quiet: undefined })
+  }
+
   personArrived(by: string, message: string): boolean {
     const quiet = this.state?.quiet
     if (!this.state || !quiet || by !== quiet.by || message === quiet.message) return false
