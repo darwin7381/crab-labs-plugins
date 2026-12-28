@@ -119,3 +119,13 @@ test('a command is the whole text, or a command with an argument that parses; a 
   for (const t of yes) expect([t, commandBySyntax(t)]).toEqual([t, true])
   for (const t of no) expect([t, commandBySyntax(t)]).toEqual([t, false])
 })
+
+// the release check of 1.59.72 (Sonn, 12-29): every command of the fleet's menu is still a command; these four are messages
+test('1.59.72: the fleet\'s commands stay commands; a path and three sentences are messages', () => {
+  const commands = ['/model opus', '/model', '/effort high', '/effort', '/input 一段字', '/resume 3', '/resume', '/resume_list', '/resume_previous', '/sessions',
+    '/main renew', '/lanes', '/status', '/stop', '/sigint', '/cancel', '/restart', '/kill_stuck', '/compact', '/clear', '/clear@Sonn_Claude_bot', '/start', '/help']
+  const messages = ['/clear 之類的明明有幾個是強制最高等級指令\n\n你之前是怎麼拆功能的', '/stop 一下那個', '/Users/btai/x 這個檔案', '/restart 之後記得…']
+  for (const t of commands) expect([t, commandBySyntax(t)]).toEqual([t, true])
+  for (const t of messages) expect([t, commandBySyntax(t)]).toEqual([t, false])
+  expect(clearCommand('/clear@Sonn_Claude_bot')).toBe(true)
+})
