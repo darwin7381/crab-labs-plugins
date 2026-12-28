@@ -115,7 +115,7 @@ import { startStartupPickerWatchdog, handleStartupPickerCallback, capturePane, d
 import { inChat, serviceJson, warnSend } from './outbound-log.ts'
 import { serviceFetch } from './service-http.ts'
 import { checkVersion, versionInfo, versionLine } from './version-check.ts'
-import { expandHiddenEntities, telegramCommand } from './entities.ts'
+import { clearCommand, expandHiddenEntities, telegramCommand } from './entities.ts'
 import { FORWARDERS, bearerIdentity, cachedCredentialFile, claimedIdentity, loadTable, readCredentialFile, readOwnCredential, resolveInbound, verdictMeta, type Verdict } from './mesh-identity.ts'
 import { BASELINE_AFTER, GUARD_UNSUPPORTED, guardRejected, type PeerGuard, OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, mailboxQuote, recipientNote, switchOn, type HandResult, type PullItem } from './onsen-inbox.ts'
 import * as Onsen from './onsen-client.ts'
@@ -737,6 +737,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
   via?: string, item?: ItemRef, commandId?: string, sender?: string): Promise<boolean> {
   const command = telegramCommand(text)
   if (!command) return false
+  if (command.name === '/clear' && !clearCommand(text)) return false   // Joey TG 11156: a sentence that starts with /clear is his message
   if (item?.kind === 'message' && !personMessage(item)) return false
   const where = await authorizedCommandChat(chat, sender, command)
   if (!where) return false
@@ -4638,7 +4639,7 @@ function restartNote(pid: number, sid: string): string {
 }
 const lanesAgent = process.env.LANES_AGENT ?? INBOX_SELF
 const watchHistory = new WatchHistory(), watchSince = new Since()
-const watchStarts = new WatchStarts(STATE_DIR)
+const watchStarts = new WatchStarts(STATE_DIR, join(process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes'), 'person-clear.json'))
 function sessionRegistered(pid: number, sid: string, source: string | null, at: string, before?: string) {
   if (source === 'compact') heapSpikes.event('compact')
   const previous = watchStarts.register(pid, sid, source, at, before)
@@ -5528,7 +5529,7 @@ async function personArrived(it: { peer_message_id?: string | null; sender?: str
     log('info', `onsen inbound: person_message ${p.message_id} (${shown}) received from the inbox`)
     // A taken message returned after a cut can revisit intake. Only a new message
     // from the person who cleared can release the queue, never the replay.
-    if (watchStarts.quiet && !author && !inboundStore.isDone(key) && (!it.item || personMessage(it.item)) && telegramCommand(String(p.text ?? ''))?.name !== '/clear') {
+    if (watchStarts.quiet && !author && !inboundStore.isDone(key) && (!it.item || personMessage(it.item)) && !clearCommand(String(p.text ?? ''))) {
       released = watchStarts.personArrived(sender || (c.user_id ? 'tg:' + c.user_id : ''), String(p.message_id))
     }
     // WO-197 segment 2 (CONTRACT §7d 「指令」; sonn's ruling 7): a connector runs a person's slash command itself (the bridge's kind command, or a page

@@ -621,6 +621,7 @@ export function createMain(E: MainEnv) {
     const params = { ...((notif.params ?? {}) as Record<string, unknown>) }
     params.meta = { ...metaOf(notif), did: id }
     const g = currentGen()
+    clearGate(g)                                                            // what waited before a person's /clear is marked before this one joins the queue
     // A take Item returns through Onsen after reassignment. Its original event is also
     // the source of the plan after a restart. Never infer urgency from the forwarded text.
     const attention: Handoff | undefined = o.event && J().get('event', o.event)?.obligations?.find(
@@ -706,10 +707,45 @@ export function createMain(E: MainEnv) {
   const accountCutLabel = (): string => quotaTextAllowed(E.agent) ? '（用量上限）' : ''
   /** an item that was in an interrupted turn: Chiron's line goes in front of it each time it reaches the main (cut_at, set when the turn was cut) */
   function cutText(r: Row, text: string): string {
-    if (!r.cut_at) return text
+    if (!r.cut_at || (r.pre_clear_at && String(r.cut_at) <= String(r.pre_clear_at))) return text   // cut before a person's /clear: the new conversation never had it
     const label = r.cut_by === 'gen_end' ? '（對話結束）' : accountFailure(r.cut_by) ? accountCutLabel() : null
     const line = label !== null ? `〔這一則你做到一半被打斷了${label}：先看已經做了什麼，接著做沒做完的；已經送出去的回覆和已經做完的動作不要重做。〕` : INTERRUPTED_LINE
     return `${line}\n${text}`
+  }
+  // A person's /clear starts the conversation clean (Joey TG 9023, 9032, 9927, 11140; 12-29: Nestor's and Sonn's first turn after a
+  // /clear was one bundle of everything that had waited, and the person's own message came after it).
+  //  - `clear_person` (the gen): this session began with a person's /clear and that person's first message is not finished yet.
+  //    While it stands only the person's own new messages reach the main: first nothing (E.clearQuiet, until the person's next
+  //    message), then that message alone, with nothing riding it and nothing from before pulled into its turn.
+  //  - `pre_clear` (an item): it was already waiting when that message came. Nothing is dropped: each goes after it, in the usual
+  //    order, as its own delivery (never riding, never pulled), without the interrupted line (the new conversation was not in the
+  //    middle of it). The review of replies sent before the cut is closed: it exists to pick the old conversation up.
+  //    A batched item keeps its own rhythm once the person's turn is over (it rides, as always).
+  const CLEAR_FIRST_WAIT_MS = Math.max(0, num('LANES_CLEAR_FIRST_WAIT_S', 10)) * 1000
+  const soloAfterClear = (r: Row): boolean => !!r.pre_clear && r.reason !== 'batched'
+  function clearGate(g: Row | null | undefined = currentGen()): 'quiet' | 'first' | null {
+    if (!g?.clear_person || g.clear_person !== g.session_id) return null
+    if (E.clearQuiet?.()) return 'quiet'
+    if (!g.clear_released) {
+      const at = new Date().toISOString()
+      for (const r of items(r => !!r.review_ids && r.state === 'queued')) finishReview(r.event)
+      for (const r of items(r => r.state === 'queued' && r.kind !== 'digest' && forGen(r, g)))
+        J().write('msg', r.id, 'queued', { pre_clear: g.session_id, pre_clear_at: at, ...(r.reason === 'interrupted' ? { reason: null } : {}) })
+      J().write('main', g.id, g.state, { clear_released: Date.now() })
+    }
+    const lead = g.clear_lead ? J().get('msg', g.clear_lead) : null
+    // the person's message is on its way from intake to this queue (0.1 s on the fleet), in the queue, or in its turn
+    const waiting = g.clear_lead ? !!lead && lead.state !== 'done'
+      : items(r => r.state === 'queued' && r.kind === 'joey' && !r.pre_clear && forGen(r, g)).length > 0 || Date.now() - Number(g.clear_released) < CLEAR_FIRST_WAIT_MS
+    if (waiting) return 'first'
+    J().write('main', g.id, g.state, { clear_person: null, clear_lead: null, clear_released: null })
+    return null
+  }
+  /** an item that waited from before the person's /clear stays out of every delivery but its own */
+  const heldByClear = (r: Row, g: Row): boolean => !!r.pre_clear && (soloAfterClear(r) || clearGate(g) === 'first')
+  function clearLead(g: Row, rows: Row[]): void {
+    const lead = g.clear_person === g.session_id && !g.clear_lead ? rows.find(r => r.kind === 'joey' && !r.pre_clear) : undefined
+    if (lead) J().write('main', g.id, g.state, { clear_lead: lead.id })
   }
   // A /clear changes the session, not the process. Consume its one omission only on a
   // successful write or pull, never on an empty pass or a disconnected stream.
@@ -933,6 +969,7 @@ export function createMain(E: MainEnv) {
   async function offerNext(): Promise<void> {
     const g = currentGen()
     if (!g || Date.now() < offersHeldUntil) return
+    clearGate(g)                                                            // its own writes come before this pass reads the gen
     // A keeper clear can wake the walled gen. Drive its limit menu first (002k G16a).
     const wall = wallDelivery(g)
     const probe = wall.probe
@@ -962,15 +999,17 @@ export function createMain(E: MainEnv) {
     // 2a936a7 tried only the oldest, so a mesh item behind a closed inbox stream held every later one, Joey's Telegram messages included.
     const cut: CutTurn | undefined = g.cut_turn
     const localResume = () => !takingItems() && !E.itemReceiver?.()?.mode.checking
-    const resume = cut && localResume() && g.resume_sent !== cut.at && (probe || !wall.active) && Date.now() >= (cut.retry_at ?? 0)
+    const first = () => clearGate(g) === 'first'
+    const resume = cut && !first() && localResume() && g.resume_sent !== cut.at && (probe || !wall.active) && Date.now() >= (cut.retry_at ?? 0)
     // A person's successful turn can end M2's episode while an earlier cut still waits in M1.
     // The keeper timestamps clears to whole seconds, as in statusChanged.
     const releasedCut = (r: Row) => accountFailure(r.cut_by) && (personNow(r, g)
       || wall.clear != null && wall.clear >= Math.floor(Date.parse(r.cut_at ?? r.ts) / 1000) * 1000)
     const candidates = () => {
-      const ready = items(r => queuedForOffer(r, g) && eligible(r))
+      const alone = first()                                                 // a person's /clear: that person's own new message, before anything else
+      const ready = items(r => queuedForOffer(r, g) && eligible(r) && (!alone || (r.kind === 'joey' && !r.pre_clear)))
       // Keep the existing leads first. A process-cut item rides one, or leads if none can be written.
-      return ready.filter(r => (!heldCut(r) || releasedCut(r)) && !r.onsen_items?.some((ref: ItemRef) => ref.reason === 'cut_person'))
+      return ready.filter(r => (!heldCut(r) || releasedCut(r)) && (soloAfterClear(r) || !r.onsen_items?.some((ref: ItemRef) => ref.reason === 'cut_person')))
         .concat(ready.filter(r => heldCut(r) && r.cut_by === 'gen_end'))
         .sort((a, b) => Number(b === alarm) - Number(a === alarm) || Number(isResume(a)) - Number(isResume(b))) // a waiting resume rides a deliverable row before it leads
     }
@@ -1009,6 +1048,9 @@ export function createMain(E: MainEnv) {
             (wall.clear != null && accountFailure(r.reason)))) return false
         return forGen(r, g) && eligible(r)
       })
+      // after a person's /clear: that person's message goes in alone, and what waited from before goes one at a time
+      const alone = first() || soloAfterClear(it)
+      riders = alone ? [] : riders.filter(r => !heldByClear(r, g))
       const batchedHandback = riders.find(r => !r.attention && handback(r))
       if (it !== alarm) riders = riders.filter(r => r.attention || !handback(r) || r === batchedHandback)
       let group = [it, ...riders]
@@ -1041,10 +1083,10 @@ export function createMain(E: MainEnv) {
       }
       riders = group.filter(r => r !== it)
       const wake = it.attention || it.kind === 'handoff' ? Date.now() : null
-      const dg = wall.active && !probe ? null : attachInfo(mb, wake)
+      const dg = (wall.active && !probe) || alone ? null : attachInfo(mb, wake)
       const ids = [it.id, ...riders.map(r => r.id), ...(dg ? [dg.id] : [])]
       const p = (it.notif?.params ?? {}) as Record<string, any>
-      const line = carryResume(g, [it, ...riders])
+      const line = first() ? undefined : carryResume(g, [it, ...riders])
       const parts = renderGroups(group, (r, merged) => r === it
         ? merged ?? cutText(it, deliveryText(it, String(p.content ?? '')))
         : cutText(r, renderItem(r, merged)), groupBody)
@@ -1091,6 +1133,7 @@ export function createMain(E: MainEnv) {
           if (times && wake != null) wakeTimes = [...wakeTimes.filter(t => t > wake - 3600_000), wake]
         }
         finishFirst(session)
+        clearLead(now, [it])
         mentionsReached(dg)                                                                     // WO-181: in its session now: the mentions it carried are read
         J().write('wake', it.id, 'wake', { reason: `main ${probe ? 'walled: its probe' : 'idle'} (gen ${g.id}); offered ${it.kind}${dg ? ' with the digest' : ''}${riders.length ? `, ${riders.length} item(s) riding` : ''}` })
         for (const r of riders) J().write('wake', r.id, 'wake', { reason: `${r.reason}: rides the offer of ${it.id} (gen ${g.id})` })
@@ -1160,7 +1203,7 @@ export function createMain(E: MainEnv) {
 
   /** bind queued owed items (and the riding information) to the running prompt: what a busy main pulls at a boundary. `mb` (WO-181): the unread mentions
    *  fetched for it (pullable() first said there is something to pull) */
-  const queuedForPull = (r: Row, g: Row, closing = false): boolean => !E.clearQuiet?.() && r.state === 'queued' && !inFlight.has(r.id) && !r.task_checks && owed(r) &&
+  const queuedForPull = (r: Row, g: Row, closing = false): boolean => !E.clearQuiet?.() && r.state === 'queued' && !heldByClear(r, g) && !inFlight.has(r.id) && !r.task_checks && owed(r) &&
     (alarm?.state === 'queued' ? !heldForCountdown(r) : closing || !waitForStop(r.attention)) &&
     forGen(r, g) && !waitsRetry(r)
   const pullable = (g: Row, closing = false): boolean => items(r => queuedForPull(r, g, closing)).length > 0
@@ -1225,7 +1268,7 @@ export function createMain(E: MainEnv) {
     }
     if (stopped || J().failed || !got.length) return []
     carryResume(g, got, prompt)
-    const dg = only || wallDelivery(g).active ? null : attachInfo(mb)
+    const dg = only || wallDelivery(g).active || clearGate(g) === 'first' ? null : attachInfo(mb)
     const all = dg ? [...got, dg] : got
     const at = new Date().toISOString()                                                           // WO-201: bound_at, what "output after it" is measured from
     const bindings = all.map(r => ({ id:r.id, fields:{ gen:g.id, prompt_id:prompt, via_pull:true, bound_at:at,
@@ -1234,6 +1277,7 @@ export function createMain(E: MainEnv) {
     const ids = got.map(r=>r.id)
     const bind = (bound:Row[]) => {
       finishFirst(g.session_id)
+      clearLead(g, got)
       if (closing) setTurn(g, 'in_turn', { stop_held: true })
       delivered(ids)
       received = bindClaims(got,prompt,g.session_id)
@@ -2087,6 +2131,9 @@ export function createMain(E: MainEnv) {
       resume_items: previous?.resume_items ?? (J().get('main', id)?.resume_items ? null : undefined),
       undelivered_since: previous?.undelivered_since ?? null, undelivered_notice: previous?.undelivered_notice ?? null })
     if (registered) E.sessionRegistered?.(pid, sid, b.source ?? null, registered.session_started_at, before)
+    // the registration tells whose clear it was (watch-starts: a person's /clear pauses the main until that person's next message)
+    if (registered && b.source === 'clear' && before !== sid && E.clearQuiet?.())
+      J().write('main', id, registered.state, { clear_person: sid, clear_released: null, clear_lead: null })
     cur = id
     retireStaleTaskChecks(sid)
     registryGap = null

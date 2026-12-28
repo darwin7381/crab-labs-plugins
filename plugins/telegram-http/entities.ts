@@ -32,6 +32,13 @@ export function telegramCommand(text: string): { name: string; target?: string; 
   return { name, target: head[2], text: name + trimmed.slice(head[0].length) }
 }
 
+/** /clear takes no words. 「/clear 之類的明明有幾個是…」 is a sentence that starts with the word, not the command (Joey TG 11156,
+ *  12-29: that sentence cleared the main and its text never reached it). With anything after it, it goes on as the person's message */
+export function clearCommand(text: string): boolean {
+  const c = telegramCommand(text)
+  return c?.name === '/clear' && c.text === '/clear'
+}
+
 export function expandHiddenEntities(text: string, entities?: readonly InboundEntity[]): string {
   if (!text || !entities?.length) return text
   const hidden = entities

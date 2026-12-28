@@ -1,5 +1,5 @@
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
 import { fileId } from './background-agent-history.ts'
 
@@ -11,7 +11,10 @@ type State = { pid: number; pending: Pending | null; registration: Registration 
 export class WatchStarts {
   private file: string
   private state: State | null = null
-  constructor(dir: string) {
+  /** `marker`: <workspace>/.lanes/person-clear.json. A person's /clear writes it before the command is typed, so the SessionStart
+   *  re-anchor hook (~/.claude/hooks/reanchor_hook.py) of the new session knows this clear is the person's and puts nothing back
+   *  (Joey TG 9032: 「clear 只是不要載入預設附帶」). An agent's own clear (self_control) and a failed /clear remove it */
+  constructor(dir: string, private marker?: string) {
     this.file = join(dir, 'watch-session-start.json')
     try { this.state = JSON.parse(readFileSync(this.file, 'utf8')) } catch { /* first registration */ }
   }
@@ -25,7 +28,17 @@ export class WatchStarts {
     if (!fileId(before) || !by || !(pid > 0)) return
     const pending = { session_id_before: before, by, at: new Date(now).toISOString(), personMessage }
     this.save({ ...this.state, pid, pending, registration: this.state?.registration ?? null })
-    return () => { if (this.state?.pending === pending) this.save({ ...this.state, pending: null }) }
+    this.mark(personMessage ? { by, at: pending.at, session_id_before: before } : null)
+    return () => { if (this.state?.pending === pending) { this.save({ ...this.state, pending: null }); this.mark(null) } }
+  }
+
+  private mark(m: { by: string; at: string; session_id_before: string } | null) {
+    if (!this.marker) return
+    try {
+      if (!m) { rmSync(this.marker, { force: true }); return }
+      mkdirSync(dirname(this.marker), { recursive: true })
+      writeJsonAtomic(this.marker, m)
+    } catch { /* the marker must not hold a control command */ }
   }
 
   get quiet(): boolean { return !!this.state?.quiet }

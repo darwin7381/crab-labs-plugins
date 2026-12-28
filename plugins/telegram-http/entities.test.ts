@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { expandHiddenEntities } from './entities.ts'
+import { expandHiddenEntities, clearCommand } from './entities.ts'
 
 describe('expandHiddenEntities', () => {
   test('no entities → unchanged', () => {
@@ -100,4 +100,11 @@ describe('expandHiddenEntities', () => {
       ]),
     ).toBe('[a](https://a.example) b [c](https://c.example)')
   })
+})
+
+// 12-29 (Joey TG 11156): 「/clear 之類的明明有幾個是強制最高等級指令…」 cleared Sonn's main and the sentence never reached it
+test('/clear takes no words: a sentence that starts with it is the person\'s message', () => {
+  for (const t of ['/clear', ' /clear \n', '/CLEAR', '/clear@Sonn_Claude_bot']) expect(clearCommand(t)).toBe(true)
+  for (const t of ['/clear 之類的明明有幾個是強制最高等級指令\n\n你之前是怎麼拆功能的', '/clear\n另外一件事', '/clear now', '/clearall', '/model claude-fable-5-2', 'clear', ''])
+    expect(clearCommand(t)).toBe(false)
 })
