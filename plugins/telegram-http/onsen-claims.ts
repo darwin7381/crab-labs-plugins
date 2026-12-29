@@ -38,6 +38,7 @@ type Spool = Pick<OnsenClient, 'recordItemReport' | 'recordCall' | 'recordDetach
 
 /** The spool owns retries. Only its acknowledgement can retire a terminal claim. */
 export class Claims implements ClaimStore {
+  private journal?: Journal
   private rows: Record<string, Claim> = Object.create(null)
   private done: Done[] = []
   private mainCalls = new Map<string, MainCall>()
@@ -79,6 +80,7 @@ export class Claims implements ClaimStore {
 
   /** Older claim ledgers omitted message_id. The original delivery recorded its Item and message ids together, in album order. */
   restoreMessageIds(journal: Journal): void {
+    this.journal = journal
     const missing = new Set(this.held().filter(id => this.rows[id]!.conversation && !this.rows[id]!.message_id))
     const count = missing.size
     if (!count) return
@@ -298,6 +300,24 @@ export class Claims implements ClaimStore {
       if (this.rows[id]?.claim_id === row.claim_id) this.report(id, applied || !control ? 'completed' : 'not_applied')
     }
     void verified.then(finish, () => finish(false))
+  }
+  // A reply can outlive the turn and the process. Check the delivery of
+  // this offer, never a preceding version of the same Item.
+  private answered(id: string, row: Claim): boolean {
+    if (row.replies?.length) return true
+    if (!this.journal) return false
+    for (const msg of this.journal.deliveries(id)) {
+      if (!['reply','mailbox_check','mailbox_decide','mailbox_reply','send_to_agent'].includes(msg.handled_by)) continue
+      if (msg.onsen_items?.some((r: ItemRef) => r.onsen_item_id === id &&
+          (row.offer_version == null || r.onsen_version === row.offer_version))) return true
+    }
+    return false
+  }
+  cutBackground(session: string): void {
+    for (const id of this.held()) {
+      const row = this.rows[id]!
+      if (!row.target && row.last_outcome === 'background' && localSession(row) === session) this.report(id, 'cut')
+    }
   }
   cutUnfinished(inReview?: ReadonlySet<string>): void {
     for (const id of this.held()) {
@@ -560,6 +580,10 @@ export class Claims implements ClaimStore {
       outcome = 'completed'
       fields = {}
     }
+    if ((outcome === 'cut' || outcome === 'cut_person' || outcome === 'stopped') && !row.target && this.answered(id, row)) {
+      outcome = 'completed'
+      fields = { response_message_ids: row.replies ?? [] }
+    }
     if (outcome === 'cut' && row.awaitingReceipt) return false
     const awaitingReceipt = outcome === 'completed' && expectReceipt && this.missingReceipt(id)
     if (awaitingReceipt) outcome = 'owed'
@@ -677,7 +701,13 @@ export class Claims implements ClaimStore {
   /** A member-wide record can also establish that a stopped main departed. A transcript watcher speaks only for its own UUID. */
   statusRecord(session: string | null, member: string, background: (session: string) => number | null, settleMs: number, memberRecord = false): void {
     for (const [id, row] of Object.entries(this.rows)) {
-      if (!row.in_session_at || !row.stop || !this.owns(id)) continue
+      if (!row.in_session_at || !this.owns(id)) continue
+      if (memberRecord && !row.target && row.last_outcome === 'background' &&
+          (member === 'offline' || (session && session !== localSession(row)))) {
+        this.report(id, 'cut')
+        continue
+      }
+      if (!row.stop) continue
       if (memberRecord && !row.target && (member === 'offline' || (session && session !== localSession(row)))) {
         this.complete(id, row)
         continue
@@ -685,7 +715,7 @@ export class Claims implements ClaimStore {
       if (!session || localSession(row) !== session || ['busy', 'stuck', 'compacting'].includes(member) || this.now() < row.stop.at + settleMs) continue
       const count = background(session)
       if (count == null) continue
-      if (count > 0) this.report(id, 'background')
+      if (count > 0 && (row.target || !this.answered(id, row))) this.report(id, 'background')
       else this.complete(id, row)
       delete row.stop
       this.save()

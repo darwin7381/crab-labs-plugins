@@ -1370,7 +1370,7 @@ export function createMain(E: MainEnv) {
     return typeof r.handled_by === 'string' && !!r.handled_by && r.handled_by !== 'react'
   }
   function restoreCutReplies(boot: number, receiver: boolean): void {
-    const pending = (r: Row) => (r.state === 'queued' || receiver && !!r.onsen_items && r.state === 'bound') && targeted(r)
+    const pending = (r: Row) => r.state === 'queued' && !(receiver && r.onsen_items?.length) && targeted(r)
     // The pid-less record remembers the one-time trace without rewriting any retired message.
     if (J().get('main', UNREGISTERED)?.legacy_cuts_skipped) return groupReplies(items(pending))
     let skipped = 0
@@ -1388,8 +1388,10 @@ export function createMain(E: MainEnv) {
       J().write('main', UNREGISTERED, 'gone', { legacy_cuts_skipped: skipped })
     }
   }
-  function unfinished(rs: Row[]): Row[] {
-    groupReplies(rs.filter(r => r.state === 'bound' && targeted(r)))
+  function unfinished(rs: Row[], cut = true): Row[] {
+    // Held Items have an authoritative claim. Completing a handled one
+    // and creating a second handoff for it would ask twice.
+    groupReplies(rs.filter(r => r.state === 'bound' && targeted(r) && !(cut && r.onsen_items?.length && E.itemReceiver?.())))
     return rs.filter(r => r.state !== 'grouped')
   }
   function replyPreview(r: Row): string {
@@ -1582,7 +1584,7 @@ export function createMain(E: MainEnv) {
     const { now, parked, closed } = failure
     const rs = unsettled(g, p)
     const held: Row[] = []
-    for (const r of unfinished(rs)) {
+    for (const r of unfinished(rs, false)) {
       const notify = r.state === 'bound' && r.onsen_items?.some(thirdFailure)
       if (endClaim(r, g, 'error')) {
         if (notify) failure.retrying.push(r)
@@ -1685,6 +1687,7 @@ export function createMain(E: MainEnv) {
   }
   function endGen(g: Row, why: EndReason): void {
     if (g.state === 'gone') return
+    E.itemReceiver?.()?.claims.cutBackground?.(g.session_id)
     // Count the original bindings for bareCut, then group replies once across the whole process cut.
     const rs = unsettled(g)
     const cutFact = why !== 'asked' && g.prompt_id && (g.state === 'in_turn' || (g.state === 'walled' && !g.cut_turn))
@@ -2067,7 +2070,7 @@ export function createMain(E: MainEnv) {
         const back = unsettled(g, p)
         const wall = E.usageWall?.(Date.parse(String(g.wall_since ?? '')) || 0)
         const refusedProbe = takingItems() && back.some(r => r.onsen_items && r.keeper_probe)
-        for (const r of unfinished(back)) {
+        for (const r of unfinished(back, false)) {
           if (r.onsen_items) {
             if (r.state === 'bound' && r.kind === 'joey') E.blocked?.(r, wall?.resets_at ?? null)
             endClaim(r, g, r.keeper_probe ? 'usage_limit_probe' : 'usage_limit', { retry_after: wall?.resets_at ?? null })
@@ -2106,6 +2109,7 @@ export function createMain(E: MainEnv) {
         // `clear` and `resume` ("Session switched via interactive /resume", typed or the daemon's) are a switch inside the process; every other reason
         // (logout, prompt_input_exit, other) is the process ending, and the gen ends at once, as before
         if (SESSION_SWITCH.has(String(b.reason ?? ''))) {
+          E.itemReceiver?.()?.claims.cutBackground?.(g.session_id)
           tellClosed(cutSession(g, g.prompt_id))
           if (g.prompt_id || g.interrupted_prompt) setTurn(g, 'starting', { session_ended: true, prompt_id: null,
             tool_open: null, stopped_prompt: null, interrupted_prompt: null, ended_by: 'interrupted' })
@@ -2156,6 +2160,7 @@ export function createMain(E: MainEnv) {
     // journal's open turn may have ended while no daemon listened, and the main's re-registration (a startup) ends it as before (lanes-open-work-stop)
     const goesOn = !!same && same.state === 'in_turn' && !!same.prompt_id && same.session_id === sid && (b.source === 'compact' || ((b.source === 'startup' || b.source == null) && Number(same.pid) === pid && seenPrompts.has(String(same.prompt_id))))
     // another session in the same process while a turn was open (a /clear, a /resume): the turn is over; its items are settled as at a gen's end
+    if (same && same.session_id !== sid) E.itemReceiver?.()?.claims.cutBackground?.(same.session_id)
     const capped = same ? cutSession(same, same.state === 'in_turn' && !goesOn ? same.prompt_id : undefined) : []
     if (same && !goesOn) cursors.delete(same)
     const id = String(pid)

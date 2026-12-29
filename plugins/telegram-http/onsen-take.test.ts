@@ -3874,3 +3874,88 @@ test('take resolves seen for delivered reply and pushed mail Items only, even wi
     expect(r.deliveries.options('adam.mail.1', 'eve', 'seen')).toHaveProperty('error')
   }
 })
+
+for (const edge of ['boot','clear','compact','exit','background','stopped-clear','stopped-exit']) {
+  test('answered at cut: ' + edge + ' retires only the answered Item', async () => {
+    const r = await mainRig()
+    r.claims.restoreMessageIds(r.journal)
+    let live = r.receiver
+    const sent = r.f.add('sent','message',{ message_id:'91' })
+    const unpaid = r.f.add('unpaid','message',{ message_id:'92' })
+    const done = await r.bind(sent)
+    const remains = r.enqueue(unpaid)
+    await r.hook('PostToolUse')
+    await r.sync()
+    expect(r.outcomes(unpaid.id)).toEqual(['in_session'])
+    if (edge==='boot' || edge==='compact' || edge==='stopped-exit') {
+      r.journal.write('msg',done,'bound',{handled_by: 'reply'})
+    } else r.claims.reply('turn','conv','99',r.sid,'91')
+    r.journal.write('msg',remains,'bound',{handled_by:'react'})
+    if (edge==='background') {
+      await r.hook('Stop',{phase:'final'})
+      r.f.advance(REGISTRY_SETTLE_MS+1)
+      r.status('idle',1)
+    } else {
+      if (edge.startsWith('stopped-')) {
+        // Simulate an old daemon that already recorded a background claim.
+        await r.hook('Stop',{phase:'final'})
+        for (const row of [sent,unpaid]) r.claims.report(row.id,'background')
+        await r.sync()
+      }
+      if (edge==='boot') {
+        const c = new Claims(r.file,r.client,()=>{},()=>{},r.f.now)
+        c.restoreMessageIds(r.journal)
+        live = new ItemReceiver(r.mode,c,()=>{})
+        clean.push(()=>c.stop())
+        r.client.watchItemReports(l=>c.replay(l),(...a)=>c.acknowledged(...a))
+        c.cutUnfinished()
+        c.cutUnfinished()
+        c.stop()
+      } else if (edge.endsWith('exit')) await r.hook('SessionEnd',{reason:'other'})
+      else await r.hook('SessionStart',{source:edge==='compact'?'compact':'clear',session_id:crypto.randomUUID()})
+    }
+    await r.sync()
+    expect(r.outcomes(sent.id).filter(e=>e==='completed')).toHaveLength(1)
+    expect(r.outcomes(sent.id)).not.toContain('cut')
+    if (!['boot','compact','stopped-exit'].includes(edge)) expect(sent.response_message_ids).toEqual(['99'])
+    expect(r.outcomes(unpaid.id).at(-1)).toBe(edge==='background'?'background':'cut')
+    expect(r.m.items(x=>x.review_ids?.includes(done))).toEqual([])
+    expect(JSON.stringify(r.offers.slice(1))).not.toContain('sent')
+    if (edge!=='background') {
+      expect(sent.state).toBe('completed')
+      expect(unpaid.state).toBe('waiting')
+      const next=await live.receive([itemRef(sent),itemRef(unpaid)])
+      expect([...next.given]).toEqual([unpaid.id])
+    }
+  })
+}
+
+test('answered at cut: a real command reaches an already answered message', async () => {
+  const r = await mainRig(), sent = r.f.add('sent','message',{message_id:'91'})
+  await r.bind(sent)
+  r.claims.reply('turn','conv','99',r.sid,'91')
+  r.m.markEnd('asked',{from:sent.from,message_id:'command'},true)
+  await r.hook('SessionEnd',{reason:'clear'})
+  await r.sync()
+  expect(r.outcomes(sent.id)).toEqual(['in_session','completed'])
+  expect(sent.response_message_ids).toEqual(['99'])
+})
+
+test('answered at cut: the main boot path retires handled deliveries without a review', async () => {
+  const r = await mainRig()
+  const old = r.f.add('old','message',{message_id:'31'})
+  const id = await r.bind(old)
+  r.journal.write('msg',id,'bound',{handled_by:'reply'})
+  const c = new Claims(r.file,r.client,()=>{},()=>{},r.f.now)
+  clean.push(()=>c.stop())
+  c.restoreMessageIds(r.journal)
+  r.client.watchItemReports(l=>c.replay(l),(...args)=>c.acknowledged(...args))
+  const live = new ItemReceiver(r.mode,c,()=>{})
+  const started = createMain({...r.env,itemReceiver:()=>live})
+  started.initMain()
+  c.cutUnfinished()
+  await r.sync()
+  expect(r.outcomes(old.id)).toEqual(['in_session','completed'])
+  expect(started.items(x=>x.review_ids?.includes(id))).toEqual([])
+  await started.stop()
+})
