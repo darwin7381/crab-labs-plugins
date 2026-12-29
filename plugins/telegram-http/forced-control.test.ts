@@ -11,7 +11,7 @@ const control = await import('./channel-bot-control.ts?forced-tier')
 if (old === undefined) delete process.env.CHANNEL_BOT_TMUX_SESSION
 else process.env.CHANNEL_BOT_TMUX_SESSION = old
 
-for (const prior of ['/compact', '/model opus']) test('/clear overtakes unfinished ' + prior, async () => {
+for (const prior of ['/compact', '/model opus', '/model claude-sonnet-5-6']) test('/clear overtakes unfinished ' + prior, async () => {
   const root = mkdtempSync(join(tmpdir(), 'force-'))
   const transcript = join(root, 'main.jsonl'), manifest = join(root, 'manifest.json')
   writeFileSync(transcript, '')
@@ -23,20 +23,28 @@ for (const prior of ['/compact', '/model opus']) test('/clear overtakes unfinish
   let visibleAnsi = idle, sessionId = 'main'
   const fake = {
     async look() {
-      const visible = stripAnsi(visibleAnsi)
-      return {cmd:'2.1.332',path:root,inMode:false,paneId:'%7',visible,visibleAnsi,text:visible}
+      const snapshot = visibleAnsi
+      const visible = stripAnsi(snapshot)
+      return {cmd:'2.1.332',path:root,inMode:false,paneId:'%7',visible,visibleAnsi:snapshot,text:visible}
     },
     async sendKeys(id:string, ...keys:string[]) {
       expect(id).toBe('%7')
       hits.push(...keys)
       if (keys[0] === prior) {
-        if (prior.startsWith('/model')) visibleAnsi=confirm
+        if (prior === '/model opus') visibleAnsi=confirm
         started.resolve()
       } else if (keys[0] === 'Escape') visibleAnsi=idle
       else if (keys[0] === '/clear') sessionId = 'fresh'
     },
   }
   const ctl = control.configureMainModel(() => ({pid:101,sessionId,transcript}),fake as unknown as MainPaneBinding,manifest,e=>{throw e},async()=>{throw Error('stale restart')})
+  if (prior.endsWith('5-6')) {
+    const look = ctl.preempt.bind(ctl)
+    ctl.preempt = async () => {
+      await look()
+      visibleAnsi = confirm.replaceAll('Opus 5','Sonnet 5.6')
+    }
+  }
   Object.assign((ctl as any).io, {verifyMs:750,tries:1,scope:undefined})
   const send = (cmd:string) => control.forwardSharedTuiSlash(cmd,pane,async s=>{logs.push(s)})
   try {

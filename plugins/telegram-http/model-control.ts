@@ -195,6 +195,7 @@ const failureReason = (result: string) => result.replace(/^(?:沒送：(?:畫面
 export class MainModelControl {
   private closing?: { pane: string; work: Promise<'ok' | 'stuck' | 'synchronized'> }
   private stoppedPane?: string
+  private overtaken?: { command: string; main: ModelMain; id: string }
   private submitted?: { command: string; main: ModelMain; id: string }
   private turn = 0
   private switched?: { pid: number; model: ObservedModel } // this control's own confirmed switch
@@ -297,13 +298,26 @@ export class MainModelControl {
   async preempt(): Promise<void> {
     const turn = ++this.turn
     const prior = this.submitted
+    this.overtaken = undefined
     this.submitted = undefined
     if (!prior) return
     const pane = await this.pane(prior.main)
     if (turn !== this.turn || !pane || pane.id !== prior.id) return
     if (this.ownsConfirmation(prior.command, pane) || (prior.command === '/compact' && pane.kind === 'busy')) {
       await this.io.key(pane.id, 'Escape')
+    } else {
+      this.overtaken = prior
     }
+  }
+
+  // A switch can draw its dialog between preemption and the next capture.
+  // Consume ownership once, without pressing on a different registration.
+  private lateConfirmation(bound: BoundPane): boolean {
+    const prior = this.overtaken
+    if (!prior || prior.id !== bound.pane.id || !sameTarget(prior.main, bound) ||
+        !this.ownsConfirmation(prior.command, bound.pane)) return false
+    this.overtaken = undefined
+    return true
   }
 
   private ownsConfirmation(command: string, p: Pane): boolean {
@@ -518,6 +532,10 @@ export class MainModelControl {
         const p = bound.pane
         description = p.description
         if (p.kind === 'synchronized') return SYNC_INPUT
+        if (command === '/clear' && this.lateConfirmation(next)) {
+          await this.io.key(next.pane.id, 'Escape')
+          continue
+        }
         const previous = immediate && attempt?.queue
         if (previous && p.queued === command && sameTarget(previous.main, bound) &&
             !previous.sentNow && previous.check() === 'ours') {
@@ -586,6 +604,10 @@ export class MainModelControl {
         const same = now.sessionId === submittedMain.sessionId && now.transcript === submittedMain.transcript
         // Same proof as clearedSince, without waiting for the empty local-command-stdout.
         if (command === '/clear' && now.sessionId !== submittedMain.sessionId) return '✅ 主對話已清除'
+        if (command === '/clear' && this.lateConfirmation(next)) {
+          await this.io.key(next.pane.id, 'Escape')
+          continue
+        }
         description = live.description
         if (model !== null) {
           if (same && live.modelToast && freshToast(bound.pane.text, live.text, live.modelToast, command)) {
