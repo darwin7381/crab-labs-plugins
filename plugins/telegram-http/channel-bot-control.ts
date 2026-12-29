@@ -1486,6 +1486,9 @@ export async function forwardSharedTuiSlash(
     try {
       if (cmd === '/clear' && hooks?.command) markDeliberateRestart(hooks.command, true)
       await tmuxSendKeys(cmd, tmuxName, true)  // clearFirst: drop any draft so the command isn't polluted
+      // Claude Code queues /clear during a turn. Release it on that same
+      // roaming target, after Enter, as the fixed main's control does.
+      if (cmd === '/clear' && await isClaudeBusy(tmuxName)) await tmuxSendCtrlKey('Escape', tmuxName)
       typed = true
     } catch (err) {
       await replyToTg(`❌ ${cmd} 失敗: ${err instanceof Error ? err.message : err}`)    // WO-185: a failed /clear gets no button
