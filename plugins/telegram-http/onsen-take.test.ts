@@ -2331,7 +2331,7 @@ for (const source of ['typed', 'pull', 'returned'] as const) test('a silent main
 })
 
 test('0.46.3 takes a person again after every error and saturates the count without parking', async () => {
-  const r = await mainRig(), row = r.f.add('failing')
+  const r = await mainRig(0), row = r.f.add('failing')
   for (let i = 1; i <= 10; i++) {
     const prompt_id = 'failure-' + i
     await r.bind(row, prompt_id)
@@ -2346,7 +2346,7 @@ test('0.46.3 takes a person again after every error and saturates the count with
 
 test('taken alarm uses an inherited Item count or prior failed deliveries of that same Item', async () => {
   for (const counted of [true,false]) {
-    const r = await mainRig(), row = r.f.add('taken', 'message', { failures: counted ? 2 : 0 })
+    const r = await mainRig(0), row = r.f.add('taken', 'message', { failures: counted ? 2 : 0 })
     const alerts: string[] = []
     r.env.tellJoey = (text, rule) => { if (rule === 'main-stuck') alerts.push(text) }
     for (let n=1; n<=5; n++) {

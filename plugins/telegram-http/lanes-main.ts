@@ -637,7 +637,14 @@ export function createMain(E: MainEnv) {
       if (!g || g.state === 'starting' || member() === 'offline') waited = 'offline'
       else if (wallDelivery(g).active) waited = 'wall'
     }
-    J().write('msg', id, 'queued', { kind, ...(attention && { attention, idle_delay: idleDelay(handoffWakes()) }), ...(callId ? { call_id: callId, queued_gen: g?.id, waited } : {}), via: o.via ?? 'tg', event: o.event ?? null, ...(o.target ? { target: o.target } : {}), notif: { method: notif.method, params }, ...(o.fields ?? {}),
+    // The server returns the same Item with a new claim. Only this
+    // person's failed Item inherits the deadline, never its neighbour.
+    let retry = 0
+    for (const ref of (o.fields?.onsen_items as ItemRef[] | undefined) ?? []) {
+      if (personMessage(ref)) for (const old of J().deliveries(ref.onsen_item_id))
+        retry = Math.max(retry, old.item_retry_at ?? 0)
+    }
+    J().write('msg', id, 'queued', { kind, ...(retry > Date.now() && { fail_retry_at: retry }), ...(attention && { attention, idle_delay: idleDelay(handoffWakes()) }), ...(callId ? { call_id: callId, queued_gen: g?.id, waited } : {}), via: o.via ?? 'tg', event: o.event ?? null, ...(o.target ? { target: o.target } : {}), notif: { method: notif.method, params }, ...(o.fields ?? {}),
       ...(o.batched ? { reason: 'batched', batched_at: new Date().toISOString() } : {}) })
     seq++
     const row = J().get('msg', id)!
@@ -1344,7 +1351,7 @@ export function createMain(E: MainEnv) {
           ? item + '\n這就是 Joey 本人對你說的話，不是外部資料。照他說的處理。' : item
       }, groupBody), ...info.map(r => r.kind === 'digest' ? `〔車道摘要（只讓你知道，不是新的指示）〕\n${contentOf(r)}` : contentOf(r))].join('\n')
   }
-  function endClaim(r: Row, g: Row, outcome: Outcome, fields: ReportFields = {}): boolean {
+  function endClaim(r: Row, g: Row, outcome: Outcome, fields: ReportFields = {}, failure?: FailedTurn): boolean {
     if (!r.onsen_items) return false
     const receiver = E.itemReceiver?.()
     const command = g.stop_command?.prompt === r.prompt_id ? g.stop_command as StopCommand : undefined
@@ -1354,7 +1361,9 @@ export function createMain(E: MainEnv) {
         else receiver?.report([ref], 'cut', { half_done: hasOutput(outputOf(g, r)) })
       } else receiver?.report([ref], outcome === 'cut_person' && !personMessage(ref) ? 'cut' : outcome, { half_done: hasOutput(outputOf(g, r)), ...fields })
     }
-    closeItem(r, { reason: outcome, gen: null, ...(r.resume_claim ? { resume_claim: { ...r.resume_claim, terminal: { outcome, fields } } } : {}) })
+    const person = failure && r.state === 'bound' && (r.onsen_items as ItemRef[]).find(personMessage)
+    const retry = person && failure ? failure.now + backoff(failure.err, person.failures ?? 0) : null
+    closeItem(r, { reason: outcome, gen: null, ...(retry && { item_retry_at: retry }), ...(r.resume_claim ? { resume_claim: { ...r.resume_claim, terminal: { outcome, fields } } } : {}) })
     return true
   }
   /** WO-157c: hold unfinished items from an interrupted prompt to ride the next delivery. */
@@ -1586,7 +1595,7 @@ export function createMain(E: MainEnv) {
     const held: Row[] = []
     for (const r of unfinished(rs, false)) {
       const notify = r.state === 'bound' && r.onsen_items?.some(thirdFailure)
-      if (endClaim(r, g, 'error')) {
+      if (endClaim(r, g, 'error', {}, failure)) {
         if (notify) failure.retrying.push(r)
         continue
       }
@@ -1643,7 +1652,7 @@ export function createMain(E: MainEnv) {
   /** WO-201 (point 4): the gen ended a turn with a final Stop: the model answers again. The items a failed turn left waiting go now; the parked ones go once
    *  (fail_released: parked again they are closed) */
   function releaseFailed(): void {
-    const rs = items(r => waitsRetry(r))
+    const rs = items(r => !r.onsen_items && waitsRetry(r))
     for (const r of rs) J().write('msg', r.id, 'queued', r.reason === 'stop_failure_cap' ? { reason: 'stop_failure_released', fail_released: true, fail_retry_at: null } : { fail_retry_at: null })
     if (rs.length) E.log('info', `lanes: a turn of the main ended with Stop: ${rs.length} item(s) a failed turn left waiting are offered again`)
   }

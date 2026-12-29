@@ -3909,3 +3909,29 @@ test('a held compact Item neither blocks forced Items nor returns at the 20 seco
   expect(hits().filter(h=>h==='/compact Enter')).toHaveLength(1)
   expect(d.f.history.filter(h=>h.item_id===compact.id).map(h=>h.body.outcome)).toEqual(['completed'])
 }, 38000)
+
+test('take StopFailure spaces repeated attempts without holding the next text', async () => {
+  const { d, offers, hook } = await connectedMain(() => ({ LANES_WALL_PROBE_MS: '5000' }))
+  const bad = d.f.add('backoff-target')
+  const attempts = () => offers.filter(n => n.content.includes(bad.id))
+  const times: number[] = []
+  for (let i=0; i<3; ++i) {
+    await waitFor(() => attempts().length > i, 12000)
+    times.push(Date.now())
+    const prompt_id = 'err-' + i
+    await hook('UserPromptSubmit', { prompt_id, dids: [attempts()[i].meta.did] })
+    await waitFor(() => bad.claim?.session_id === 'main')
+    await hook('StopFailure', { prompt_id, error: 'unknown' })
+    await waitFor(() => bad.failures >= i+1)
+    if (i === 0) {
+      const next = d.f.add('instant-new-input')
+      await waitFor(() => offers.some(n => n.content.includes(next.id)), 4000)
+      expect(attempts().length).toBe(1)
+      const did = offers.find(n => n.content.includes(next.id)).meta.did
+      await hook('UserPromptSubmit', { prompt_id:'good', dids: [did] })
+      await hook('Stop', { prompt_id:'good', phase:'final' })
+    }
+  }
+  console.log('item failures at', times.map(t=>t-times[0]))
+  for (let i=1; i<3; ++i) expect(times[i]-times[i-1]).toBeGreaterThanOrEqual(4900)
+}, 40000)
