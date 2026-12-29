@@ -909,7 +909,7 @@ test('WO-S1: a tool call before a process cut does not settle a failed retry', a
   expect(d.notices).toEqual([])
 })
 
-test('WO-S1: repeated server errors with tool output keep the person eligible and raise the alarm each time from the cap', async () => {
+test('WO-S1: repeated server errors with tool output keep the retry pause and raise the alarm once at the cap', async () => {
   const error = 'server_error'
   const d = liveMain(), id = d.add('joey', '100')
   const notices: string[] = []
@@ -928,8 +928,11 @@ test('WO-S1: repeated server errors with tool output keep the person eligible an
     await d.flush()
     await attempt('retry-' + i, error)
     expect(d.journal.get('msg', id)).toMatchObject({ reason: 'stop_failure:server_error', fails: i })
-    expect(notices).toHaveLength(Math.max(0, i - MAIN_FAIL_MAX + 1))
+    expect(notices).toHaveLength(Number(i >= MAIN_FAIL_MAX))
   }
+  await d.flush()
+  expect(d.journal.get('msg', id)?.state).toBe('queued')
+  setSystemTime(Date.now() + 1800_000)
   await d.flush()
   expect(d.journal.get('msg', id)?.state).toBe('offered')
 })
@@ -1085,7 +1088,7 @@ test('TG 9392: a restarted main still at the wall follows up on its stuck alert 
   expect(d.main.currentGen()?.state).toBe('walled')
 })
 
-test('a person is offered again and an alarm is sent on every StopFailure from three through ten', async () => {
+test('a person retries after every backoff with one alarm in ten failures', async () => {
   const d = liveMain(), id = d.add('joey', '100')
   const alarms: string[] = []
   d.env.tellJoey = (text, rule) => { if (rule === 'main-stuck') alarms.push(text) }
@@ -1095,11 +1098,17 @@ test('a person is offered again and an alarm is sent on every StopFailure from t
     expect(d.journal.get('msg', id)?.state).toBe('offered')
     await d.hook('UserPromptSubmit', p, { dids: [id] })
     await d.hook('StopFailure', p, { error: 'server_error' })
-    if (n < MAIN_FAIL_MAX) setSystemTime(Date.now() + 3600_000)
+    const delay = [300_000, 600_000, 1200_000, 1800_000][Math.min(n - 1, 3)]!
+    const due = Date.now() + delay
+    expect(d.journal.get('msg', id)).toMatchObject({ state:'queued', fail_retry_at:due, fails:n })
+    setSystemTime(due-1)
+    await d.flush()
+    expect(d.journal.get('msg', id)?.state).toBe('queued')
+    setSystemTime(due)
     await d.flush()
     expect(d.journal.get('msg', id)).toMatchObject({ state: 'offered', fails: n })
-    expect(alarms).toHaveLength(Math.max(0, n - MAIN_FAIL_MAX + 1))
-    if (n >= MAIN_FAIL_MAX) expect(alarms.at(-1)).toContain(`交給它 ${n} 次`)
+    expect(alarms).toHaveLength(Number(n >= MAIN_FAIL_MAX))
+    if (n >= MAIN_FAIL_MAX) expect(alarms[0]).toContain(`交給它 ${MAIN_FAIL_MAX} 次`)
   }
   expect(alarms.join('')).not.toContain('先不再交給它')
 })
@@ -1116,6 +1125,21 @@ test.each([false, true])('a personal item from an old cap is neither stranded no
   await d.hook('UserPromptSubmit', 'old', { dids: ['legacy'] })
   await d.hook('StopFailure', 'old', { error: 'server_error' })
   await d.flush()
+  expect(d.offers).toEqual([['legacy']])
+  setSystemTime(Date.now() + 1800_000)
+  await d.flush()
   expect(d.offers).toEqual([['legacy'], ['legacy']])
-  expect(d.notices).toEqual(['main-stuck'])
+  expect(d.notices).toEqual([])
+
+})
+
+test('a fresh person can lead while the failed input waits for its retry time', async () => {
+  const d = liveMain(), id = d.add('joey','100')
+  await d.flush()
+  await d.hook('UserPromptSubmit','old',{ dids:[id] })
+  await d.hook('StopFailure','old',{ error:'server_error' })
+  const next = d.add('joey','101')
+  await d.flush()
+  expect(d.offers).toEqual([[id],[next]])
+  expect(d.journal.get('msg', id)?.state).toBe('queued')
 })

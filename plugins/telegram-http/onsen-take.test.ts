@@ -2428,11 +2428,11 @@ test('one album offer acquires its three rows in one request and sends one notif
   expect(album.every(row => row.claim?.session_id === 'main')).toBe(true)
 })
 
-for (const take of [false, true]) test('both closed-work notices on inherited rows, take=' + take, async () => {
-  for (const why of ['cut_twice', 'stop_failure_gave_up']) {
+for (const take of [false, true]) test('inherited cuts close, failed personal rows keep retrying, peer caps still close, take=' + take, async () => {
+  for (const why of ['cut_twice', 'stop_failure_gave_up', 'stop_failure:server_error']) {
     const r = await mainRig()
     if (!take) r.useLegacyCopy(true)
-    const row = r.f.add(why), did = r.enqueue(row, true)
+    const row = r.f.add(why, why === 'stop_failure_gave_up' ? 'call' : 'message'), did = r.enqueue(row, true)
     await until(() => r.offers.length > 0)
     await r.hook('UserPromptSubmit', { dids: [did] })
     r.journal.write('msg', did, 'bound', { cuts: 1, fails: 3, fail_released: true })
@@ -2440,7 +2440,11 @@ for (const take of [false, true]) test('both closed-work notices on inherited ro
       await r.hook('PreToolUse', { tool_name: 'Read' }); await r.hook('SessionEnd')
     } else await r.hook('StopFailure', { error: 'server_error' })
     expect(r.journal.get('msg', did)?.reason).toBe(why)
-    expect(r.notices.filter(n => n === 'main-cut')).toHaveLength(take ? 0 : 1)
+    if (why === 'stop_failure:server_error') {
+      expect(r.journal.get('msg', did)?.state).toBe('queued')
+      expect(r.journal.get('msg', did)?.fail_retry_at).toBeGreaterThan(Date.now())
+    }
+    expect(r.notices.filter(n => n === 'main-cut')).toHaveLength(take || why === 'stop_failure:server_error' ? 0 : 1)
     expect(r.f.calls.some(c => c.path.endsWith('/report'))).toBe(false)
   }
 })
