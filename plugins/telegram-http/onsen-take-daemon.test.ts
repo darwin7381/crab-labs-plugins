@@ -3888,3 +3888,24 @@ test.each([false, true])('a refused take does not withhold the stop, replay only
   expect(keys()).toEqual(['send-keys -t test-pane C-c'])
   expect(d.journal().filter(r => r.notif?.params?.content === '/stop')).toHaveLength(0)
 }, 15000)
+
+test('a held compact Item neither blocks forced Items nor returns at the 20 second clock', async () => {
+  const d = await daemon({}, 200, root => {
+    const env = modelCommandEnv(root, root)
+    writeFileSync(join(root, '.lanes/main-expected'), randomUUID())
+    writeFileSync(join(root,'bin/tmux'), '#!/bin/sh\necho "$*" >> "$TMPDIR/pane-hits"\n', { mode:0o700 })
+    return { ...env, C1_MODEL_MAIN:'1', C1_COMPACT:'1' }
+  })
+  const path = join(d.root,'pane-hits')
+  const hits = () => existsSync(path) ? readFileSync(path,'utf8').trim().split('\n') : []
+  const add = (cmd:string) => d.f.add(cmd,'message',{from:'joey',from_kind:'person'})
+  const compact = add('/compact')
+  await waitFor(() => hits().includes('/compact Enter'))
+  await Bun.sleep(20200)
+  const stop = add('/stop'), clear = add('/clear')
+  await waitFor(() => hits().includes('/clear Enter'), 4000)
+  await waitFor(() => [compact,stop,clear].every(r=>r.state==='completed'))
+  expect(hits().filter(h=>h.endsWith(' C-c'))).toHaveLength(1)
+  expect(hits().filter(h=>h==='/compact Enter')).toHaveLength(1)
+  expect(d.f.history.filter(h=>h.item_id===compact.id).map(h=>h.body.outcome)).toEqual(['completed'])
+}, 38000)

@@ -790,7 +790,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
   let handled = false
   const hooks = item && watchItemSwitch(item)
   try {
-    handled = await handledHere({ chat, id: ref, from: userId, ...(via ? { via } : {}) }, 'command', () => Onsen.withSender('system:control', async () => {
+    const work = handledHere({ chat, id: ref, from: userId, ...(via ? { via } : {}) }, 'command', () => Onsen.withSender('system:control', async () => {
       if (stale) {
         await reply('沒做：這則 /model 是換版或重開之前' + (Number.isFinite(sentAt) ? ' ' + Math.round((DAEMON_STARTED_MS - sentAt) / 60_000) + ' 分鐘' : '') + '送的，太舊了')
         return true
@@ -813,6 +813,13 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
       if (isRoamerEnabled() && await handleRoamerSlash(t, reply, hooks) !== false) return true
       return false
     }), h => h !== false)
+    // The pane may stay busy longer than the unbound Item clock. Keep this
+    // claim with its answer, while the pump can receive /stop and /clear.
+    if (cmd === '/compact' && hooks && !ROAMER) {
+      hooks.switchResult(work)
+      return true
+    }
+    handled = await work
     return handled
   } finally {
     if (item && !hooks?.pending) {
