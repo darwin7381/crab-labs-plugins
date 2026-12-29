@@ -2337,10 +2337,34 @@ test('0.46.3 takes a person again after every error and saturates the count with
     await r.bind(row, prompt_id)
     await r.hook('StopFailure', { prompt_id, error: 'server_error' }); await r.sync()
     expect(row).toMatchObject({ failures: Math.min(i, 3), state: 'waiting', reason: 'error', not_before: null })
+    expect(r.notices).toEqual(i < 3 ? [] : ['main-stuck'])
     expect(r.m.items(m => m.fails || m.fail_retry_at || m.fail_released)).toHaveLength(0)
   }
   await r.bind(row, 'eleventh')
   expect(row.events.some(e => ['parked', 'released', 'gave_up'].includes(e.kind))).toBe(false)
+})
+
+test('taken alarm uses an inherited Item count or prior failed deliveries of that same Item', async () => {
+  for (const counted of [true,false]) {
+    const r = await mainRig(), row = r.f.add('taken', 'message', { failures: counted ? 2 : 0 })
+    const alerts: string[] = []
+    r.env.tellJoey = (text, rule) => { if (rule === 'main-stuck') alerts.push(text) }
+    for (let n=1; n<=5; n++) {
+      const prompt_id = 'failure-'+n
+      const did = r.enqueue(row)
+      await until(() => r.journal.get('msg', did)?.state === 'offered')
+      if (!counted) {
+        const ref = itemRef(row)
+        delete ref.failures
+        r.journal.write('msg',did,'offered',{onsen_items:[ref]})
+      }
+      await r.hook('UserPromptSubmit',{dids:[did],prompt_id})
+      await r.hook('StopFailure',{prompt_id,error:'server_error'}); await r.sync()
+      expect(alerts).toHaveLength(counted || n >= 3 ? 1 : 0)
+      expect(row.state).toBe('waiting')
+    }
+    expect(alerts[0]).toBe('主線疑似卡死：1 則訊息交給它 3 次，3 次回合都以錯誤結束（server_error）：「taken」。')
+  }
 })
 
 test('0.46.3 a peer with repeated errors waits five, ten, fifteen and fifteen minutes', async () => {
@@ -2351,6 +2375,7 @@ test('0.46.3 a peer with repeated errors waits five, ten, fifteen and fifteen mi
     await r.hook('StopFailure', { prompt_id, error:'server_error' }); await r.sync()
     expect(row).toMatchObject({ failures: Math.min(i+1, 3), state: 'waiting', reason: 'error' })
     expect(Date.parse(row.not_before!) - Date.parse(row.updated_at)).toBe(minutes * 60_000 - 1)
+    expect(r.notices).toEqual([])
     r.f.advance(minutes * 60_000)
   }
 })

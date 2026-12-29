@@ -26,7 +26,7 @@ export type ReceivingTarget = { session_id: string; claude_pid: number; tmux: st
 export type ItemRef = {
   destination?: string | null
   target?: ReceivingTarget
-  onsen_item_id: string; onsen_version: number; kind: string; from: string; deadline?: string; main?: boolean; refused_lane?: string
+  onsen_item_id: string; onsen_version: number; failures?: number; kind: string; from: string; deadline?: string; main?: boolean; refused_lane?: string
   note?: string; route_note?: string; reason?: string; half_done?: true; conversation?: string; from_kind?: MemberKind | null; mail_id?: string; mail_call_reply?: true; waiter?: string; not_before?: string
 }
 export function callSenders(refs: ItemRef[]): Set<string> {
@@ -41,6 +41,7 @@ export function itemRef(it: InboxItem, kind = it.from_kind): ItemRef {
   // A cut preserves the last main destination even after the take cleared the handoff note.
   const main = !!handoff || (it.session_id === 'main' && it.reason === 'cut')
   return { onsen_item_id: it.id, onsen_version: it.version, kind: it.kind, from: it.from,
+    ...(it.kind === 'message' && it.failures != null ? { failures: it.failures } : {}),
     ...(it.kind === 'message' || kind === 'human' || kind === 'guest' ? { from_kind: kind === 'human' || kind === 'guest' || kind === 'agent' || kind === 'system' ? kind : null } : {}),
     ...(it.kind === 'mail' && it.mail_id != null ? { mail_id: String(it.mail_id) } : {}),
     ...(it.waiter ? { waiter: it.waiter } : {}),

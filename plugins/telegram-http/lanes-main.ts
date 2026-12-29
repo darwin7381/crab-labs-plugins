@@ -1566,13 +1566,28 @@ export function createMain(E: MainEnv) {
    *  (reason stop_failure_cap: neither offered nor pulled) and takes the stuck path (the episode opens; Joey is told once, main-stuck). The gen's next final
    *  Stop (the model answers again) lets the waiting and the parked items go (releaseFailed), a parked one once: failing again it is closed (done, reason
    *  stop_failure_gave_up) and Joey is told which. An item offered and never bound was not in the turn: queued again as before. The gen is idle, as before */
+  // count_failure saturates at three. The third failed turn starts with
+  // two failures. Old Item references have no count, only the local journal.
+  function thirdFailure(ref: ItemRef): boolean {
+    if (!personMessage(ref)) return false
+    if (ref.failures != null) return ref.failures === 2
+    let failures = 0
+    for (const row of J().deliveries(ref.onsen_item_id)) {
+      if (row.reason === 'error' && ++failures >= 3) return false
+    }
+    return failures === 2
+  }
   function failTurn(g: Row, p: string, err: string): void {
     const failure: FailedTurn = { err, now: Date.now(), retrying: [], parked: [], closed: [] }
     const { now, parked, closed } = failure
     const rs = unsettled(g, p)
     const held: Row[] = []
     for (const r of unfinished(rs)) {
-      if (endClaim(r, g, 'error')) continue
+      const notify = r.state === 'bound' && r.onsen_items?.some(thirdFailure)
+      if (endClaim(r, g, 'error')) {
+        if (notify) failure.retrying.push(r)
+        continue
+      }
       if (r.state !== 'bound') {
         J().write('msg', r.id, 'queued', { reason: `stop_failure:${err}`, gen: null, prompt_id: null, via_pull: null })
         continue
@@ -1606,10 +1621,14 @@ export function createMain(E: MainEnv) {
   }
   function reportFailures(g: Row, failure: FailedTurn): void {
     const { err, now, parked, closed } = failure
-    if (failure.retrying.length && !stuck && !parked.length) {
+    const taken = failure.retrying.some(r => r.onsen_items)
+    if (taken || (failure.retrying.length && !stuck && !parked.length)) {
       const previews = failure.retrying.map(r => `「${contentOf(r).replace(/\s+/g, ' ').slice(0, 60)}」`).join('、')
-      stuck = { gen: g.id, prompt: null, at: now }
-      tellJoey(`主線疑似卡死：${failure.retrying.length} 則訊息交給它 ${MAIN_FAIL_MAX} 次，${MAIN_FAIL_MAX} 次回合都以錯誤結束（${err}）：${previews}。`, 'main-stuck')
+      // Only this alarm is local even when the server owns the count.
+      if (!taken) stuck = { gen: g.id, prompt: null, at: now }
+      const notify = taken ? E.tellJoey : tellJoey
+      const n = taken ? 3 : MAIN_FAIL_MAX
+      notify(`主線疑似卡死：${failure.retrying.length} 則訊息交給它 ${n} 次，${n} 次回合都以錯誤結束（${err}）：${previews}。`, 'main-stuck')
     }
     if (parked.length) {
       const queued = items(r => r.state === 'queued' && owed(r)).length
