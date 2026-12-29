@@ -2330,25 +2330,29 @@ for (const source of ['typed', 'pull', 'returned'] as const) test('a silent main
   expect(r.m.currentGen()?.item_restart).toBeUndefined()
 })
 
-test('Onsen parks on the third error and releases once after another Item completes', async () => {
+test('0.46.3 takes a person again after every error and saturates the count without parking', async () => {
   const r = await mainRig(), row = r.f.add('failing')
-  for (let i = 1; i <= 3; i++) {
+  for (let i = 1; i <= 10; i++) {
     const prompt_id = 'failure-' + i
-    await r.bind(row, prompt_id); await r.hook('StopFailure', { prompt_id, error: 'server_error' }); await r.sync()
-    expect(row.failures).toBe(i)
+    await r.bind(row, prompt_id)
+    await r.hook('StopFailure', { prompt_id, error: 'server_error' }); await r.sync()
+    expect(row).toMatchObject({ failures: Math.min(i, 3), state: 'waiting', reason: 'error', not_before: null })
     expect(r.m.items(m => m.fails || m.fail_retry_at || m.fail_released)).toHaveLength(0)
-    r.f.advance(i * 300_000 + 1)
   }
-  expect(row.reason).toBe('parked')
-  expect((await r.receiver.receive([itemRef(row)])).given.size).toBe(0)
-  const good = r.f.add('good')
-  await r.bind(good); await r.hook('Stop', { phase: 'final' })
-  r.f.advance(3100); r.status('idle'); await r.sync()
-  expect(row.released).toBe(true)
-  await r.bind(row, 'released'); await r.hook('StopFailure', { prompt_id: 'released', error: 'server_error' }); await r.sync()
-  expect(row.reason).toBe('gave_up')
-  expect(row.events.filter(e => e.kind === 'released')).toHaveLength(1)
-  expect(r.notices).toEqual([])
+  await r.bind(row, 'eleventh')
+  expect(row.events.some(e => ['parked', 'released', 'gave_up'].includes(e.kind))).toBe(false)
+})
+
+test('0.46.3 a peer with repeated errors waits five, ten, fifteen and fifteen minutes', async () => {
+  const r = await mainRig(), row = r.f.add('peer-failing', 'call', { from:'lab-b', call_id:'32' })
+  for (const [i, minutes] of [5, 10, 15, 15].entries()) {
+    const prompt_id = 'peer-' + i
+    await r.bind(row, prompt_id)
+    await r.hook('StopFailure', { prompt_id, error:'server_error' }); await r.sync()
+    expect(row).toMatchObject({ failures: Math.min(i+1, 3), state: 'waiting', reason: 'error' })
+    expect(Date.parse(row.not_before!) - Date.parse(row.updated_at)).toBe(minutes * 60_000 - 1)
+    r.f.advance(minutes * 60_000)
+  }
 })
 
 test('a waiting person’s original row records one limit and completes after recovery with zero connector notices', async () => {

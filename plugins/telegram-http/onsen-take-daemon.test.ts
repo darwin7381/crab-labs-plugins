@@ -2954,7 +2954,7 @@ test('schedule 10008 sends one mail and files its receipt before cap_turns witho
   writeFileSync(join(d.root, 'release-lane'), '')
   const reports = () => d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)
   const exits = () => d.journal().filter(r => r.rec === 'run' && r.state === 'exited')
-  await waitFor(() => exits().length > 0 && (row.state === 'completed' || row.reason === 'parked'))
+  await waitFor(() => exits().length > 0 && row.state === 'completed')
   expect(readFileSync(join(d.root, 'scheduler-receipt'), 'utf8')).toContain('Call result queued for scheduler run 10008.')
   expect(exits()).toMatchObject([{ reason: 'cap_turns', exit_code: 1 }])
   expect(mail).toMatchObject([{ line: 'mail', to: 'nestor' }])

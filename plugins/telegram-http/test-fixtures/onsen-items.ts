@@ -103,6 +103,16 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
     rows.set(id, row); change(row, 'created', '', extra.updated_at)
     return row
   }
+  // 0.46.3 count_failure. Only a test explicitly seeding a historical
+  // parked row can still get the old refusal in this fixture.
+  const person = (r: Row) => r.from_kind === 'human' || r.from_kind === 'guest'
+  const countFailure = (r: Row) => {
+    r.failures = Math.min(3, r.failures + 1)
+    if (r.failures === 3 && r.session_id && r.session_id !== 'main' && !person(r)) {
+      r.session_id = 'main'
+      change(r, 'reassigned')
+    }
+  }
   const eligible = (r?: Row) => !!r && r.state === 'waiting' && !(Date.parse(r.not_before ?? '') > now) && !(r.reason === 'parked' && !r.released)
   /** Details carry the history; a list or a take gives the Item without it. */
   const view = (row: Row, history = true) => {
@@ -297,10 +307,7 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
         if (r.reason === 'cut_person' && !asked.some(o => o !== r && o.from === r.from && o.kind === 'message' && o.reason !== 'cut_person')) return false
         const missed = expired.get(r.id)
         expired.delete(r.id)
-        if (missed && ++r.failures >= 3) {
-          Object.assign(r, r.released ? { state: 'cancelled', reason: 'gave_up', cancelled_at: iso(now) } : { reason: 'parked' })
-          change(r, r.reason!); return false
-        }
+        if (missed) countFailure(r)
         return true
       })
       const claim_id = given.length ? 'claim-' + ++claimSeq : null
@@ -338,8 +345,8 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
         || expired.has(row.id) && intermediate.has(b.outcome)) { change(row, 'late_report', b.note); return detail(view(row)) }
       if (b.outcome === 'in_session' && row.claim) { row.claim.session_id = b.session_id; row.session_id ??= b.session_id; row.in_session_at = b.at }
       if (typeof b.half_done === 'boolean') row.half_done = b.half_done
-      if (b.outcome === 'error') row.not_before = iso(now + (row.failures + 1) * 300_000)
-      if (failures.has(b.outcome) && !(b.outcome === 'cut' && row.reason === 'stuck')) row.failures++
+      if (failures.has(b.outcome) && !(b.outcome === 'cut' && row.reason === 'stuck')) countFailure(row)
+      if (b.outcome === 'error' && !person(row)) row.not_before = iso(now + row.failures * 300_000)
       let event = b.outcome
       if (intermediate.has(b.outcome)) row.reason = b.outcome === 'in_session' ? null : b.outcome
       else {
@@ -353,13 +360,8 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
           row.state = 'completed'; row.completed_at = b.at; row.response_message_ids = b.response_message_ids ?? []
           row.answered = ['resume', 'self', 'keepwarm'].includes(row.kind) ? null : row.response_message_ids.length > 0
           row.reason = row.reason === 'owed' && !row.answered ? 'not_answered' : null
-          for (const p of rows.values()) if (p.reason === 'parked' && !p.released) { p.reason = null; p.released = true; change(p, 'released') }
         } else if (['stopped', 'not_applied', 'superseded'].includes(b.outcome)) { row.state = 'cancelled'; row.reason = b.outcome; row.cancelled_at = b.at }
         else { row.state = 'waiting'; row.reason = b.outcome; if (b.outcome === 'reassigned') Object.assign(row, { session_id: 'main', note: b.note }) }
-      }
-      if (failures.has(b.outcome) && row.failures >= 3) {
-        row.state = row.released ? 'cancelled' : 'waiting'; row.reason = row.released ? 'gave_up' : 'parked'; row.claim = null
-        if (row.state === 'cancelled') row.cancelled_at ??= iso(now)
       }
       change(row, event, b.note); answer = detail(view(row))
     }
