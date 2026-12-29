@@ -275,3 +275,29 @@ for (const lanes of [true, false]) {
     } finally { await l.close() }
   }, 10_000)
 }
+
+test('bind retries resume a kept command only once on listening', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'watch-bind-')), api = startBotApiMock()
+  const state = join(root,'daemon-state'), file = join(state,'server.log')
+  mkdirSync(state)
+  const now = Date.now(), calls = join(root,'ws','runs')
+  writeFileSync(join(state,'watch-keep.json'),JSON.stringify({agent:'adam',pending:[],running:[
+    {id:randomUUID(),name:'once',command:'echo started >> runs; sleep 3',started:now,deadline:now+60000,rerun_on_restart:true}
+  ]}))
+  const held = Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response('',{status:503})})
+  const start = startTgDaemon(api,root,111,{ GENESIS_LANES:'0', TELEGRAM_STATE_DIR:state,
+    ONSEN_RECORD:'0', ONSEN_BASE:'http://127.0.0.1:1', TELEGRAM_HTTP_PORT:String(held.port) })
+  const seen = await until(()=>existsSync(file)&&readFileSync(file,'utf8').includes('bind attempt 4/'),8000)
+  held.stop(true)
+  const d = await start
+  try {
+    expect(seen,d.log().slice(-600)).toBe(true)
+    expect(await until(()=>existsSync(calls),2000),d.log().slice(-600)).toBe(true)
+    await Bun.sleep(500)
+    expect(readFileSync(calls,'utf8')).toBe('started\n')
+  } finally {
+    await d.stop()
+    api.stop()
+    rmSync(root,{recursive:true,force:true})
+  }
+},30000)

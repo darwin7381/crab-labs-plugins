@@ -6642,7 +6642,10 @@ function warnIfMainDisconnected(): void {
 }
 
 function startListen(): void {
-  httpServer.listen(HTTP_PORT!, HTTP_HOST, () => {
+  // A callback passed to listen remains registered after EADDRINUSE.
+  // Install it only for the first attempt. One successful bind resumes the
+  // registry exactly once, regardless of the number of retries.
+  if (bindAttempts === 0) httpServer.once('listening', () => {
     if (bindAttempts > 0) {
       log('info', `port ${HTTP_PORT} acquired after ${bindAttempts} retry attempt(s)`)
     }
@@ -6674,6 +6677,7 @@ function startListen(): void {
       log('warn', `roamer: registerSelfAsDaemon failed: ${err instanceof Error ? err.message : err}`)
     }
   })
+  httpServer.listen(HTTP_PORT!, HTTP_HOST)
 }
 
 // Entry-point guard, so a test can import this module and exercise

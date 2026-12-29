@@ -95,7 +95,7 @@ export async function startTgDaemon(api: BotApiMock, root: string, joey: number,
   for (const d of [home, ws, stateDir, join(ws, '.lanes')]) mkdirSync(d, { recursive: true })
   writeFileSync(join(stateDir, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: [String(joey)], groups: {}, pending: {}, ackReaction: '' }))
   try { copyFileSync(join(PLUGIN, 'lanes-router.fleet.json'), join(ws, '.lanes', 'router.json')) } catch {}
-  const port = await freePort(), dead = await freePort()
+  const port = Number(env.TELEGRAM_HTTP_PORT) || await freePort(), dead = await freePort()
   // a connector runs with test-fixtures/no-telegram-probe.ts preloaded: loading grammy or roamer-telegram.ts throws (its start fails), every daemon test
   // checks that no Telegram code is loaded
   const proc = Bun.spawn([process.execPath, '--no-env-file', ...(roamer ? [] : ['--preload', join(PLUGIN, 'test-fixtures', 'no-telegram-probe.ts')]),
