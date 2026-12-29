@@ -1332,15 +1332,22 @@ export type ClearHooks = {
   member?: { current: (pid?: number, sessionId?: string) => boolean; applied: () => void }
 }
 
-// One control command at a time per pane. A command that arrives while another one runs is
+// Ordinary controls keep their order. A clear overtakes them, including one already on screen.
+// A command that arrives while another one of its tier runs is
 // acknowledged at once and runs right after it: never refused, never handed back (Joey TG 8725).
+const clearTail = new Map<string, Promise<void>>()
 const controlTail = new Map<string, Promise<void>>()
 
 async function runMainControl(control: MainModelControl, command: string, tmux: string,
   reply: (text: string, options?: ReplyOptions) => Promise<void>, hooks?: ClearHooks): Promise<void> {
-  const ahead = controlTail.get(tmux)
+  const previous = controlTail.get(tmux)
+  const ahead = command === '/clear' ? clearTail.get(tmux) : previous
   const done = Promise.withResolvers<void>()
-  const tail = (ahead ?? Promise.resolve()).then(() => done.promise)
+  if (command === '/clear') {
+    clearTail.set(tmux, done.promise)
+    void done.promise.then(() => { if (clearTail.get(tmux) === done.promise) clearTail.delete(tmux) })
+  }
+  const tail = (previous ?? Promise.resolve()).then(() => done.promise)
   controlTail.set(tmux, tail)
   void tail.finally(() => { if (controlTail.get(tmux) === tail) controlTail.delete(tmux) })
   if (ahead && !hooks?.member) {
@@ -1357,6 +1364,8 @@ async function runMainControl(control: MainModelControl, command: string, tmux: 
 
 async function runMainControlNow(control: MainModelControl, command: string, tmux: string,
   reply: (text: string, options?: ReplyOptions) => Promise<void>, hooks: ClearHooks | undefined, settled: () => void): Promise<void> {
+  if (command === '/clear') await control.preempt()
+  else while (clearTail.has(tmux)) await clearTail.get(tmux)
   const delivered = Promise.withResolvers<void>()
   let effort: EffortSnapshot | null = null
   const switching = /^\/(model|effort) /.test(command)
@@ -1456,6 +1465,7 @@ export async function forwardSharedTuiSlash(
   if (cmd in SHARED_TUI_CTRL_KEY) {
     try {
       if (hooks?.command) markDeliberateRestart(hooks.command, true)
+      if (tmuxName === TMUX_SESSION) await mainModel?.preempt()
       await tmuxSendCtrlKey(SHARED_TUI_CTRL_KEY[cmd], tmuxName)
       await replyToTg(`✅ 已送 ${SHARED_TUI_CTRL_KEY[cmd]}（${cmd}）到 ${tmuxName}`)
     } catch (err) {
@@ -2290,6 +2300,7 @@ export async function handleControlSlash(
   if (cmd === '/restart') {
     await tryRun('restart claude TUI', async () => {
       if (hooks?.member && !hooks.member.current()) throw new Error('主線或回合已變動')
+      await mainModel?.preempt()
       const how = await restartClaudeTUI(hooks?.command)
       hooks?.member?.applied()
       await replyToTg(`🔁 restarting — tmux session 已砍，${how}。TUI 回線約 30–60s（監控 tick + 啟動等待）。`)
@@ -2299,6 +2310,7 @@ export async function handleControlSlash(
   if (cmd === '/kill-stuck' || cmd === '/kill_stuck') {
     await tryRun('pkill -9 claude TUI', async () => {
       markDeliberateRestart(hooks?.command)
+      await mainModel?.preempt()
       const r = await killStuckClaude()
       await replyToTg(
         r.killed > 0

@@ -195,7 +195,8 @@ const failureReason = (result: string) => result.replace(/^(?:沒送：(?:畫面
 export class MainModelControl {
   private closing?: { pane: string; work: Promise<'ok' | 'stuck' | 'synchronized'> }
   private stoppedPane?: string
-  private submitted?: string
+  private submitted?: { command: string; main: ModelMain; id: string }
+  private turn = 0
   private switched?: { pid: number; model: ObservedModel } // this control's own confirmed switch
   // What this TUI was last seen on. It outlives the conversation (/clear leaves a transcript with no answer in it)
   // and, saved, this daemon (a release restarts the daemon, not the TUI).
@@ -291,6 +292,27 @@ export class MainModelControl {
     return { ...screen, id: snap.paneId, text: snap.text }
   }
 
+  // Invalidate the old reader before looking at the screen. Never press
+  // Escape on another registration or a different confirmation.
+  async preempt(): Promise<void> {
+    const turn = ++this.turn
+    const prior = this.submitted
+    this.submitted = undefined
+    if (!prior) return
+    const pane = await this.pane(prior.main)
+    if (turn !== this.turn || !pane || pane.id !== prior.id) return
+    if (this.ownsConfirmation(prior.command, pane) || (prior.command === '/compact' && pane.kind === 'busy')) {
+      await this.io.key(pane.id, 'Escape')
+    }
+  }
+
+  private ownsConfirmation(command: string, p: Pane): boolean {
+    if (p.kind !== 'confirm') return false
+    if (p.setting === 'effort') return command.startsWith('/effort ') && p.target?.toLowerCase() === command.slice(8).toLowerCase()
+    const named = p.target && selection(p.target)
+    return command.startsWith('/model ') && !!named && matchesModel(command.slice(7), named)
+  }
+
   // Both the watch and a /model at a limit use this one press. Re-read the
   // selected label after moving the cursor, before sending Enter.
   private async choose(main: ModelMain, p: Pane, allowed: (p: Pane) => boolean): Promise<boolean> {
@@ -299,14 +321,14 @@ export class MainModelControl {
       return live?.id === p.id && allowed(live) ? live : null
     }
     let live = await step()
-    if (!live) return false
+    if (!live || !allowed(live)) return false
     const opts = live.options!, cursor = opts.findIndex(o => o.cursor), distance = live.choice! - cursor
     if (cursor < 0) return false
     for (let n = 0; n < Math.abs(distance); n++) {
       await this.io.key(p.id, distance < 0 ? 'Up' : 'Down')
       await Bun.sleep(100)
       live = await step()
-      if (!live || live.options?.findIndex(o => o.cursor) !== cursor + (n + 1) * Math.sign(distance)) return false
+      if (!live || !allowed(live) || live.options?.findIndex(o => o.cursor) !== cursor + (n + 1) * Math.sign(distance)) return false
     }
     if (!live.options?.[live.choice!]?.cursor) return false
     await this.io.key(p.id, 'Enter')
@@ -410,6 +432,7 @@ export class MainModelControl {
     }
     if (immediate) recordPress(immediate)
     const failed = model !== null ? '沒換成' : command === '/clear' ? '沒清掉' : command + ' 沒執行'
+    const turn = this.turn
     let first = await this.firstPane(timeout, model !== null && !immediate, attempt)
     // A main that is restarting comes back by itself (supervisor, wrapper; a fleet restart can hold
     // it in the boot queue for minutes): wait for it and say so once, instead of handing the command
@@ -417,7 +440,7 @@ export class MainModelControl {
     // booting: wait for that too (12-01 21:25, 三明治: giving up there restarted a booting TUI twice).
     const started = Date.now()
     let away = false
-    while (!immediate && 'reason' in first && Date.now() < timeout) {
+    while (turn === this.turn && !immediate && 'reason' in first && Date.now() < timeout) {
       if (!away) {
         away = true
         await notice('主對話現在不在（正在重開），起來後自動' + (model !== null ? '換成 ' + model : '執行 ' + command) + '，做完回報')
@@ -425,6 +448,7 @@ export class MainModelControl {
       await Bun.sleep(Math.max(1, Math.min(this.io.pollMs ?? 1000, timeout - Date.now())))
       first = await this.firstPane(timeout, model !== null, attempt)
     }
+    if (turn !== this.turn) return failed
     if (away && attempt) attempt.waited = true
     // The proper path for a main that was away: the selection is saved before anything else, and the
     // supervisor starts the main with it (--model from model_override). A main that came back on the
@@ -487,6 +511,7 @@ export class MainModelControl {
       let queued: QueuedModel | undefined
       for (;;) {
         const next = await capture(timeout, model !== null && !immediate)
+        if (turn !== this.turn) return failed
         if ('reason' in next) return failed + '：' + next.reason
         observe(next)
         bound = next
@@ -522,8 +547,8 @@ export class MainModelControl {
         await offer(starting + '，正在等這個回合結束')
         await Bun.sleep(200)
       }
-      if (this.submitted) return '沒送：主對話正在處理 ' + this.submitted
-      this.submitted = command
+      if (this.submitted) return '沒送：主對話正在處理 ' + this.submitted.command
+      this.submitted = { command, main: bound.main, id: target.id }
       ownsInput = true
       const submittedMain = bound.main
       beforeType(submittedMain, !queued)
@@ -539,6 +564,7 @@ export class MainModelControl {
       let deadline = sentAt + this.io.verifyMs, answered = false, sentNow = false, resubmitted = false, unsettledUntil = 0, escAt = 0, escapes = 0
       for (;;) {
         const next = await capture(deadline, model !== null || command === '/clear')
+        if (turn !== this.turn) return failed
         if ('reason' in next) {
           // The file and SessionStart can arrive in either order. Either can confirm the
           // switch in the bound TUI while the normal lookup still requires both to agree.
@@ -629,12 +655,7 @@ export class MainModelControl {
           escAt = Date.now()
           deadline = Date.now() + this.io.verifyMs
         } else if (ownsInput && (same || model !== null) && live.kind === 'confirm') {
-          const correct = (s: Pane) => {
-            if (s.kind !== 'confirm') return false
-            if (s.setting === 'effort') return effort && s.target?.toLowerCase() === command.slice(8).toLowerCase()
-            const named = s.target && selection(s.target)
-            return model !== null && !!named && matchesModel(model, named)
-          }
+          const correct = (s: Pane) => turn === this.turn && this.ownsConfirmation(command, s)
           if (!correct(live)) break
           if (!answered && Date.now() < deadline) {
             answered = true
@@ -652,7 +673,7 @@ export class MainModelControl {
       return reason === SYNC_INPUT ? reason : (typed ? failed + '，畫面上是' + description + '。' : '沒送：') + reason
     } finally {
       wait.finished.abort()
-      if (ownsInput) this.submitted = undefined
+      if (ownsInput && turn === this.turn) this.submitted = undefined
     }
   }
 
@@ -662,10 +683,12 @@ export class MainModelControl {
   }
 
   async command(command: string, notice: ControlNotice, beforeType?: BeforeType, source?: StopCommand, onBound?: () => void): Promise<ControlResult> {
+    const turn = this.turn
     if (!command.startsWith('/model ')) {
       // Joey TG 8725: a failed attempt is reported and tried again here, never handed back to him.
       const tries = Math.max(1, this.io.tries ?? 3)
       for (let n = 1; ; n++) {
+        if (turn !== this.turn) return command + ' 沒執行'
         let result: string | null
         const current: ModelAttempt = { receipted: n > 1, onBound }
         try { result = await this.execute(command, notice, beforeType ?? (() => {}), current) }
@@ -674,6 +697,7 @@ export class MainModelControl {
           result = command + ' 沒執行：' + (e instanceof Error ? e.message : String(e))
         }
         // Never type a second /clear into a conversation the first one already replaced.
+        if (turn !== this.turn) return command + ' 沒執行'
         if (command === '/clear' && result !== null && !result.startsWith('✅') && current.typedMain && await this.clearedSince(current.typedMain)) return '✅ 主對話已清除'
         if (result === null || result.startsWith('✅') || n >= tries || !this.retry(result)) return result ?? command + ' 沒執行'
         await this.again(n, result, notice)
@@ -696,10 +720,12 @@ export class MainModelControl {
 
   private async switchModel(model: string, notice: ControlNotice, beforeType?: BeforeType, source?: StopCommand,
     attempt: ModelAttempt = {}): Promise<ControlResult> {
+    const turn = this.turn
     return this.transcript.withSelection(model, async writeError => {
       const tries = attempt.immediate ? 1 : Math.max(1, this.io.tries ?? 3)
       let result: string | null = null, note = '', busy = false, made = 0, typedAny = false
       for (let n = 1; ; n++) {
+        if (turn !== this.turn) return '沒換成'
         made = n
         let restore: (() => string) | undefined
         let deliveryError: unknown
@@ -717,6 +743,7 @@ export class MainModelControl {
           result = '沒送：' + (e instanceof Error ? e.message : String(e))
         }
         note = restore?.() ?? note
+        if (turn !== this.turn) return '沒換成'
         busy = !!current.busyTarget
         typedAny ||= !!current.typed
         if (result === null || result.startsWith('✅') || n >= tries || !this.retry(result)) break
