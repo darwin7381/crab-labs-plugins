@@ -272,7 +272,7 @@ test('WO-S1 a daemon reload preserves the group and the retry for an unrelated t
   offers.length = 0
 })
 
-test('WO-S1 take mode cuts reactions and defers completion of the targeted reply until checkoff', async () => {
+test('WO-S1 take cuts go through ClaimStore without a second review of the reply', async () => {
   const journal = new Journal(join(dir, 'take.jsonl')), results: string[] = []
   const receiver = new ItemReceiver({} as TakeMode, {
     blocked: () => false, owns: () => true,
@@ -288,9 +288,12 @@ test('WO-S1 take mode cuts reactions and defers completion of the targeted reply
   for (const id of ['answered', 'reacted', 'pending']) journal.write('msg', id, 'bound', { gen: '123', prompt_id: 'work',
     kind: 'joey', handled_by: id === 'answered' ? 'reply' : id === 'reacted' ? 'react' : undefined, onsen_items: [{ onsen_item_id: id, kind: 'message' }] })
   await main.mainEvent({ event: 'SessionEnd', pid: 123, session_id: sid })
-  expect(results).toEqual(['answered/owed', 'reacted/cut', 'pending/cut'])
-  main.finishReview(journal.get('msg', 'answered')!.review)
-  expect(results.at(-1)).toBe('answered/completed')
+  // This spy observes the call into ClaimStore. Only the real store
+  // converts the first cut to completed (onsen-take.test.ts, answered at cut).
+  expect(results).toEqual(['answered/cut', 'reacted/cut', 'pending/cut'])
+  expect(journal.get('msg', 'answered')!.review).toBeUndefined()
+  await main.stop()
+  journal.close()
 })
 
 test('WO-S1 targeted promises and results become one owed handoff until explicit checkoff', async () => {
