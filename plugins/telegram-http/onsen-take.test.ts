@@ -3930,15 +3930,16 @@ for (const edge of ['boot','clear','compact','exit','background','stopped-clear'
   })
 }
 
-test('answered at cut: a real command reaches an already answered message', async () => {
+for (const command of ['stop','clear']) test('answered at cut: a real '+command+' reaches an already answered message', async () => {
   const r = await mainRig(), sent = r.f.add('sent','message',{message_id:'91'})
   await r.bind(sent)
   r.claims.reply('turn','conv','99',r.sid,'91')
-  r.m.markEnd('asked',{from:sent.from,message_id:'command'},true)
-  await r.hook('SessionEnd',{reason:'clear'})
+  r.m.markEnd('asked',{from:sent.from,message_id:command},true)
+  if (command === 'clear') await r.hook('SessionEnd',{reason:'clear'})
+  else await r.hook('UserPromptSubmit',{prompt_id:'next'})
   await r.sync()
-  expect(r.outcomes(sent.id)).toEqual(['in_session','completed'])
-  expect(sent.response_message_ids).toEqual(['99'])
+  expect(r.outcomes(sent.id)).toEqual(['in_session','stopped'])
+  expect(r.f.history.find(l=>l.item_id===sent.id && l.body.outcome==='stopped')!.body.command_message_id).toBe(command)
 })
 
 test('answered at cut: the main boot path retires handled deliveries without a review', async () => {

@@ -587,7 +587,7 @@ export class Claims implements ClaimStore {
       outcome = 'completed'
       fields = {}
     }
-    if ((outcome === 'cut' || outcome === 'cut_person' || outcome === 'stopped') && !row.target && this.answered(id, row)) {
+    if ((outcome === 'cut' || outcome === 'cut_person') && !row.target && this.answered(id, row)) {
       outcome = 'completed'
       fields = { response_message_ids: row.replies ?? [] }
     }
