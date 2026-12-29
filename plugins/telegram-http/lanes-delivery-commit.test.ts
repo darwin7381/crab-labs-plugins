@@ -714,3 +714,30 @@ test('a menu opening while a person passes a busy record still owns the screen',
   expect(offers).toEqual([])
   expect(journal.get('msg', 'one')?.state).toBe('queued')
 })
+
+for (const status of ['idle', 'busy', 'compacting', 'stuck', 'waiting', null]) {
+  test('a taken person reaches the proof-bearing pull with status ' + status, async () => {
+    const { env, post, transcript, journal } = await waitingForMain()
+    const id = 'toolu_123456main'
+    writeFileSync(transcript, JSON.stringify(toolRow(id)) + '\n')
+    env.memberState = () => status as any
+    const received: string[] = []
+    env.itemReceiver = () => ({
+      mode: { active: true },
+      claims: { handbackInTurn: () => false, contextPrefix: () => '', checkMainCall: () => 'open' },
+      async receive(refs: { onsen_item_id: string }[]) {
+        received.push(...refs.map(r => r.onsen_item_id))
+        return { given: new Set(received) }
+      }, bind() {},
+    } as any)
+    const notif = journal.get('msg', 'one')!.notif
+    journal.write('msg', 'one', 'queued', { kind:'joey', via:'tg', notif,
+      onsen_items: [{ kind:'message', from:'joey', from_kind:'human', onsen_item_id:'p1', onsen_version:1 }] })
+    journal.write('msg', 'peer', 'queued', { kind:'peer', via:'mesh', notif,
+      onsen_items: [{ kind:'call', from:'alice', from_kind:'agent', onsen_item_id:'a1', onsen_version:1 }] })
+    const text = (await post(id)).additionalContext ?? ''
+    expect(text.includes('did="one"')).toBe(status !== 'waiting')
+    expect(text.includes('did="peer"')).toBe(status === 'idle' || status === 'busy')
+    expect(received).toEqual(status === 'waiting' ? [] : status === 'idle' || status === 'busy' ? ['p1','a1'] : ['p1'])
+  })
+}

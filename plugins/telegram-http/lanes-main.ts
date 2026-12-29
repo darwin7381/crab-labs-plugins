@@ -1278,7 +1278,17 @@ export function createMain(E: MainEnv) {
       const nextHandback = !bound.some(handback) && !E.itemReceiver?.()?.claims.handbackInTurn(g.session_id) && got.find(handback)
       if (!alarm || !got.includes(alarm)) got = got.filter(r => r.attention || !handback(r) || r === nextHandback)
       got = got.filter(r => !hasCallFrom(r.onsen_items, peers) && readyInTurn(r) && !(r.onsen_items && inFlight.has(r.id)))
-      if (got.some(r => r.onsen_items)) got = await receiveRows(got, true, () => currentGen() === g && g.prompt_id === prompt && g.state === 'in_turn' && ['idle', 'busy'].includes(member() ?? ''))
+      if (got.some(r => r.onsen_items)) {
+        // Same personal exception as the offer. Recheck the screen after
+        // receiving the claims, before binding any of them to this turn.
+        if (!['idle', 'busy'].includes(member() ?? '')) got = got.filter(r => personNow(r, g))
+        const personal = got.every(r => personNow(r, g))
+        got = await receiveRows(got, true, () => {
+          if (currentGen() !== g || g.prompt_id !== prompt || g.state !== 'in_turn') return false
+          const status = member()
+          return status === 'idle' || status === 'busy' || (status !== 'waiting' && personal)
+        })
+      }
       // A parallel hook can take local rows while the claim is pending.
       got = got.filter(r => r.state === 'queued')
     }
