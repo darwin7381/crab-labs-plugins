@@ -221,9 +221,11 @@ test('WO-201 (d): a compaction in the middle of a turn, before the model said an
   settleAll()
 })
 
-test(`WO-201 (e): a StopFailure that is not an account kind: the item waits its backoff (the wall's base, LANES_WALL_PROBE_MS), not the next pump; after MAIN_FAIL_MAX (${MAIN_FAIL_MAX}) failed turns it is parked and the stuck path tells Joey once (疑似卡死); the next good turn lets it go once; failing again it is closed and Joey is told which`, async () => {
+test(`WO-201 (e): a StopFailure that is not an account kind: a peer item waits its backoff (the wall's base, LANES_WALL_PROBE_MS), not the next pump; after MAIN_FAIL_MAX (${MAIN_FAIL_MAX}) failed turns it is parked and the stuck path tells Joey once (疑似卡死); the next good turn lets it go once; failing again it is closed and Joey is told which`, async () => {
   const g = await startMain()
-  const id = await joey('e: 重算十一月的月報')
+  E().open('ev-201e', { class: 'peer', owner: 'main', from: 'eve', text: 'e', obligations: [{ kind: 'main', level: 'handed', owner: 'main', handoff: 'ho-201e' }] })
+  const id = M().enqueue('peer', { method: 'notifications/claude/channel', params: { content: 'e: 重算十一月的月報', meta: { chat_id: 'eve', user: 'eve', btcc_msg_id: '92010' } } }, { via: 'tg', event: 'ev-201e' })
+  await M().pump(); await sleep(10)
   for (let i = 1; i < MAIN_FAIL_MAX; i++) {
     expect(state(id)).toBe('offered')
     const p = P()

@@ -697,7 +697,7 @@ export function createMain(E: MainEnv) {
     && !(batchWaitMs() > 0 && now - (Date.parse(String(r.batched_at ?? r.ts)) || now) >= batchWaitMs())
   /** WO-201 (point 4): an item whose turn failed (failTurn) waiting for its retry time (`fail_retry_at`), or parked at the cap (reason stop_failure_cap):
    *  neither offered nor pulled nor riding until then (the gen's next final Stop lets them go at once: releaseFailed) */
-  const waitsRetry = (r: Row, now = Date.now()): boolean => r.state === 'queued' && (r.reason === 'stop_failure_cap' || Number(r.fail_retry_at ?? 0) > now)
+  const waitsRetry = (r: Row, now = Date.now()): boolean => r.state === 'queued' && ((r.kind !== 'joey' && r.reason === 'stop_failure_cap') || Number(r.fail_retry_at ?? 0) > now)
   const handback = (r: Row): boolean => r.onsen_items?.some((ref: ItemRef) => ref.main) === true
   const waitingForBatch = (r: Row, now = Date.now()) => waitForStop(r.attention, now) &&
     now - r.attention.at < Math.max(r.idle_delay ?? 0, idleDelay(handoffWakes(now)))
@@ -1539,16 +1539,16 @@ export function createMain(E: MainEnv) {
     tellJoey(`${lines.join('\n')}已列入待辦。全文：message("${id}")`,
       'main-cut', [...new Set(told.map(r => String(r.event ?? '')).filter(Boolean))])
   }
-  type FailedTurn = { err: string; now: number; parked: Row[]; closed: Row[] }
+  type FailedTurn = { err: string; now: number; retrying: Row[]; parked: Row[]; closed: Row[] }
   /** WO-201 (point 4, inventory L5): turn `p` of gen `g` ended in a StopFailure that is not an account kind (server_error, an overload, unknown). An item
    *  with output gets one hold (case 4: holdCut, cut_by stop_failure:<err>). A failed retry of that hold, or an item with no known
    *  output, is offered again after a backoff, wallBackoff(err, fails − 1) (for these kinds the main wall's base,
-   *  LANES_WALL_PROBE_MS 300 s; it was the next 5-second pump, no gap and no cap). `fails` counts the failed turns per item; the MAIN_FAIL_MAX-th parks it
+   *  LANES_WALL_PROBE_MS 300 s; it was the next 5-second pump, no gap and no cap). `fails` counts the failed turns per item; from MAIN_FAIL_MAX on a person is retried with an alarm each time. Only a program is parked
    *  (reason stop_failure_cap: neither offered nor pulled) and takes the stuck path (the episode opens; Joey is told once, main-stuck). The gen's next final
    *  Stop (the model answers again) lets the waiting and the parked items go (releaseFailed), a parked one once: failing again it is closed (done, reason
    *  stop_failure_gave_up) and Joey is told which. An item offered and never bound was not in the turn: queued again as before. The gen is idle, as before */
   function failTurn(g: Row, p: string, err: string): void {
-    const failure: FailedTurn = { err, now: Date.now(), parked: [], closed: [] }
+    const failure: FailedTurn = { err, now: Date.now(), retrying: [], parked: [], closed: [] }
     const { now, parked, closed } = failure
     const rs = unsettled(g, p)
     const held: Row[] = []
@@ -1576,6 +1576,9 @@ export function createMain(E: MainEnv) {
     const back = { gen: null, prompt_id: null, via_pull: null, fails }
     if (fails < MAIN_FAIL_MAX) {
       J().write('msg', r.id, 'queued', { ...back, reason: `stop_failure:${err}`, fail_retry_at: now + backoff(err, fails - 1) })
+    } else if (r.kind === 'joey') {
+      J().write('msg', r.id, 'queued', { ...back, reason: `stop_failure:${err}`, fail_retry_at: null })
+      failure.retrying.push(r)
     } else if (!r.fail_released) {
       J().write('msg', r.id, 'queued', { ...back, reason: 'stop_failure_cap', fail_retry_at: null })
       parked.push(r)
@@ -1586,6 +1589,10 @@ export function createMain(E: MainEnv) {
   }
   function reportFailures(g: Row, failure: FailedTurn): void {
     const { err, now, parked, closed } = failure
+    for (const r of failure.retrying) {
+      const n = r.fails
+      tellJoey(`主線疑似卡死：1 則訊息交給它 ${n} 次，${n} 次回合都以錯誤結束（${err}）：「${contentOf(r).replace(/\s+/g, ' ').slice(0, 60)}」。`, 'main-stuck')
+    }
     if (parked.length) {
       const queued = items(r => r.state === 'queued' && owed(r)).length
       const text = `主線疑似卡死：${parked.length} 則訊息交給它 ${MAIN_FAIL_MAX} 次，${MAIN_FAIL_MAX} 次回合都以錯誤結束（${err}），先不再交給它：${parked.filter(r => r.kind !== 'digest').map(r => `「${contentOf(r).replace(/\s+/g, ' ').slice(0, 60)}」`).join('、')}。主線下一次正常結束一個回合，我會再交給它一次。有 ${queued} 則訊息等它。`

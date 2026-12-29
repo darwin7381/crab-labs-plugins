@@ -909,11 +909,11 @@ test('WO-S1: a tool call before a process cut does not settle a failed retry', a
   expect(d.notices).toEqual([])
 })
 
-test('WO-S1: repeated server errors with tool output reach the cap and tell Joey after the final retry', async () => {
+test('WO-S1: repeated server errors with tool output keep the person eligible and raise the alarm each time from the cap', async () => {
   const error = 'server_error'
   const d = liveMain(), id = d.add('joey', '100')
   const notices: string[] = []
-  d.env.tellJoey = (text, rule) => { if (rule === 'main-cut') notices.push(text) }
+  d.env.tellJoey = (text, rule) => { if (rule === 'main-stuck') notices.push(text) }
   await d.flush()
   async function attempt(prompt: string, failure: string) {
     expect(d.journal.get('msg', id)?.state).toBe('offered')
@@ -922,22 +922,16 @@ test('WO-S1: repeated server errors with tool output reach the cap and tell Joey
     await d.hook('StopFailure', prompt, { error: failure })
   }
   await attempt('first', 'rate_limit')
-  for (let i = 1; i <= MAIN_FAIL_MAX; i++) {
+  for (let i = 1; i <= MAIN_FAIL_MAX + 1; i++) {
     setSystemTime(Date.now() + 3600_000)
     d.clear()
     await d.flush()
     await attempt('retry-' + i, error)
-    expect(d.journal.get('msg', id)).toMatchObject({ state: 'queued', fails: i })
+    expect(d.journal.get('msg', id)).toMatchObject({ reason: 'stop_failure:server_error', fails: i })
+    expect(notices).toHaveLength(Math.max(0, i - MAIN_FAIL_MAX + 1))
   }
-  expect(d.journal.get('msg', id)?.reason).toBe('stop_failure_cap')
-  expect(notices).toBeEmpty()
-  await d.hook('UserPromptSubmit', 'healthy')
-  await d.hook('Stop', 'healthy', { phase: 'final' })
   await d.flush()
-  await attempt('last', error)
-  expect(d.journal.get('msg', id)).toMatchObject({ state: 'done', reason: 'stop_failure_gave_up', fails: MAIN_FAIL_MAX + 1 })
-  expect(notices).toHaveLength(1)
-  expect(notices[0]).toContain('message("ho-cut-' + id + '")')
+  expect(d.journal.get('msg', id)?.state).toBe('offered')
 })
 
 test.each([0, 2])('WO-S1: only %i recent cuts from a 72-row legacy cleanup need review', async recent => {
@@ -1089,4 +1083,39 @@ test('TG 9392: a restarted main still at the wall follows up on its stuck alert 
   expect(lines[2]).toContain('使用限制')
   expect(lines[2]).not.toMatch(/恢復|解除|quota details|\n/)
   expect(d.main.currentGen()?.state).toBe('walled')
+})
+
+test('a person is offered again and an alarm is sent on every StopFailure from three through ten', async () => {
+  const d = liveMain(), id = d.add('joey', '100')
+  const alarms: string[] = []
+  d.env.tellJoey = (text, rule) => { if (rule === 'main-stuck') alarms.push(text) }
+  await d.flush()
+  for (let n = 1; n <= 10; n++) {
+    const p = 'turn-' + n
+    expect(d.journal.get('msg', id)?.state).toBe('offered')
+    await d.hook('UserPromptSubmit', p, { dids: [id] })
+    await d.hook('StopFailure', p, { error: 'server_error' })
+    if (n < MAIN_FAIL_MAX) setSystemTime(Date.now() + 3600_000)
+    await d.flush()
+    expect(d.journal.get('msg', id)).toMatchObject({ state: 'offered', fails: n })
+    expect(alarms).toHaveLength(Math.max(0, n - MAIN_FAIL_MAX + 1))
+    if (n >= MAIN_FAIL_MAX) expect(alarms.at(-1)).toContain(`交給它 ${n} 次`)
+  }
+  expect(alarms.join('')).not.toContain('先不再交給它')
+})
+
+test.each([false, true])('a personal item from an old cap is neither stranded nor closed (released=%s)', async released => {
+  const d = liveMain()
+  d.journal.write('msg', 'legacy', 'queued', {
+    kind: 'joey', via: 'tg', fails: MAIN_FAIL_MAX, fail_released: released,
+    reason: released ? 'stop_failure_released' : 'stop_failure_cap',
+    notif: { method: 'notifications/claude/channel', params: { content: 'ask', meta: { chat_id: '44' } } },
+  })
+  await d.flush()
+  expect(d.offers).toEqual([['legacy']])
+  await d.hook('UserPromptSubmit', 'old', { dids: ['legacy'] })
+  await d.hook('StopFailure', 'old', { error: 'server_error' })
+  await d.flush()
+  expect(d.offers).toEqual([['legacy'], ['legacy']])
+  expect(d.notices).toEqual(['main-stuck'])
 })
