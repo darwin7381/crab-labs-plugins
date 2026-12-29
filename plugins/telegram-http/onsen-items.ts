@@ -133,6 +133,14 @@ export class ItemPeek {
     this.due.unref()
   }
 
+  routeFailed(id: string, error: unknown): void {
+    const delay = Math.min(30_000, (this.failures.get(id)?.delay ?? 500) * 2)
+    const at = Date.now() + delay
+    this.failures.set(id, { at, delay })
+    this.dueAt(at)
+    this.mode.log('onsen take: routing ' + id + ' failed: ' + error)
+  }
+
   private async routeWaiting(row: InboxItem, heldVersion?: number): Promise<void> {
     // Ruling 54: the list itself identifies the new recipient and carries the note. A lane
     // can still be exiting with an older version in its journal when this change arrives.
@@ -180,15 +188,12 @@ export class ItemPeek {
           else if ((failure || this.previous.get(it.id) !== it.version) && this.seen.get(it.id) !== it.version) {
             try {
               await this.routeWaiting(it, version)
-              this.failures.delete(it.id)
+              // Receipt failure may race the completion of local command routing.
+              if (this.failures.get(it.id) === failure) this.failures.delete(it.id)
               if (g !== this.generation) return
               this.routed = true
             } catch (error) {
-              const delay = Math.min(30_000, (failure?.delay ?? 500) * 2)
-              const at = Date.now() + delay
-              this.failures.set(it.id, { at, delay })
-              this.dueAt(at)
-              this.mode.log('onsen take: routing ' + it.id + ' failed: ' + error)
+              this.routeFailed(it.id, error)
             }
           }
         }

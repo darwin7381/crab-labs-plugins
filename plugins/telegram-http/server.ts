@@ -758,6 +758,19 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
     return Onsen.withSender('system:control', send, { idemKey, requireAcceptance: !item })
   }
   const name = user || userId
+  const forced = ['/clear', '/stop', '/sigint', '/cancel', '/restart', '/kill_stuck', '/kill-stuck'].includes(cmd)
+  const marker = forced && item ? 'forced:' + item.onsen_item_id : undefined
+  // Keep the take and its retry off the local control path. Only the receipt
+  // is owed on a later peek, including after a daemon restart.
+  async function forcedReceipt(row: ItemRef, outcome: 'completed' | 'not_applied'): Promise<void> {
+    const receiver = itemReceiver, peek = itemPeek, id = row.onsen_item_id
+    try {
+      const got = await receiver?.receive([row], false, true)
+      if (got?.gone.has(id)) return
+      if (got?.given.has(id) && receiver?.report([row], outcome)) return
+      throw new Error('command item not available')
+    } catch (err) { peek?.routeFailed(id, err) }
+  }
   if (item) {
     const control = mainModelCommand || isControlEnabled() && (sharedTuiCommands().includes(cmd) || controlCommandsForBotApi().some(c => '/' + c.command === cmd) || ['/kill-stuck', '/sessions', '/list'].includes(cmd))
     const roamer = isRoamerEnabled() && (roamerCommandsForBotApi().some(c => '/' + c.command === cmd) || ['/list', '/whoami', '/sessions', '/kill-stuck'].includes(cmd))
@@ -767,8 +780,12 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
       if (!roamerItems!.selectedFor(item.destination)) return true
       here.destination = item.destination
     }
-    if (!itemReceiver || !(await itemReceiver.receive([item])).given.has(item.onsen_item_id)) throw new Error('command item not available')
-    if (targetCommand && !roamerItems!.selectedFor(item.destination)) { itemReceiver.report([item], 'not_taken'); return true }
+    if (marker) {
+      if (inboundStore?.isDone(marker)) { void forcedReceipt(item, 'completed'); return true }
+    } else {
+      if (!itemReceiver || !(await itemReceiver.receive([item])).given.has(item.onsen_item_id)) throw new Error('command item not available')
+      if (targetCommand && !roamerItems!.selectedFor(item.destination)) { itemReceiver.report([item], 'not_taken'); return true }
+    }
   }
   let handled = false
   const hooks = item && watchItemSwitch(item)
@@ -797,7 +814,15 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
       return false
     }), h => h !== false)
     return handled
-  } finally { if (item && !hooks?.pending) itemReceiver?.report([item], handled ? 'completed' : 'not_applied') }
+  } finally {
+    if (item && !hooks?.pending) {
+      const outcome = handled ? 'completed' : 'not_applied'
+      if (marker) {
+        if (handled) inboundStore?.finish([marker])
+        void forcedReceipt(item, outcome)
+      } else itemReceiver?.report([item], outcome)
+    }
+  }
 }
 /** WO-197 segment 2 (CONTRACT §7d): the Onsen thread a connector's person_message is in: its own `thread` (Onsen ≥ the field; learned for the reply
  *  tool's topic), else its client.thread looked up (GET /conversations/<id>/threads?client_thread=); undefined: outside threads, or not known */

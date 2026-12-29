@@ -3868,3 +3868,23 @@ test('a take cancellation notice reaches the main with its own peer id', async (
   expect(row().notif.params.meta).toMatchObject({ user: 'eve', no_reply: 'true', onsen_peer_id: 'cm812' })
   expect(row().onsen_items[0].onsen_item_id).toBe('812')
 })
+
+test.each([false, true])('a refused take does not withhold the stop, replay only the receipt (restart=%s)', async restart => {
+  const d = await daemon({ CHANNEL_BOT_TMUX_SESSION: 'test-pane' }, 200, root => {
+    writeFileSync(join(root, 'tmux'), '#!/bin/sh\necho "$*" >> "$TMPDIR/tmux-calls"\n', { mode: 0o700 })
+    return { PATH: root + ':' + process.env.PATH }
+  })
+  const path = '/v1/members/adam/items/take'
+  d.f.refusals.set(path, Array(10).fill(403))
+  const row = d.f.add('/stop', 'message', { from: 'joey', from_kind: 'person' })
+  const calls = join(d.root, 'tmux-calls')
+  const keys = () => existsSync(calls) ? readFileSync(calls, 'utf8').split('\n').filter(l => l.endsWith(' C-c')) : []
+  await waitFor(() => d.f.calls.some(c => c.path === path))
+  expect(row.state).toBe('waiting')
+  expect(keys()).toEqual(['send-keys -t test-pane C-c'])
+  if (restart) await d.restart(() => { d.f.refusals.delete(path) })
+  else d.f.refusals.delete(path)
+  await waitFor(() => row.state === 'completed')
+  expect(keys()).toEqual(['send-keys -t test-pane C-c'])
+  expect(d.journal().filter(r => r.notif?.params?.content === '/stop')).toHaveLength(0)
+}, 15000)
