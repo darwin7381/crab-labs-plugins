@@ -95,6 +95,7 @@ export type MainEnv = {
   /** Scheduled probe of the lanes' rate limit, when the router itself is doing the probing. */
   nextLaneProbe?: () => number | undefined
   /** delay before retrying a turn that failed with a non-account error */
+  personRetryMs?: number // test clock only
   wallBackoff?: (kind: string, failures: number) => number
   /** WO-120: the agent's usage-wall state (usage_wall.py, read by usage-wall.ts) for the wall episode that began at `wallSinceMs`: 'walled' = the
    *  keeper probes outside the session, so no item is fed to the wall; cleared (clearedMs) = its probe (or a genuine turn) got an answer: one
@@ -280,6 +281,22 @@ export function createMain(E: MainEnv) {
   let finalStops = 0
   let localResumeInFlight: CutTurn | undefined
   let pumpPending = false
+  let itemAlarm = false
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
+  let retryDue = Infinity
+  // The 20-second unbound claim must not expire between the 15-second
+  // deadline and a slow periodic tick. Wake only at the next release.
+  function armRetry(at: number) {
+    if (stopped || at <= Date.now() || at >= retryDue) return
+    if (retryTimer) clearTimeout(retryTimer)
+    retryDue = at
+    retryTimer = setTimeout(() => {
+      retryDue = Infinity
+      if (stopped) return
+      for (const r of items(r => r.state === 'queued' && r.onsen_items && r.fail_retry_at)) armRetry(r.fail_retry_at)
+      void pump('own')
+    }, Math.max(0, at - Date.now()))
+  }
   let stopped = false
   let active = 0
   const drains: (() => void)[] = []
@@ -287,6 +304,7 @@ export function createMain(E: MainEnv) {
   // the original pass (including an awaited inbox lookup or offer) to exit.
   function stop(): Promise<void> {
     stopped = true
+    if (retryTimer) clearTimeout(retryTimer)
     pumpPending = false
     if (timer) clearTimeout(timer)
     return active ? new Promise(resolve => drains.push(resolve)) : Promise.resolve()
@@ -404,6 +422,7 @@ export function createMain(E: MainEnv) {
     }
     const at = latestMain()?.undelivered_since
     if (at != null) stuck = { gen: cur, prompt: null, at, undelivered: true }
+    for (const r of items(r => r.state === 'queued' && r.onsen_items && r.fail_retry_at)) armRetry(r.fail_retry_at)
     armCountdown(items(r => r.countdown && r.state === 'queued').at(-1))
     resumes.restoreLines(J())
     restoredThrough = J().lastMessage
@@ -648,6 +667,7 @@ export function createMain(E: MainEnv) {
       ...(o.batched ? { reason: 'batched', batched_at: new Date().toISOString() } : {}) })
     seq++
     const row = J().get('msg', id)!
+    if (retry) armRetry(retry)
     if (row.countdown) armCountdown(row)
     const held = heldForCountdown(row)
     if (held && row !== alarm && countdownLimit(row) < timerAt) armCountdown(alarm)
@@ -1362,7 +1382,7 @@ export function createMain(E: MainEnv) {
       } else receiver?.report([ref], outcome === 'cut_person' && !personMessage(ref) ? 'cut' : outcome, { half_done: hasOutput(outputOf(g, r)), ...fields })
     }
     const person = failure && r.state === 'bound' && (r.onsen_items as ItemRef[]).find(personMessage)
-    const retry = person && failure ? failure.now + backoff(failure.err, person.failures ?? 0) : null
+    const retry = person && failure ? failure.now + (E.personRetryMs ?? 15_000) : null
     closeItem(r, { reason: outcome, gen: null, ...(retry && { item_retry_at: retry }), ...(r.resume_claim ? { resume_claim: { ...r.resume_claim, terminal: { outcome, fields } } } : {}) })
     return true
   }
@@ -1633,7 +1653,8 @@ export function createMain(E: MainEnv) {
   function reportFailures(g: Row, failure: FailedTurn): void {
     const { err, now, parked, closed } = failure
     const taken = failure.retrying.some(r => r.onsen_items)
-    if (taken || (failure.retrying.length && !stuck && !parked.length)) {
+    if (taken ? !itemAlarm : (failure.retrying.length && !stuck && !parked.length)) {
+      if (taken) itemAlarm = true
       const previews = failure.retrying.map(r => `「${contentOf(r).replace(/\s+/g, ' ').slice(0, 60)}」`).join('、')
       // Only this alarm is local even when the server owns the count.
       if (!taken) stuck = { gen: g.id, prompt: null, at: now }
@@ -1652,7 +1673,8 @@ export function createMain(E: MainEnv) {
   /** WO-201 (point 4): the gen ended a turn with a final Stop: the model answers again. The items a failed turn left waiting go now; the parked ones go once
    *  (fail_released: parked again they are closed) */
   function releaseFailed(): void {
-    const rs = items(r => !r.onsen_items && waitsRetry(r))
+    itemAlarm = false
+    const rs = items(r => waitsRetry(r))
     for (const r of rs) J().write('msg', r.id, 'queued', r.reason === 'stop_failure_cap' ? { reason: 'stop_failure_released', fail_released: true, fail_retry_at: null } : { fail_retry_at: null })
     if (rs.length) E.log('info', `lanes: a turn of the main ended with Stop: ${rs.length} item(s) a failed turn left waiting are offered again`)
   }

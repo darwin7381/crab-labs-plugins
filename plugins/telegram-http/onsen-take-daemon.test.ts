@@ -54,8 +54,8 @@ async function waitFor(ok: () => boolean | Promise<boolean>, ms = 5000) {
   while (!await ok() && Date.now() < end) await Bun.sleep(15)
   expect(await ok()).toBe(true)
 }
-async function daemon(env: Record<string, string> = {}, initialMode = 200, setup?: (root: string, f: ReturnType<typeof fakeItems>) => Record<string, string> | Promise<Record<string, string>>, actionPort?: number) {
-  const f = fakeItems(env.LANES_AGENT || 'adam', actionPort, env.ROAMER_MODE === '1' ? Date.now : undefined), root = mkdtempSync(join(tmpdir(), 'take-daemon-')), state = join(root, 'tg'), lanes = join(root, '.lanes')
+async function daemon(env: Record<string, string> = {}, initialMode = 200, setup?: (root: string, f: ReturnType<typeof fakeItems>) => Record<string, string> | Promise<Record<string, string>>, actionPort?: number, clock?: () => number) {
+  const f = fakeItems(env.LANES_AGENT || 'adam', actionPort, env.ROAMER_MODE === '1' ? Date.now : clock), root = mkdtempSync(join(tmpdir(), 'take-daemon-')), state = join(root, 'tg'), lanes = join(root, '.lanes')
   clean.push(async () => { try { await f.stop() } finally { rmSync(root, { recursive: true, force: true }) } })
   f.mode(initialMode)
   for (const dir of [state, lanes, join(root, 'home')]) mkdirSync(dir)
@@ -108,7 +108,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
   return { f, root, lanes, state, proc, base, journal, log, restart }
 }
 
-async function connectedMain(setup?: (root: string) => Record<string, string>, actionPort?: number) {
+async function connectedMain(setup?: (root: string) => Record<string, string>, actionPort?: number, clock?: () => number) {
   const sid = randomUUID(), pid = process.pid, turn = 'person-prompt'
   let registryFile = '', transcript = '', entry: Record<string, unknown> = {}
   const d = await daemon({ MCP_READY_DELAY_MS: '50' }, 200, root => {
@@ -122,7 +122,7 @@ async function connectedMain(setup?: (root: string) => Record<string, string>, a
     entry = { pid, sessionId: sid, cwd: root, kind: 'interactive', entrypoint: 'cli', status: 'idle', statusUpdatedAt: Date.now() }
     writeFileSync(registryFile, JSON.stringify(entry))
     return setup?.(root) ?? {}
-  }, actionPort)
+  }, actionPort, clock)
   const headers = { Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json' }
   const hook = async (event: string, more = {}) => {
     const resp = await fetch(d.base + '/lanes/main-event', { method: 'POST', headers,
@@ -3911,18 +3911,21 @@ test('a held compact Item neither blocks forced Items nor returns at the 20 seco
 }, 38000)
 
 test('take StopFailure spaces repeated attempts without holding the next text', async () => {
-  const { d, offers, hook } = await connectedMain(() => ({ LANES_WALL_PROBE_MS: '5000' }))
+  const { d, offers, hook, registryFile, entry } = await connectedMain(() => ({ LANES_WALL_PROBE_MS: '100' }), undefined, Date.now)
   const bad = d.f.add('backoff-target')
+  const fresh = setInterval(()=>writeFileSync(registryFile,JSON.stringify({...entry,statusUpdatedAt:Date.now()})),1000)
+  clean.push(async()=>clearInterval(fresh))
   const attempts = () => offers.filter(n => n.content.includes(bad.id))
   const times: number[] = []
-  for (let i=0; i<3; ++i) {
-    await waitFor(() => attempts().length > i, 12000)
+  for (let i=0; i<4; ++i) {
+    await waitFor(() => attempts().length > i, 22000)
     times.push(Date.now())
+
     const prompt_id = 'err-' + i
     await hook('UserPromptSubmit', { prompt_id, dids: [attempts()[i].meta.did] })
     await waitFor(() => bad.claim?.session_id === 'main')
     await hook('StopFailure', { prompt_id, error: 'unknown' })
-    await waitFor(() => bad.failures >= i+1)
+    await waitFor(() => bad.failures >= Math.min(3,i+1))
     if (i === 0) {
       const next = d.f.add('instant-new-input')
       await waitFor(() => offers.some(n => n.content.includes(next.id)), 4000)
@@ -3932,6 +3935,11 @@ test('take StopFailure spaces repeated attempts without holding the next text', 
       await hook('Stop', { prompt_id:'good', phase:'final' })
     }
   }
-  console.log('item failures at', times.map(t=>t-times[0]))
-  for (let i=1; i<3; ++i) expect(times[i]-times[i-1]).toBeGreaterThanOrEqual(4900)
-}, 40000)
+  const alarms = readFileSync(join(d.lanes,'ledger.jsonl'),'utf8').trim().split('\n')
+    .map(line=>JSON.parse(line)).filter(r=>r.refs?.tier_rule==='main-stuck')
+  console.log('item failures at', times.map(t=>t-times[0]),'alarms',alarms.length)
+  expect(alarms).toHaveLength(1)
+  expect(alarms[0].text).toContain('3 次回合都以錯誤結束（unknown）')
+  expect(times[1]-times[0]).toBeLessThan(10000)
+  for (let i=2; i<4; ++i) expect(times[i]-times[i-1]).toBeGreaterThanOrEqual(14900)
+}, 60000)

@@ -134,7 +134,7 @@ async function mainRig(backoff = 300_000, onOffer = async () => true, restart?: 
   let legacyCopy = false
   const deliveries = new PeerDeliveries('adam', r.dir, console.warn)
   const env: MainEnv = { journal, peerDelivery: deliveries.delivered, agent: 'adam', takingItems: () => !legacyCopy && r.mode.active, writeItem: write => writer.write(write), writtenItemId: key => r.client.writtenItemId(key), itemReceiver: () => legacyCopy ? undefined : r.receiver, log: () => {}, offer: async n => { offers.push(n); return onOffer() },
-    wallBackoff: () => backoff, registry: { mainForAdoption: () => null, backgroundAgents: () => bg },
+    personRetryMs: backoff === 0 ? 0 : undefined, wallBackoff: () => backoff, registry: { mainForAdoption: () => null, backgroundAgents: () => bg },
     streamOpen: () => true, memberState: () => member, expectedSession: () => [sid], pidAlive: n => n !== pid || oldPidAlive, context: () => '', info: () => null,
     genChanged: () => {}, refused: () => {}, done: () => {}, undone: () => {},
     restartSession: async retryPid => { restarts.push(sid); await restart?.(retryPid); return sid }, tellJoey: (_s, rule) => notices.push(rule),
