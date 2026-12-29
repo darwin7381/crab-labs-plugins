@@ -3959,3 +3959,49 @@ test('answered at cut: the main boot path retires handled deliveries without a r
   expect(started.items(x=>x.review_ids?.includes(id))).toEqual([])
   await started.stop()
 })
+
+for (const edge of ['same','switch','offline']) {
+  test('surviving background at restart: '+edge,async()=>{
+    const r=await mainRig()
+    const row=r.f.add('survives')
+    await r.bind(row)
+    await r.hook('Stop',{phase:'final'})
+    r.f.advance(REGISTRY_SETTLE_MS+1)
+    r.status('idle',1)
+    await r.sync()
+    expect(r.outcomes(row.id)).toEqual(['in_session','background'])
+    const c=new Claims(r.file,r.client,()=>{},()=>{},r.f.now)
+    clean.push(()=>c.stop())
+    c.restoreMessageIds(r.journal)
+    r.client.watchItemReports(l=>c.replay(l),(...a)=>c.acknowledged(...a))
+    c.cutUnfinished()
+    await r.sync()
+    expect(r.outcomes(row.id)).toEqual(['in_session','background'])
+    c.statusRecord(edge==='switch'?'other':r.sid,edge==='offline'?'offline':'idle',()=>1,0,true)
+    if(edge==='same') {
+      c.finalStop(r.sid,'next')
+      c.statusRecord(r.sid,'idle',()=>0,0,true)
+    }
+    await r.sync()
+    expect(r.outcomes(row.id)).toEqual(['in_session','background',edge==='same'?'completed':'cut'])
+  })
+}
+for (const edge of ['clear','restart','stop','journal','top']) {
+  test('no_reply after reading: '+edge, async()=>{
+    const r=await mainRig()
+    const row=r.f.add('quiet','call',{from:'eve',payload:{text:'news',no_reply: !['journal','top'].includes(edge)}})
+    if(edge==='top') Object.assign(row,{no_reply:true})
+    const did=await r.bind(row)
+    r.claims.restoreMessageIds(r.journal)
+    if(edge==='journal')r.journal.write('msg',did,'bound',{notif:{params:{meta:{no_reply:'true'}}}})
+    if(edge==='clear')await r.hook('SessionStart',{source:'clear',session_id:crypto.randomUUID()})
+    else if(edge==='restart')r.claims.cutUnfinished()
+    else {
+      await r.hook('Stop',{phase:'final'})
+      r.f.advance(REGISTRY_SETTLE_MS+1)
+      r.status('idle',1)
+    }
+    await r.sync()
+    expect(r.outcomes(row.id)).toEqual(['in_session','completed'])
+  })
+}

@@ -12,7 +12,7 @@ const intermediate = new Set<Outcome>(['in_session', 'owed', 'background', 'stuc
 const week = 7 * 86400_000
 type Claim = {
   claim_id: string; taken_at: string; offer_version?: number; taken_version?: number; session_id?: string; in_session_at?: string; last_outcome?: Outcome
-  mail_id?: string; mailText?: string
+  mail_id?: string; mailText?: string; no_reply?: true
   turn?: string; registry_session?: string; conversation?: string; message_id?: string; replies?: string[]
   context?: string; read_mail?: string
   peerResultKeyFree?: true; alertCall?: true
@@ -304,12 +304,15 @@ export class Claims implements ClaimStore {
   // A reply can outlive the turn and the process. Check the delivery of
   // this offer, never a preceding version of the same Item.
   private answered(id: string, row: Claim): boolean {
-    if (row.replies?.length) return true
+    if (row.replies?.length || (row.in_session_at && row.no_reply)) return true
     if (!this.journal) return false
     for (const msg of this.journal.deliveries(id)) {
-      if (!['reply','mailbox_check','mailbox_decide','mailbox_reply','send_to_agent'].includes(msg.handled_by)) continue
-      if (msg.onsen_items?.some((r: ItemRef) => r.onsen_item_id === id &&
-          (row.offer_version == null || r.onsen_version === row.offer_version))) return true
+      if (!msg.onsen_items?.some((r: ItemRef) => r.onsen_item_id === id &&
+          (row.offer_version == null || r.onsen_version === row.offer_version))) continue
+      if (['reply','mailbox_check','mailbox_decide','mailbox_reply','send_to_agent'].includes(msg.handled_by)) return true
+      // Old claim files lack this bit. Read the bound notification and event.
+      if (row.in_session_at && (msg.notif?.params?.meta?.no_reply === 'true' ||
+          (msg.event && this.journal.get('event',msg.event)?.no_reply === true))) return true
     }
     return false
   }
@@ -323,6 +326,9 @@ export class Claims implements ClaimStore {
     for (const id of this.held()) {
       if (inReview?.has(id) && this.wasOwed(id)) continue
       const row = this.rows[id]!
+      // A daemon restart alone does not end a settled turn's background
+      // work. The member record detects a session change or an offline main.
+      if (!row.target && row.last_outcome === 'background' && !this.answered(id,row)) continue
       // A finished turn's receipt may already be in the result spool after a crash.
       if (needsReceipt(row) && (row.last_outcome === 'owed' || row.stop)) this.complete(id, row)
       else this.report(id, 'cut')
@@ -350,7 +356,8 @@ export class Claims implements ClaimStore {
     const run = row.kind === 'schedule' || row.kind === 'alert' ? runOf(Object.fromEntries(row.refs.map(r => [r.kind, r.value])), row.payload.run_id) : null
     // A reply's call_id belongs to its addressee as caller. Its own Item still needs delivery.
     const call = row.call_id && !row.refs.some(ref => ref.kind === 'call' && ref.value === row.call_id) ? row.call_id : null
-    this.rows[row.id] = { ...(row.kind === 'call' && call && { peerResultKeyFree: true }), ...(run && { run_id: run }), ...(call && { call_id: call }), claim_id: claim.id, taken_at: claim.taken_at, offer_version: ref.onsen_version, ...(ref.main ? { handback: true } : {}), ...(forMain ? { forMain: true } : {}), conversation: ref.conversation, target: ref.target, ...(ref.mail_call_reply && { read_mail: ref.mail_id }), ...(row.kind === 'schedule' ? { scheduled: true } : {}),
+    const quiet = (row as { no_reply?: unknown }).no_reply === true || row.payload?.no_reply === true
+    this.rows[row.id] = { ...(quiet && {no_reply:true as const}), ...(row.kind === 'call' && call && { peerResultKeyFree: true }), ...(run && { run_id: run }), ...(call && { call_id: call }), claim_id: claim.id, taken_at: claim.taken_at, offer_version: ref.onsen_version, ...(ref.main ? { handback: true } : {}), ...(forMain ? { forMain: true } : {}), conversation: ref.conversation, target: ref.target, ...(ref.mail_call_reply && { read_mail: ref.mail_id }), ...(row.kind === 'schedule' ? { scheduled: true } : {}),
       ...(row.kind === 'alert' && call && { alertCall: true }),
       ...(row.kind === 'mail' && row.mail_id && row.payload.ring !== true && row.payload.wake !== 'mail' && { mail_id: row.mail_id }),
       ...(message != null ? { message_id: String(message) } : {}), ...(context ? { context } : {}) }
