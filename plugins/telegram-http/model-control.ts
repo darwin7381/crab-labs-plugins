@@ -9,7 +9,7 @@ import { transcriptMark, type Mark } from './transcript-lines.ts'
 
 // writable: the input box takes a new message without joining a queue of other messages.
 // typable: the input box takes keys at all (an empty box, also under queued messages).
-type Screen = { kind: 'idle' | 'busy' | 'blocked' | 'limit' | 'confirm' | 'synchronized'; description: string; setting?: 'model' | 'effort'; target?: string; options?: MenuOption[]; choice?: number; writable?: boolean; typable?: boolean; queued?: string; modelToast?: string; effortToast?: string; draft?: string }
+type Screen = { kind: 'idle' | 'busy' | 'blocked' | 'limit' | 'confirm' | 'synchronized'; description: string; menu?: boolean; setting?: 'model' | 'effort'; target?: string; options?: MenuOption[]; choice?: number; writable?: boolean; typable?: boolean; queued?: string; modelToast?: string; effortToast?: string; draft?: string }
 type Pane = Screen & { id: string; text: string }
 type BoundPane = { main: ModelMain; pane: Pane }
 type PaneFailure = { reason: string; state: 'absent' | 'unidentified' | 'changed' }
@@ -107,7 +107,7 @@ export function modelScreen(snap: Snap, busy = false): Screen {
     }
   }
   if (facts.menu_open) {
-    return { kind: 'blocked', description: menuHeading || facts.question.split('\n')[0] || facts.options[0]?.text || '其他選單' }
+    return { kind: 'blocked', menu: true, description: menuHeading || facts.question.split('\n')[0] || facts.options[0]?.text || '其他選單' }
   }
   // Mid-turn the toast stands alone above the box; on an idle prompt it is the ⎿ output of the command.
   const latest = toastLine(above.at(-1) ?? '')
@@ -300,7 +300,16 @@ export class MainModelControl {
     const prior = this.submitted
     this.overtaken = undefined
     this.submitted = undefined
-    if (!prior) return
+    if (!prior) {
+      // The command which opened this picker may already have returned.
+      const main = this.io.main()
+      if (!main || main === 'unidentified') return
+      const live = await this.pane(main)
+      if (turn === this.turn && live && (live.menu || live.kind === 'confirm')) {
+        await this.io.key(live.id, 'Escape')
+      }
+      return
+    }
     const pane = await this.pane(prior.main)
     if (turn !== this.turn || !pane || pane.id !== prior.id) return
     if (this.ownsConfirmation(prior.command, pane) || (prior.command === '/compact' && pane.kind === 'busy')) {
