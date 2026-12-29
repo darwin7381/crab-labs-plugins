@@ -484,6 +484,9 @@ export function createMain(E: MainEnv) {
     const by = refusedBy(r)
     return by != null && !!g && by !== String(g.id)
   }
+  // A screen waiting for input is a menu or a permission question. A stale busy
+  // record is not. Keep canTake for programs, the lease and the stuck watch.
+  const pastRecord = (r: Row, g: Row) => personNow(r, g) && member() !== 'waiting'
   /** An item already refused or interrupted by this wall waits for the clear. A person's own message never waits (personNow). */
   function wallAllows(r: Row, wall: ReturnType<typeof wallDelivery>, probe = false, g = currentGen()): boolean {
     if (r.cut_by === 'gen_end' && !accountFailure(r.reason)) return !wall.active
@@ -648,7 +651,7 @@ export function createMain(E: MainEnv) {
       ? `batched: rides the next delivery until the batch limit or the mail due window at ${new Date(o.fields.wake_at).toISOString()}`
       : `batched: rides the next delivery to the main and never wakes it alone${batchWaitMs() ? ` (it leads one after ${Math.round(batchWaitMs() / 60_000)} min)` : ''}` })
     else if (!g || g.state !== 'idle') J().write('wake', id, 'no_wake', { reason: !g ? 'main gone: offered to the next gen' : g.state === 'in_turn' ? 'main in a turn: pulled at its next tool boundary or Stop' : `main ${g.state}` })
-    else if (!canTake(g)) J().write('wake', id, 'no_wake', { reason: `main ${member()} (the status record): offered when the record says it can take it` })   // WO-177 一
+    else if (!canTake(g) && !pastRecord(row, g)) J().write('wake', id, 'no_wake', { reason: `main ${member()} (the status record): offered when the record says it can take it` })   // WO-177 一
     if (kind !== 'digest' && !held) void pump(kind === 'joey' || countdown() ? 'own' : 'person')   // Joey TG 9090: every new item may probe a wall; TG 9392: his own goes in at once, unpaced
     return id
   }
@@ -985,7 +988,12 @@ export function createMain(E: MainEnv) {
     const own = () => items(r => r.state === 'queued' && personNow(r, g)).length > 0
     // Keep the queue intact during a person's /clear. Recheck after asynchronous
     // lookups too, since the session can switch while an offer is being assembled.
-    const mayOffer = () => !E.clearQuiet?.() && (g.state === 'idle' || g.state === 'walled') && (probe || (wall.active ? (wall.person || own()) : canTake(g)))
+    const personOnly = !probe && !wall.active && !canTake(g)
+    const mayOffer = () => {
+      if (E.clearQuiet?.() || (g.state !== 'idle' && g.state !== 'walled')) return false
+      if (probe || wall.active) return probe || wall.person || own()
+      return personOnly ? member() !== 'waiting' && own() : canTake(g)
+    }
     if (!mayOffer()) return
     const session = g.session_id
     const version = deliveryVersion(g)
@@ -996,6 +1004,7 @@ export function createMain(E: MainEnv) {
         && fresh.probe === probe && mayOffer()
     }
     const eligible = (r: Row) => {
+      if (personOnly && !pastRecord(r, g)) return false
       if (handback(r) && !r.attention && E.itemReceiver?.()?.claims.handbackInTurn(g.session_id)) return false
       if (r.onsen_items?.some((ref: ItemRef) => ref.kind === 'keepwarm') && (g.state !== 'idle' || wall.active || !canTake(g))) return false
       if (r.task_checks && (g.state !== 'idle' || wall.active || !E.taskChecks?.idle(g.session_id))) return false
@@ -1007,7 +1016,7 @@ export function createMain(E: MainEnv) {
     const cut: CutTurn | undefined = g.cut_turn
     const localResume = () => !takingItems() && !E.itemReceiver?.()?.mode.checking
     const first = () => clearGate(g) === 'first'
-    const resume = cut && !first() && localResume() && g.resume_sent !== cut.at && (probe || !wall.active) && Date.now() >= (cut.retry_at ?? 0)
+    const resume = cut && !personOnly && !first() && localResume() && g.resume_sent !== cut.at && (probe || !wall.active) && Date.now() >= (cut.retry_at ?? 0)
     // A person's successful turn can end M2's episode while an earlier cut still waits in M1.
     // The keeper timestamps clears to whole seconds, as in statusChanged.
     const releasedCut = (r: Row) => accountFailure(r.cut_by) && (personNow(r, g)

@@ -35,7 +35,7 @@ let program: StatusView = { state: 'idle', detail: { queued_joey: 0 }, last_acti
 const record = (): StatusView | null => noRecord ? null : verdict ? publishView(verdict, regions(shown), program) : programView(program)
 const V = (state: ScreenVerdict['state'], menu: ScreenVerdict['menu'] = 'none'): ScreenVerdict => ({ state, menu, p: 0.9, by: 'jev' })
 const sent: string[] = []
-let streamOpen = true, modelRefused = false
+let streamOpen = true, accepts = true, modelRefused = false
 const SCRIPT = join(dir, 'lane-tool.sh')
 // a lane run (stands in for `claude -p … --output-format stream-json`): one Bash call open for 0.8 s, its result, then the run's result
 writeFileSync(SCRIPT, `#!/bin/sh
@@ -51,7 +51,7 @@ chmodSync(SCRIPT, 0o755)
 const restoreBin = L.__setClaudeBin(SCRIPT)
 L.lanesInit({ role: 'tg', agent: AGENT, workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, deliverToMain: () => {}, authOk: () => false,
   registryNames: () => ['chiron', 'eve'], sendBot: async (_c: string, text: string) => { sent.push(text); return 900 + sent.length }, joeyChatId: () => '1',
-  modelRefused: () => modelRefused, mainStatus: record, notifySession: async () => streamOpen, streamOpen: () => streamOpen } as any)
+  modelRefused: () => modelRefused, mainStatus: record, notifySession: async () => streamOpen && accepts, streamOpen: () => streamOpen } as any)
 L.__setMainConnected('mcp-main')
 afterAll(() => { delete process.env.LANES_WAKE_DECIDE; delete process.env.LANES_FLOOD_CONTROL; L.__setClaudeBin(restoreBin); M.__setOfferLeaseMs(20_000); M.__setMainStuckMs(600_000) })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
@@ -232,21 +232,20 @@ test('一 an offered item on a model-refused main creates no stuck episode or no
   }
 })
 
-test('一 a compaction while the main is idle (no hook for it beyond PreCompact): the item waits for the compaction to end, then goes once', async () => {
+test('一 a compaction while the main is idle (no hook for it beyond PreCompact): a person goes once before compaction ends', async () => {
   idleNow()
   shown = COMPACT; verdict = V('compacting'); changed()
   expect(L.__main().deliveryNow()).toBe('compacting')
   const m = joey('壓縮中進來的')
   await L.routeEvent(m)
-  await sleep(20)
-  expect(itemOf(m.id).state).toBe('queued')
+  expect(await until(() => itemOf(m.id).state === 'offered', 1000)).toBe(true)
   idleNow()
   expect(await until(() => itemOf(m.id).state === 'offered', 1000)).toBe(true)
   await take(m.id)
   expect(offeredLines(itemOf(m.id).id)).toHaveLength(1)
 })
 
-test('② (Chiron 03:41Z) the record says working while M2 is idle (a turn the Stop hook sent back, no hook since): items held past MAIN_STUCK_MS — the push stays, its sentence says what the record shows (not the channel)', async () => {
+test('② (Chiron 03:41Z) the record says working while M2 is idle (a turn the Stop hook sent back, no hook since): stream write fails past MAIN_STUCK_MS — the push stays, its sentence says what the record shows (not the channel)', async () => {
   M.__setMainStuckMs(200)
   idleNow()
   const WORK = screen(['⏺ Checking once more.', '', '✻ Pondering… (2m 3s · ↓ 4.1k tokens)'])
@@ -254,11 +253,14 @@ test('② (Chiron 03:41Z) the record says working while M2 is idle (a turn the S
   expect(L.__main().mainPhase()).toBe('idle')
   expect(L.mainCanTake()).toBe(false)
   const a = joey('畫面在忙時進來的一則'), b = joey('第二則')
-  await L.routeEvent(a); await L.routeEvent(b)
   const before = sent.length
-  await sleep(300)
-  await L.__main().tick()
-  await L.__main().tick(Date.now() + 60_000)
+  accepts = false
+  try {
+    await L.routeEvent(a); await L.routeEvent(b)
+    await sleep(300)
+    await L.__main().tick()
+    await L.__main().tick(Date.now() + 60_000)
+  } finally { accepts = true }
   const told = sent.slice(before).filter(t => /主線/.test(t))
   expect(told.length).toBe(1)
   expect(told[0].split('\n').at(-1)).toBe('主線的畫面顯示在處理中，但 1 分鐘沒有任何回合事件；有 2 件排著還沒交進去。')   // the lab's 200 ms MAIN_STUCK_MS; 10 分鐘 at 600 s

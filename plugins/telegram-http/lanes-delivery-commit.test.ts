@@ -116,17 +116,21 @@ test('PostToolUse with an unreadable transcript leaves the message for Stop', as
 })
 
 test('PostToolUse cannot register its own proof when it is the first hook after a missed SessionStart', async () => {
-  const { main, env, journal, notif, root } = fixture()
+  const { main, env, journal, notif, root, offers } = fixture()
   await main.mainEvent({ event: 'SessionEnd', pid: 123, session_id: sid })
   env.memberState = () => 'busy'
   const logs: string[] = []
   env.log = (_, text) => logs.push(text)
   journal.write('msg', 'one', 'queued', { kind: 'joey', via: 'tg', notif })
+  // Keep a row for the hook to try even when adoption offers the person first.
+  journal.write('msg', 'peer', 'queued', { kind: 'peer', via: 'tg', notif })
   const call = mainToolUse(join(root, 'unregistered.jsonl'))
   const reply = await main.mainEvent({ event: 'PostToolUse', pid: 123, session_id: sid, prompt_id: 'p', ...call })
   expect(reply.additionalContext).toBeUndefined()
   expect(main.currentGen()?.transcript_path).toBeFalsy()
-  expect(journal.get('msg', 'one')?.state).toBe('queued')
+  expect(offers).toEqual(['one'])
+  expect(journal.get('msg', 'one')?.state).toBe('offered')
+  expect(journal.get('msg', 'peer')?.state).toBe('queued')
   expect(logs.some(line => line.includes('BLOCKED event=PostToolUse') && line.includes('check=no_transcript'))).toBe(true)
 })
 
@@ -687,4 +691,26 @@ test('review7 1 the same live claim still grants one key and allows a follow-up'
   const at = new Date().toISOString()
   expect(L.savedMainCall('peer','424',at,root)).toMatchObject({call:'424',reply_to:'8888',result:{reserved:true}})
   expect(L.savedMainCall('peer','424',at,root)).toEqual({call:'424',reply_to:'8888'})
+})
+
+test.each(['busy', 'compacting', 'stuck', 'waiting'])('status %s cannot turn a person into a program or a menu answer', async status => {
+  const { main, env, journal, notif, offers } = fixture()
+  env.memberState = () => status
+  journal.write('msg', 'old', 'queued', { kind: 'peer', via: 'tg', notif })
+  journal.write('msg', 'rider', 'queued', { kind: 'peer', via: 'tg', notif, reason: 'batched' })
+  journal.write('msg', 'one', 'queued', { kind: 'joey', via: 'tg', notif })
+  await main.pump()
+  expect(offers).toEqual(status === 'waiting' ? [] : ['one'])
+  for (const id of ['old', 'rider']) expect(journal.get('msg', id)?.state).toBe('queued')
+})
+
+test('a menu opening while a person passes a busy record still owns the screen', async () => {
+  const { main, env, journal, notif, offers } = fixture()
+  let status = 'busy'
+  env.memberState = () => status
+  env.mailboxForDigest = async () => { status = 'waiting'; return { lines: [], cards: [] } }
+  journal.write('msg', 'one', 'queued', { kind: 'joey', via: 'tg', notif })
+  await main.pump()
+  expect(offers).toEqual([])
+  expect(journal.get('msg', 'one')?.state).toBe('queued')
 })
