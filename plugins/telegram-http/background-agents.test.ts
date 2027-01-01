@@ -321,3 +321,34 @@ test('the open children are listed by the model each last answered with; one fro
   expect(reader.read(dir, 'main')?.agents).toBe(4)                               // the pin's count is the same reader, unchanged
   expect(openChildModels(new BackgroundAgents(), dir, 'none', null, modelOf)).toEqual([])
 })
+
+test('a child of an earlier main process is not counted or pinned once the main process that runs now is known', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'idle-agents-')), file = join(dir, 'main.jsonl'), sub = join(dir, 'main', 'subagents')
+  mkdirSync(sub, { recursive: true })
+  // two checkers dispatched and launched, never returned (their main process was restarted), and one launched by the new process
+  const old = new Date('2026-12-29T21:47:27Z'), started = Date.parse('2027-01-01T05:06:35Z'), fresh = new Date('2027-01-01T09:12:15Z')
+  for (const [id, at] of [['third', old], ['fifth', old], ['review', fresh]] as const) {
+    writeFileSync(join(sub, `agent-${id}.jsonl`), '')
+    utimesSync(join(sub, `agent-${id}.jsonl`), at, at)
+  }
+  writeFileSync(file, lines(
+    dispatch('t3', 'Third checker: lanes rows marked fixed'), launch('t3', 'third'),
+    dispatch('t5', 'Fifth checker: server and gate rows'), launch('t5', 'fifth'),
+    dispatch('t9', 'Independent review of node diff'), launch('t9', 'review'),
+    dispatch('t10', 'just dispatched, no child file yet')))
+  const reader = new BackgroundAgents()
+  // the process start is not known: membership is decided by dispatch and delivery alone, as before
+  expect(reader.read(dir, 'main')?.agents).toBe(4)
+  expect(reader.pinOrder()).toEqual(['t3', 'third', 't5', 'fifth'])
+  // known: the two that last wrote before it are gone; the one that wrote after it and the one without a file stay
+  expect(reader.read(dir, 'main', started)).toEqual({ agents: 2, agent_details: [
+    { description: 'Independent review of node diff', last_activity_at: fresh.toISOString() },
+    { description: 'just dispatched, no child file yet', last_activity_at: null }] })
+  expect(reader.pinOrder()).toEqual(['t9', 'review', 't10', 't10'])
+  // a child of the earlier process that is resumed writes again and counts again
+  const again = new Date(started + 60_000)
+  utimesSync(join(sub, 'agent-fifth.jsonl'), again, again)
+  expect(reader.read(dir, 'main', started)?.agents).toBe(3)
+  expect(new BackgroundAgents().read(dir, 'main', started)?.agents).toBe(3)
+  rmSync(dir, { recursive: true, force: true })
+})

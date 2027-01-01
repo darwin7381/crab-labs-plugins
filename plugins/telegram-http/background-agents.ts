@@ -73,6 +73,7 @@ class Transcript {
   private partial: Buffer[] = []
   private hasRecord = false
   private bad: { offset: number; line: Buffer } | null = null
+  private since: number | null = null
   private readonly history: BackgroundAgentHistory
 
   constructor(readonly file: string, readonly ino: number, private readonly sid: string, private readonly sidecars: Sidecars) {
@@ -97,9 +98,11 @@ class Transcript {
     return true
   }
 
-  read(fd: number, size: number, mtime: number): BackgroundAgentSummary | null {
+  /** since: when the main process that is running now was started (ms), or null when it is not known. */
+  read(fd: number, size: number, mtime: number, since: number | null = null): BackgroundAgentSummary | null {
     this.size = size
     this.mtime = mtime
+    this.since = since
     if (this.bad) return null
     if (this.offset < size) {
       const buf = Buffer.allocUnsafe(Math.min(256 * 1024, size - this.offset))
@@ -135,6 +138,7 @@ class Transcript {
       if (!refreshed) { this.sidecars.refresh(); refreshed = true }
     }
     this.history.reconcileReturns(refresh, tool => this.sidecars.id(tool))
+    let agents = 0
     for (const child of pending.values()) {
       if (!child.id) {
         refresh()
@@ -142,18 +146,29 @@ class Transcript {
         if (id) this.history.bind(child, id)
         if (!pending.has(child.tool)) continue
       }
-      agent_details.push({
+      if (this.ended(child)) continue
+      agents++
+      if (agent_details.length < 2) agent_details.push({
         description: child.description || descriptionOf(child.id && this.sidecars.get(child.id)?.description),
         last_activity_at: child.id ? this.sidecars.lastWrite(child.id) : null,
       })
-      if (agent_details.length === 2) break
     }
-    return { agents: pending.size, agent_details }
+    return { agents, agent_details }
+  }
+
+  // A child runs inside the main process that started it. One whose own transcript was last written before the
+  // main process that runs now was started belongs to an earlier process: it is gone and no return for it will
+  // ever be recorded. (2027-01-01: two checkers of 12-30 stayed listed under their main for 63 hours.)
+  private ended(child: { id: string | null }): boolean {
+    if (this.since === null || !child.id) return false
+    const at = this.sidecars.lastWrite(child.id)
+    return at !== null && Date.parse(at) < this.since
   }
 
   pinOrder(): string[] {
     const ids: string[] = []
     for (const child of this.history.pending.values()) {
+      if (this.ended(child)) continue
       ids.push(child.tool, child.id ?? child.tool)
       if (ids.length === 4) break
     }
@@ -178,7 +193,8 @@ export class BackgroundAgents {
   unavailable?: AgentReadReason
   private current: Transcript | null = null
 
-  read(dir: string | null, sid: string | null): BackgroundAgentSummary | null {
+  /** since: when the main process that is running now was started (ms): children of an earlier process are not counted. */
+  read(dir: string | null, sid: string | null, since: number | null = null): BackgroundAgentSummary | null {
     this.unavailable = !fileId(sid) ? 'session_unknown' : !dir ? 'transcript_missing' : 'transcript_unreadable'
     if (!dir || !fileId(sid)) return null
     const file = join(dir, sid + '.jsonl')
@@ -190,7 +206,7 @@ export class BackgroundAgents {
       if (!this.current || this.current.file !== file || this.current.ino !== st.ino || this.current.replaced(fd, st.size, st.mtimeMs)) {
         this.current = new Transcript(file, st.ino, sid, new Sidecars(join(dir, sid, 'subagents')))
       }
-      const summary = this.current.read(fd, st.size, st.mtimeMs)
+      const summary = this.current.read(fd, st.size, st.mtimeMs, since)
       if (summary) this.unavailable = undefined
       return summary
     } catch (e) {

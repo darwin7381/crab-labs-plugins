@@ -4746,7 +4746,15 @@ const watchTool = new Watch({ stateDir: STATE_DIR, agent: ONSEN_AGENT || lanesAg
     refreshStandalone?.()
     return { ...(localWatchRecord?.view ?? {}), ...(onsenStatusNow?.() as object ?? {}), observation: localWatchRecord?.observation, verdict: localVerdict }
   } })
-const backgroundAgents = (sid: string | null) => background.read(TRANSCRIPT_DIR, sid)
+// The start of the main process, asked once for each pid: a child that last wrote before it ran in an earlier process.
+let mainStart: { pid: number; at: number | null } | null = null
+const mainStartedAt = (sid: string | null): number | null => {
+  const e = registry.main()
+  if (!e || !sid || e.sessionId !== sid) return null
+  if (mainStart?.pid !== e.pid) mainStart = { pid: e.pid, at: launchedAt(e.pid) }
+  return mainStart.at
+}
+const backgroundAgents = (sid: string | null) => background.read(TRANSCRIPT_DIR, sid, mainStartedAt(sid))
 function watchMainPid(sid?: string): number | null {
   if (!sid || !CONNECTOR || !streamLive(sid)) return null
   if (Lanes.LANES_ON) return Lanes.isMainMcpSession(sid) ? Lanes.mainGenRow()?.pid ?? null : null
