@@ -97,6 +97,11 @@ export function tpe(ms: number): string {
   const d = new Date(ms + 8 * HOUR), p = (n: number) => String(n).padStart(2, '0')
   return `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`
 }
+/** MM-DD in Taipei. */
+function tpeDay(ms: number): string {
+  const d = new Date(ms + 8 * HOUR), p = (n: number) => String(n).padStart(2, '0')
+  return `${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`
+}
 const WAITING: Record<string, string> = { 'permission prompt': '權限詢問', 'dialog open': '選單', 'input needed': '它問了問題',
   // WO-165 A: the menu kinds Jev names (Chiron's questions file, `menu`)
   permission: '權限詢問', model_picker: '模型選單', trust_folder: '要不要信任這個資料夾', usage_limit_options: '撞上限後的選項', resume_picker: '選要接哪段對話',
@@ -105,7 +110,7 @@ const WAITING: Record<string, string> = { 'permission prompt': '權限詢問', '
   refusal_fallback: '安全機制擋下後的選單', switch_confirm: '換模型／思考強度的確認' }
 const OFFLINE: Record<string, string> = { no_registration: '沒有 session', pid_gone: '行程不在了', pid_reused: '行程不在了', not_connected: '連不上' }
 /** Telegram previews the start of the pin. Put the count next to the state mark and the child activity after the state text. */
-export function formatStatusLine(mark: string, text: string, bg?: { agents?: unknown; agent_details?: unknown } | null): string {
+export function formatStatusLine(mark: string, text: string, bg?: { agents?: unknown; agent_details?: unknown } | null, now = Date.now()): string {
   const n = Number(bg?.agents)
   if (mark === '⚫' || !Number.isSafeInteger(n) || n < 1) return `${mark} ${text}`
   const keycap = n >= 10 ? '🔟' : `${n}\uFE0F\u20E3`
@@ -113,7 +118,8 @@ export function formatStatusLine(mark: string, text: string, bg?: { agents?: unk
   for (const a of Array.isArray(bg?.agent_details) ? bg.agent_details.slice(0, Math.min(n, 2)) : []) {
     const name = typeof a?.description === 'string' ? a.description.replace(/\s+/g, ' ').trim().slice(0, 200) : ''
     const last = Date.parse(a?.last_activity_at ?? '')
-    const time = Number.isFinite(last) ? `最後動作 ${tpe(last)}` : ''
+    // A time without its day reads as today's: a child that last acted on another day says which day.
+    const time = Number.isFinite(last) ? `最後動作 ${tpeDay(last) === tpeDay(now) ? '' : tpeDay(last) + ' '}${tpe(last)}` : ''
     const label = name && time ? `${name}（${time}）` : name || time
     if (label) details.push(label)
   }
@@ -129,7 +135,7 @@ export function statusLine(v: StatusView, sinceMs: number, now = Date.now()): st
     const r = String(d.reason ?? 'no_registration')
     return `⚫ 失連${since}：${OFFLINE[r] ?? r}`
   }
-  const line = (mark: string, text: string) => formatStatusLine(mark, text, d.background)
+  const line = (mark: string, text: string) => formatStatusLine(mark, text, d.background, now)
   if (d.walled) {
     const u = d.walled.until ? Date.parse(String(d.walled.until)) : NaN
     let reset = ''
