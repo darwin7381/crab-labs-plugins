@@ -242,21 +242,21 @@ function mainPinLine(st: any, since: SinceTracker, now: number, itemAt: number |
   const phrase = typeof st?.phrase === 'string' ? st.phrase.replace(/\s+/g, ' ').trim().slice(0, 120) : ''
   if (!v) {
     const at = since.track('unknown')
-    return formatStatusLine('⚪', `${phrase || '狀態不明'}（${tpe(at)} 起）`, st?.background)
+    return formatStatusLine('⚪', `${phrase || '狀態不明'}（${tpe(at)} 起）`, st?.background, now)
   }
   const d = (v.view.detail ?? {}) as Record<string, any>
-  if (d.refusal && st.presence === 'online') return formatStatusLine('⛔', d.refusal, d.background)
+  if (d.refusal && st.presence === 'online') return formatStatusLine('⛔', d.refusal, d.background, now)
   // Joey TG 9386 (12-12): 「很多agent又變成在跑顯示閒置了」. Read against the transcripts that minute: every pin that said 閒置 had an idle main,
   // but sandwich-master's main had ended its turn with 7 sub-agents writing and kot's with 2 (drawn 「🟢6️⃣ 閒置」), and others had a lane handling
   // mail or a peer's call (drawn 「🟢 閒置」 with no sign of it). An agent whose sub-agents or lanes are working is working: say what is running.
   const working = childrenWorking(st, v.view.state, d)
   if (working) {
     const at = since.track('children')
-    return formatStatusLine('🟡', `${working}（${tpe(at)} 起）`, d.background)
+    return formatStatusLine('🟡', `${working}（${tpe(at)} 起）`, d.background, now)
   }
   const at = since.track(v.view.state)
   if (!phrase) return statusLine(v.view, v.since ?? at, now)
   const mark = v.view.state === 'offline' ? '⚫' : d.walled ? '🔴' : v.view.state === 'starting' ? '⚪' : v.view.state === 'idle' ? '🟢'
     : v.view.state === 'waiting' ? '🟠' : '🟡'
-  return formatStatusLine(mark, d.walled ? phrase : `${phrase}（${tpe(v.since ?? at)} 起）`, d.background)
+  return formatStatusLine(mark, d.walled ? phrase : `${phrase}（${tpe(v.since ?? at)} 起）`, d.background, now)
 }

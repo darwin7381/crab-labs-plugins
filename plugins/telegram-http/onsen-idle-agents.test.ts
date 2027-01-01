@@ -26,20 +26,20 @@ test('idle with a quiet screen, a stale positive screen, an unreadable transcrip
   const sinceMem = new Since()
   const facts = { backgroundAgents: () => one, since: (k: string, v: string) => sinceMem.at(k, v, since), now: since }
   const active = composeRecord(judge, quiet, idle, facts)
-  expect(statusLine(active.view, since)).toBe(expected)
+  expect(statusLine(active.view, since, since)).toBe(expected)
   expect(active.view.detail?.judged_by).toBe('jev')
   expect(active.observation.background).toEqual({ ...one, shells: 0, tasks: 0, monitors: 0 })
   expect(checkObservation(active.observation)).toEqual([])
   const returned = composeRecord({ ...judge, state: 'idle_background_running' }, waiting, idle, { ...facts, backgroundAgents: () => none })
-  expect(statusLine(returned.view, since)).toBe('🟢 閒置（07:12 起）')
+  expect(statusLine(returned.view, since, since)).toBe('🟢 閒置（07:12 起）')
   expect(returned.observation.background).toEqual({ agents: 0, shells: 0, tasks: 0, monitors: 0 })
   expect(returned.observation.sessions[0]?.activity_since).toBe(active.observation.sessions[0]?.activity_since)
   expect(changeKey(active.observation)).not.toBe(changeKey(returned.observation))
   const fallback = composeRecord(judge, waiting, idle, { ...facts, backgroundAgents: () => null })
   expect(fallback.observation.background?.agents).toBe(4)
-  expect(statusLine(fallback.view, since)).toBe('🟢4️⃣ 閒置（07:12 起）')
+  expect(statusLine(fallback.view, since, since)).toBe('🟢4️⃣ 閒置（07:12 起）')
   const program = programRecord(idle, facts)
-  expect(statusLine(program.view, since)).toBe(expected)
+  expect(statusLine(program.view, since, since)).toBe(expected)
   expect(program.observation.background).toEqual({ ...one, shells: null, tasks: null, monitors: null, screen_reason: 'screen_unconfigured' })
   expect(checkObservation(program.observation)).toEqual([])
   expect(programRecord(idle, { backgroundAgents: () => null }).observation.background?.agents_reason).toBe('session_unknown')
@@ -47,14 +47,14 @@ test('idle with a quiet screen, a stale positive screen, an unreadable transcrip
   expect(busy.view.state).toBe('busy')
   expect(busy.observation.background?.agents).toBe(1)
   expect(busy.view.detail?.background).toEqual({ ...one, shells: 0, tasks: 0, monitors: 0 })
-  expect(statusLine(busy.view, since)).toContain('等 1 隻子 agent')
+  expect(statusLine(busy.view, since, since)).toContain('等 1 隻子 agent')
   const offline = programRecord({ state: 'offline' }, { backgroundAgents() { throw Error('read for an offline main') } })
   expect(offline.observation.background).toBeNull()
 })
 
 test('the pin lists the first two descriptions and the total, and keeps the other background counts', () => {
   const background = { agents: 3, agent_details: [child, { description: '第二\n項', last_activity_at: null }, { description: '第三項' }], shells: 1, monitors: 2 }
-  expect(statusLine({ ...idle, detail: { background } }, since)).toBe('🟢3️⃣ 閒置（07:12 起）：背景還有 1 個 shell、2 個 monitor· 子 agent：寫 MEXC 只掛單交易程式（最後動作 07:15）、第二 項等 3 隻')
+  expect(statusLine({ ...idle, detail: { background } }, since, since)).toBe('🟢3️⃣ 閒置（07:12 起）：背景還有 1 個 shell、2 個 monitor· 子 agent：寫 MEXC 只掛單交易程式（最後動作 07:15）、第二 項等 3 隻')
 })
 
 test('the generic screen task count can stay positive across an agent handback', () => {
@@ -143,14 +143,14 @@ test('the bridge shows children working over an idle main and preserves an activ
     const after = composeRecord(verdict, quiet, idle, facts)
     expect(after.observation.background?.agents).toBe(1)
     expect(checkObservation(after.observation)).toEqual([])
-    expect(statusLine(after.view, since)).toBe(statusLine(before.view, since).replace(mark, mark + '1️⃣') + suffix)
+    expect(statusLine(after.view, since, since)).toBe(statusLine(before.view, since, since).replace(mark, mark + '1️⃣') + suffix)
     const observed = after.observation
     // An interrupted turn leaves the main idle. The bridge still has a running child to show.
     expect(pinLine(observed, tracker, since)).toBe(state === 'interrupted' ? workingPin
       : pinLine(before.observation, tracker, since).replace(mark, mark + '1️⃣') + suffix)
   }
   const stuck = programRecord({ state: 'stuck', last_activity_at: last }, facts)
-  expect(statusLine(stuck.view, since, since)).toBe('🟡1️⃣ 處理中（07:12 起）：已經 0 分鐘沒動靜' + suffix)
+  expect(statusLine(stuck.view, since, since, since)).toBe('🟡1️⃣ 處理中（07:12 起）：已經 0 分鐘沒動靜' + suffix)
   const wall = programRecord({ state: 'walled', detail: { walled: { until: null } } }, facts)
   expect(pinLine({ ...wall.observation, background: one, phrase: '撞上限' }, tracker, since)).toBe('🔴1️⃣ 撞上限' + suffix)
   for (const presence of ['offline', 'unknown']) {
@@ -165,7 +165,7 @@ test('counts one through nine have their own keycap, ten and above share 🔟, a
     const agents = i + 1, background = { agents, agent_details: [
       { description: 'A', last_activity_at: last }, { description: 'B', last_activity_at: last }, { description: 'C' }] }
     const body = ' 處理中（07:12 起）：Bash· 子 agent：A（最後動作 07:15）'
-    expect(statusLine({ state: 'busy', detail: { tool: { name: 'Bash' }, background } }, since))
+    expect(statusLine({ state: 'busy', detail: { tool: { name: 'Bash' }, background } }, since, since))
       .toBe('🟡' + keycap + body + (agents > 1 ? '、B（最後動作 07:15）' : '') + (agents > 2 ? `等 ${agents} 隻` : ''))
   }
 })
@@ -260,4 +260,15 @@ test('watch explains missing inputs separately and preserves a measured zero on 
     }
     expect(line({})).toContain('尚未回報數量')
   } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a child that last acted on another day says which day; one that acted today does not', async () => {
+  const { formatStatusLine } = await import('./onsen-visible.ts')
+  const now = Date.parse('2027-01-01T13:00:00Z') // 21:00 in Taipei
+  const bg = (last: string) => ({ agents: 1, agent_details: [{ description: 'Third checker', last_activity_at: last }] })
+  // 12-30 05:47 in Taipei, read on 01-01: without the day it read as this morning's
+  expect(formatStatusLine('🟢', '閒置', bg('2026-12-29T21:47:27Z'), now)).toBe('🟢1️⃣ 閒置· 子 agent：Third checker（最後動作 12-30 05:47）')
+  expect(formatStatusLine('🟢', '閒置', bg('2027-01-01T09:12:15Z'), now)).toBe('🟢1️⃣ 閒置· 子 agent：Third checker（最後動作 17:12）')
+  // the Taipei day decides, not the UTC one: 00:30 on 01-01 in Taipei is still 12-31 in UTC
+  expect(formatStatusLine('🟢', '閒置', bg('2026-12-31T16:30:00Z'), now)).toBe('🟢1️⃣ 閒置· 子 agent：Third checker（最後動作 00:30）')
 })
