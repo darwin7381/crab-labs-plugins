@@ -1443,6 +1443,12 @@ export async function getRoamerWatchTargets(): Promise<Array<{ label: string; tm
   return [{ label: projectName(state.current_target.cwd), tmux: state.current_target.tmux }]
 }
 
+/** The chosen target's tmux is there: a /restart has just made it again, or its Claude was left for a shell. */
+export async function targetTmuxAlive(): Promise<boolean> {
+  const t = readState().current_target
+  return !!t?.tmux && await tmuxSessionExists(t.tmux)
+}
+
 export function receivingTarget() {
   const t = readState().current_target
   if (!t?.claude_pid || !t.session_id || !t.cwd || !t.tmux) return null

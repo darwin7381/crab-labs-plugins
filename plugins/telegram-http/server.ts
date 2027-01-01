@@ -61,6 +61,7 @@ import {
   onMcpSessionClosed as roamerOnMcpSessionClosed,
   getCurrentTargetMcpSessionId as roamerGetCurrentTargetMcpSessionId,
   resolveCurrentTargetMcpSession as roamerResolveCurrentTargetMcpSession,
+  targetTmuxAlive as roamerTargetTmuxAlive,
   registerSelfAsDaemon as roamerRegisterSelfAsDaemon,
   unregisterSelfAsDaemon as roamerUnregisterSelfAsDaemon,
   handleModelCallbackForCurrentTarget,
@@ -3987,9 +3988,26 @@ async function finishInbound(f: OnsenInbound.Facts, how: 'local' | 'onsen', got?
  *  queue entry was overwritten). A per-process counter makes each edit's event its own. */
 let editEventSeq = 0
 /** `routeTopic` (WO-197 segment 2): the topic the router and the lanes know the message by, when it is not the tag's (a connector: Onsen's thread) */
+const ROAM_ENDED = '⚠️ 當前 roam target 的 claude 已結束。打 /roam 重新選一個 session。'
+const ROAM_NONE = '⚠️ 尚未連線 target。打 /roam 選一個 session 再來。'
+const ROAM_AWAY = '⏳ target 連線重整中（daemon 剛重啟或橋接重連），稍等幾秒再傳一次；若持續請 /roam 或 /restart。'
+/** On take as on polling (2027-01-01): a person's message whose session has ended, or that came with none chosen, is answered at once with the same words and
+ *  goes to nobody: its item is closed without in_session, so it never shows as read. Left alone it waited for ever and nothing was said. A target that is only
+ *  away (a /restart, a bridge that reconnects) keeps the message for 60 s, the time a stream has to come back (see notificationHealth). */
+async function roamerAnswersForNobody(chat_id: string, refs: ItemRef[]): Promise<boolean> {
+  if (!refs.every(personMessage)) return false
+  const words = await roamerItems!.nobody(refs[0]!.destination, roamerTargetTmuxAlive)
+  if (!words) return false
+  const { given, gone } = await itemReceiver!.receive(refs, false, true)
+  const mine = refs.filter(r => given.has(r.onsen_item_id))
+  if (!mine.length) { if (refs.some(r => !gone.has(r.onsen_item_id))) throw new Error('message for no session not available: ' + refs[0]!.onsen_item_id); return true }
+  await sendTextWithMaybeKeyboard(String(chat_id), words === 'ended' ? ROAM_ENDED : words === 'none' ? ROAM_NONE : ROAM_AWAY)
+  itemReceiver!.report(mine, 'completed', { response_message_ids: [] })
+  return true
+}
 async function dispatchInbound(chat_id: string, notification: { method: string; params: unknown }, routeTopic?: string, personIds?: string[], refs?: ItemRef[], queueSender?: QueueSender): Promise<void> {
   if (roamerItems) {
-    if (refs?.length) await roamerItems.offer(refs, notification)
+    if (refs?.length && !await roamerAnswersForNobody(chat_id, refs)) await roamerItems.offer(refs, notification)
     else {
       const t = receivingTarget(), stream = t && pidAlive(t.claude_pid) && targetStream(t)
       if (stream) await notifyStream(stream, notification)
@@ -4034,10 +4052,10 @@ async function dispatchInbound(chat_id: string, notification: { method: string; 
     if (!res.sessionId) {
       const msg =
         res.status === 'target-dead'
-          ? '⚠️ 當前 roam target 的 claude 已結束。打 /roam 重新選一個 session。'
+          ? ROAM_ENDED
           : res.status === 'no-target'
-            ? '⚠️ 尚未連線 target。打 /roam 選一個 session 再來。'
-            : '⏳ target 連線重整中（daemon 剛重啟或橋接重連），稍等幾秒再傳一次；若持續請 /roam 或 /restart。'
+            ? ROAM_NONE
+            : ROAM_AWAY
       await sendTextWithMaybeKeyboard(String(chat_id), msg)
       return
     }
@@ -5879,7 +5897,7 @@ async function routeInboxItem(row: InboxItem, change?: 'edited' | 'version'): Pr
   if (roamerItems) {
     item.destination = await roamerItems.destination(row)
     if (item.destination === undefined || (row.reason === 'cut' && item.destination && !roamerItems.ready(item.destination))) return
-    if (!item.destination && row.kind !== 'control' && !/^\s*\/[A-Za-z]/.test(row.payload.text ?? '')) return
+    if (!item.destination && row.kind !== 'control' && !personMessage(item) && !/^\s*\/[A-Za-z]/.test(row.payload.text ?? '')) return
   }
   const payload = { ...row.payload }
   if (row.from === row.member && (row.kind === 'self' || row.kind === 'keepwarm')) {

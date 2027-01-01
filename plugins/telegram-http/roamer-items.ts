@@ -7,6 +7,8 @@ import { REGISTRY_SETTLE_MS, TurnWatch, type RegEntry, type Registry } from './o
 
 type Notification = { method: string; params: unknown }
 type Offer = { target: ReceivingTarget; stream: string }
+/** /restart has neither its tmux nor its Claude for a moment. A stream is given the minute that notificationHealth gives it. */
+const ENDED_MS = 3_000, AWAY_MS = Number(process.env.C6_ROAM_AWAY_MS) || 60_000
 
 /** Keep watching the original receiving turn across /roam and reconnects. All leases and reports belong to the common receiver. */
 export class RoamerItems {
@@ -95,6 +97,23 @@ export class RoamerItems {
     return !reg || reg.sessionId === session
   }
   ready(session: string | null): boolean { return !!session && !!this.offerTo(session) }
+  private missing = new Map<string, { since: number; timer: ReturnType<typeof setTimeout> }>()
+  /** Why a message for this session reaches nobody: none was chosen, its Claude has ended, or it has been away for a minute (in a shell of its tmux, or
+   *  without its stream). null: it is there, or may still come back; then it is looked at again when the time is over. */
+  async nobody(session: string | null | undefined, tmuxAlive: () => Promise<boolean>): Promise<'none' | 'ended' | 'away' | null> {
+    if (!session) return 'none'
+    const selected = this.o.selected(), chosen = selected?.session_id === session ? selected : null
+    const reg = this.o.registry.entries().find(e => e.sessionId === session && this.o.alive(e.pid))
+    const target = reg ? this.targetFor(reg) : chosen && this.o.alive(chosen.claude_pid) ? chosen : null
+    const was = this.missing.get(session)
+    if (target && this.o.stream(target)) { clearTimeout(was?.timer); this.missing.delete(session); return null }
+    const why = target || (chosen && await tmuxAlive()) ? 'away' : 'ended'
+    const since = was?.since ?? Date.now(), left = since + (why === 'ended' ? ENDED_MS : AWAY_MS) - Date.now()
+    clearTimeout(was?.timer)
+    if (left <= 0) { this.missing.delete(session); return why }     // the next absence has its own beginning
+    this.missing.set(session, { since, timer: setTimeout(() => this.o.revisit(), left) })
+    return null
+  }
   private targetFor(reg: RegEntry): ReceivingTarget {
     const last = this.o.claims.lastTarget(reg.sessionId)
     return { session_id: reg.sessionId, claude_pid: reg.pid, transcript: this.o.transcript(reg.cwd, reg.sessionId),

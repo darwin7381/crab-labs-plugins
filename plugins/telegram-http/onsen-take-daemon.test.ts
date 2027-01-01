@@ -2107,8 +2107,8 @@ test('roamer switches between two live streams in one cwd, binds on intake and c
   const d = await daemon({ ...roamerEnv, ONSEN_BRIDGE_WAIT_MS: '10', C6_SHORT_BUSY: '1' }, 200, roamerState)
   const unaddressed = d.f.add('before-any-target')
   const a = await target(d), b = await target(d)
-  await Bun.sleep(350)
-  expect(unaddressed.claim).toBeNull()
+  await waitFor(() => unaddressed.state === 'completed')
+  expect(unaddressed.events?.some(e => e.kind === 'in_session')).toBe(false)
   expect(a.got).toHaveLength(0); expect(b.got).toHaveLength(0)
   a.select()
   const one = d.f.add('first', 'message', { session_id: 'main' })
@@ -2128,7 +2128,8 @@ test('roamer switches between two live streams in one cwd, binds on intake and c
   expect(two.session_id).toBe(b.onsenId)
   expect(a.got.map(n => n.content)).toEqual(['first'])
   expect(b.got.map(n => n.content)).toEqual(['second'])
-  expect(unaddressed.state).toBe('waiting')
+  expect(unaddressed.state).toBe('completed')     // answered when it came: no session was chosen (2027-01-01; before, it waited for ever and nothing was said)
+  expect(said(d)).toEqual([NONE])
   const reply = await a.client.callTool({ name: 'reply', arguments: { chat_id: '1', text: 'first received' } })
   expect(reply.isError).not.toBe(true)
   const beforeBusy = d.f.calls.length
@@ -2302,6 +2303,85 @@ test('a missed session can change state while a different busy target is selecte
   await waitFor(() => row.claim?.session_id === a.onsenId)
   expect(row.failures).toBe(1)
 }, 12000)
+
+// 2027-01-01: on take a message to a session that had ended was never answered and waited for ever. Polling said the sentence below (server.ts dispatchInbound).
+const said = (d: Awaited<ReturnType<typeof daemon>>) => d.f.calls.filter(c => c.path === '/v1/messages').map(c => String(c.body.body))
+const ENDED = '⚠️ 當前 roam target 的 claude 已結束。打 /roam 重新選一個 session。'
+const NONE = '⚠️ 尚未連線 target。打 /roam 選一個 session 再來。'
+
+test('his message to a session that has ended is answered at once, once, as before take', async () => {
+  const d = await daemon(roamerEnv, 200, roamerState), a = await target(d), b = await target(d)
+  a.select()
+  const first = d.f.add('before')
+  await waitFor(() => a.got.length === 1)
+  a.accept(a.got[0]); await waitFor(() => first.claim?.session_id === a.onsenId)
+  a.stop(); await waitFor(() => first.state === 'completed', 8000)
+  a.child.kill(); await a.child.exited
+  const row = d.f.add('to-the-dead')
+  await waitFor(() => said(d).includes(ENDED))
+  await waitFor(() => row.state === 'completed')
+  expect(row.events?.some(e => e.kind === 'in_session')).toBe(false)   // never `read`: nobody was given it
+  await d.restart(); await Bun.sleep(500)
+  expect(said(d).filter(t => t === ENDED)).toHaveLength(1)
+  b.select(); await b.connect()
+  const next = d.f.add('after-roam')
+  await waitFor(() => b.got.length === 1)
+  expect(b.got[0].content).toBe(next.id)
+  expect(a.got.map(n => n.content)).toEqual([first.id])
+}, 20000)
+
+test('his message with no session chosen is answered at once, once', async () => {
+  const d = await daemon(roamerEnv, 200, roamerState)
+  const row = d.f.add('nobody-chosen')
+  await waitFor(() => said(d).includes(NONE))
+  await waitFor(() => row.state === 'completed')
+  await Bun.sleep(300)
+  expect(said(d)).toEqual([NONE])
+}, 12000)
+
+test('a busy session, one whose bridge is away and a colleague get no such answer', async () => {
+  const d = await daemon(roamerEnv, 200, roamerState), a = await target(d)
+  a.status('busy'); a.select()
+  const busy = d.f.add('while-busy'), mail = d.f.add('mail-to-the-dead', 'mail')
+  await Bun.sleep(700)
+  expect(said(d)).toEqual([]); expect([busy.state, mail.state]).toEqual(['waiting', 'waiting'])
+  a.status('idle'); await waitFor(() => a.got.length >= 1)
+  a.child.kill(); await a.child.exited
+  const late = d.f.add('mail-later', 'mail')
+  await Bun.sleep(700)
+  expect(said(d)).toEqual([]); expect(late.state).toBe('waiting')
+}, 15000)
+
+test('a session that is only away keeps his message; away for good is answered once', async () => {
+  const d = await daemon({ ...roamerEnv, C6_ROAM_AWAY_MS: '4000' }, 200, roamerState), a = await target(d)
+  a.select(); await a.client.close()    // else it comes back by itself
+  await d.restart()                     // its Claude lives, its stream is not back yet
+  const back = d.f.add('bridge-comes-back')
+  await Bun.sleep(1200)
+  expect(said(d)).toEqual([]); expect(back.state).toBe('waiting')
+  const again = await a.connect()
+  await waitFor(() => a.got.length === 1)
+  expect(a.got[0].content).toBe(back.id)
+  a.accept(a.got[0]); await waitFor(() => back.claim?.session_id === a.onsenId)
+  a.stop(); await waitFor(() => back.state === 'completed', 8000)
+  await again.close(); await d.restart()
+  const lost = d.f.add('bridge-stays-away')
+  await waitFor(() => lost.state === 'completed', 9000)
+  expect(said(d).filter(t => t.startsWith('⏳ target 連線重整中'))).toHaveLength(1)
+  expect(said(d)).not.toContain(ENDED)
+}, 30000)
+
+test('an album for a session that has ended is answered once, and every part is closed', async () => {
+  const d = await daemon(roamerEnv, 200, roamerState), a = await target(d)
+  a.select(); a.child.kill(); await a.child.exited
+  const parts = ['one', 'two'].map(id => {
+    const row = d.f.add(id)
+    Object.assign(row.payload, { media_group_id: 'album-dead', kind: 'document', attachments: [{ kind: 'document', name: id + '.pdf', client_ref: id, mime: 'application/pdf' }] })
+    return row
+  })
+  await waitFor(() => parts.every(p => p.state === 'completed'), 12000)
+  expect(said(d)).toEqual([ENDED])
+}, 20000)
 
 test('changing target during take delivers only to the UUID selected at arrival', async () => {
   const d = await daemon(roamerEnv, 200, roamerState)
